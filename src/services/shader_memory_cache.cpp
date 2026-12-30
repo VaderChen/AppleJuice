@@ -380,6 +380,9 @@ std::optional<std::vector<std::uint8_t>> shader_memory_cache_find(const ShaderCa
     trace();
     return result;
 }
+bool shader_memory_cache_contains(const ShaderCacheKey& key) noexcept {
+    const auto* cache=segment();return cache && cache->locate(key);
+}
 void shader_memory_cache_store(const ShaderCacheKey& key,std::span<const std::uint8_t> payload) noexcept {
     const auto* cache=segment();if(!cache)return;
     try{cache->store(key,payload);}catch(...){++counters().rejects;}
@@ -421,6 +424,7 @@ namespace x64arm::detail {
 bool shader_memory_cache_enabled() noexcept {return false;}
 ShaderCacheKey shader_cache_key(std::uint32_t,std::span<const std::uint8_t>,std::span<const std::byte>) noexcept {return {};}
 std::optional<std::vector<std::uint8_t>> shader_memory_cache_find(const ShaderCacheKey&) {return std::nullopt;}
+bool shader_memory_cache_contains(const ShaderCacheKey&) noexcept {return false;}
 void shader_memory_cache_store(const ShaderCacheKey&,std::span<const std::uint8_t>) noexcept {}
 SharedShaderText shader_memory_cache_share(const ShaderCacheKey&,std::string_view) noexcept {return {};}
 std::string shader_memory_cache_text(const SharedShaderText&){return {};}

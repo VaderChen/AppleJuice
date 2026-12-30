@@ -72,10 +72,21 @@ std::pair<std::uint64_t,bool> WindowsServices::native_file_entry(GuestMemory& me
     return {target,rewritten};
 }
 
+bool WindowsServices::native_file_io_forwarded(GuestMemory& memory,std::uint64_t handle,bool writing) {
+    if((handle>=0x100 && handle<=0x102 && standard_open_[handle-0x100]) || console_handle(handle) ||
+       runtime_.network.sockets.contains(handle) || kernel_device_handle(handle))return false;
+    if(const auto known=files_.find(handle);known!=files_.end() && known->second.usb)return false;
+    return native_file_entry(memory,writing?"NtWriteFile":"NtReadFile").second;
+}
 std::optional<std::uint64_t> WindowsServices::invoke_native_file_io(GuestState& entry_state,GuestMemory& entry_memory,
-        const WindowsServiceDescriptor& service) {
+        const WindowsServiceDescriptor& service,bool* suspended) {
     return service_callback::invoke<std::optional<std::uint64_t>>(this,threads_.current,entry_state,entry_memory,"invoke_native_file_io",
         [this](GuestState& state,GuestMemory& memory,std::uint64_t target,std::vector<std::uint64_t> args,std::uint64_t id){
+            // 協調者本地：啟動前只配置了可歸還的暫存；目標與堆疊可用就直接轉呼叫，否則交回完整路徑重做。
+            if(local_plain_service_){
+                if(!local_callback_ready(state,memory,target))throw LocalServiceRefused{};
+                local_callback_start_=true;
+            }
             start_callbacks(state,memory,{{target,std::move(args)}},Continuation::NestedResult,id);
         },
         [this,service](GuestState& state,GuestMemory& memory)->service_callback::Task<std::optional<std::uint64_t>>{
@@ -139,7 +150,7 @@ std::optional<std::uint64_t> WindowsServices::invoke_native_file_io(GuestState& 
         last_error_=extended?(status==0x80000005U?234U:0U):saved_error;co_return 1;
     }catch(const MemoryFault&){co_return fail(998);}catch(const std::bad_alloc&){co_return fail(8);}
 
-        });
+        },suspended);
 }
 
 std::optional<std::uint64_t> WindowsServices::invoke_native_file_completion(GuestState& entry_state,GuestMemory& entry_memory,
@@ -239,6 +250,26 @@ std::optional<std::uint64_t> WindowsServices::invoke_native_file_position(GuestS
         });
 }
 
+// 取映射鎖前讀出 GetFileAttributes 要查的中繼資料。協調者是唯一改動檔案系統物件、權杖表的執行緒，鎖外只讀客體路徑。
+// 回 false 表示這次不能由協調者本地完成。
+bool WindowsServices::prefetch_file_attributes(const GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
+    auto& slot=detail::file_attributes_prefetch();slot={};
+    try{
+        const auto key=resident_context_key(state);const auto thread=threads_.items.find(key);
+        const auto primary=runtime_.token_objects.find(1);
+        if(thread==threads_.items.end() || thread->second.impersonation_token || primary==runtime_.token_objects.end() || mutating_shared_token_ ||
+           native_file_entry(memory,service.arguments==3?"NtQueryFullAttributesFile":"NtQueryAttributesFile").second)return false;
+        const auto pointer=WindowsCall(state,memory,service)(0);if(!pointer)return true;
+        auto path=service.symbol.ends_with('W')?read_utf16(memory,GuestAddress{pointer},32768):ansi_to_utf16(read_ansi(memory,pointer));
+        const auto& token=primary->second;filesystem_.set_security_context(token,token.user.sid,token.primary_group);
+        slot.information=filesystem_.information(utf16_to_utf8(path));
+        slot.path=std::move(path);slot.thread=key;slot.token_shared=shared_tokens_.contains(1);
+        if(const auto revision=shared_token_revisions_.find(1);revision!=shared_token_revisions_.end())slot.token_revision=revision->second;
+        slot.valid=true;
+        return true;
+    }catch(...){slot={};return false;}
+}
+
 FileInformation WindowsServices::query_native_file_attributes(GuestState& entry_state,GuestMemory& entry_memory,
         const std::u16string& requested,bool full) {
     return service_callback::invoke<FileInformation>(this,threads_.current,entry_state,entry_memory,"query_native_file_attributes",
@@ -247,7 +278,15 @@ FileInformation WindowsServices::query_native_file_attributes(GuestState& entry_
         },
         [this,requested,full](GuestState& state,GuestMemory& memory)->service_callback::Task<FileInformation>{
     const auto [target,changed]=native_file_entry(memory,full?"NtQueryFullAttributesFile":"NtQueryAttributesFile");
-    if(!changed)co_return filesystem_.information(utf16_to_utf8(requested));
+    if(!changed){
+        // 協調者本地查詢已在取鎖前以同一路徑與權杖讀出中繼資料時直接取用。
+        const auto& prefetched=detail::file_attributes_prefetch();
+        if(prefetched.valid && local_plain_service_ && prefetched.thread==threads_.current && prefetched.path==requested &&
+           effective_token_id()==1 && shared_tokens_.contains(1)==prefetched.token_shared && [&]{
+               const auto revision=shared_token_revisions_.find(1);
+               return (revision==shared_token_revisions_.end()?UINT64_C(0):revision->second)==prefetched.token_revision;}())co_return prefetched.information;
+        co_return filesystem_.information(utf16_to_utf8(requested));
+    }
     FileInformation result;
     if(requested.empty()){result.error=3;co_return result;}
     auto path=full_windows_environment_path(requested,runtime_.current_directory,runtime_.environment);

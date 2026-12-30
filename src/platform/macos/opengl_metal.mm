@@ -1,3 +1,4 @@
+#include "x64arm/gpu_timeline.hpp"
 #include "x64arm/memory.hpp"
 #include "../../services/adapter_multisampling.hpp"
 #include "../../services/graphics_initial_upload.hpp"
@@ -81,6 +82,7 @@
 #include <fstream>
 #include <filesystem>
 #include <unistd.h>
+#include <dlfcn.h>
 #include <execinfo.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -618,6 +620,7 @@ void metal_stall_note(const char* name,std::uint64_t duration_us,const char* ope
         static_cast<unsigned long long>(duration_us),static_cast<long long>(now),operation?operation:"none",name);
 }
 #include "metal_command_thread.inc"
+#include "metal_upload_lane.inc"
 class MetalGl final:public NativeOpenGlContext {
     MetalSharedFrame exported_frame_;
     id<MTLDevice> device_;id<MTLCommandQueue> queue_;id<MTLLibrary> library_;
@@ -769,7 +772,7 @@ class MetalGl final:public NativeOpenGlContext {
     // 非同步剖析（metal_gpu_profile_async）：每個命令緩衝一個時間戳緩衝，encoder 依建立順序各取一段索引（繪製 4 個：頂點起訖、片段起訖；
     // 運算 2 個：encoder 起訖）。label 是 encoder 建立時 hang_labels_ 的位置，標籤區間到下一段為止。
     double commands_begin_{};
-    static std::FILE* metal_timeline(){static std::FILE* const file=[]()->std::FILE* {const auto* path=std::getenv("X64ARM_METAL_TIMELINE");if(!path)return nullptr;auto* opened=std::fopen(path,"w");if(opened)std::setvbuf(opened,nullptr,_IOLBF,0);return opened;}();return file;}
+    static std::FILE* metal_timeline(){return gpu_timeline();}
     struct ProfileSegment {std::size_t label{};unsigned base{};bool compute{};};
     static constexpr unsigned kProfileSamples=2048;
     id<MTLCounterSampleBuffer> profile_buffer_;unsigned profile_used_{};std::vector<ProfileSegment> profile_segments_;
@@ -795,8 +798,9 @@ class MetalGl final:public NativeOpenGlContext {
     }
     struct Flight {id<MTLCommandBuffer> command;std::vector<std::shared_ptr<GpuMemoryReservation>> leases;MetalPendingObjects objects;std::vector<Texture> textures;std::shared_ptr<std::atomic<bool>> done;std::shared_ptr<MetalFenceRelays> relays;std::vector<HangLabel> labels;
         const GraphicsObject* return_signal{};
+        bool light{}; // 命令很少，不占在途名額（見 flights_full）
     };
-    std::deque<Flight> flights_;
+    std::deque<Flight> flights_;std::size_t heavy_flights_{};
     std::vector<HangLabel> hang_labels_;
     void hang_note(const std::string& name,id<MTLBuffer> buffer=nil,std::uint64_t offset=0,unsigned words=0){hang_labels_.push_back({name,buffer,offset,words});}
     static std::string hang_describe(const HangLabel& label){
@@ -849,7 +853,9 @@ class MetalGl final:public NativeOpenGlContext {
         id<MTLFunction> vertex,fragment;
         id<MTLRenderPipelineState> pipeline;
         std::atomic<bool> done{};
+        dispatch_semaphore_t finished=dispatch_semaphore_create(0); // 完成時發出一次，讓等待端能定時醒來準備後面的管線
         std::uint64_t expires{};
+        std::atomic<std::uint64_t> created{}; // 送出到完成的時間（奈秒），診斷用
         bool slow{},warm{}; // warm：由 graphics_warm_step 建立，完成後即釋放。
     };
     // D3D12 管線預熱（見 graphics_warm_step），只有編碼端碰觸。
@@ -860,7 +866,8 @@ class MetalGl final:public NativeOpenGlContext {
     std::map<std::string,std::shared_ptr<QueuedPipeline>> queued_pipelines_;
     template<bool prepare> void graphics_draw_impl(const GraphicsDraw&);
     template<bool prepare,class Source> id<MTLFunction> shader_variant(MetalShader&,const std::string& key,const char* name,const char* label,Source&&);
-    void prepare_queued_pipelines(const MetalShader* waiting=nullptr);
+    std::size_t prepare_queued_pipelines(const MetalShader* waiting=nullptr,std::size_t from=0);
+    void await_pipeline(QueuedPipeline&,std::size_t& from);
     std::unordered_map<MetalFastPipelineKey,MetalFastPipeline,MetalFastPipelineHash> fast_pipelines_;
     std::deque<std::string> graphics_pipeline_order_;
     std::deque<MetalFastPipelineKey> fast_pipeline_order_;
@@ -896,22 +903,26 @@ class MetalGl final:public NativeOpenGlContext {
     std::map<std::string,std::shared_ptr<MetalTessellationPipeline>> tessellation_pipelines_;
     bool reduction_pipelines_flushed_{}; // MIN／MAX 模擬旗標翻轉後已清除管線快取。
     std::shared_ptr<MetalShader> reduction_variant(const GraphicsStage&);
+    std::array<std::shared_ptr<MetalShader>,2> depth24_empty_; // 沒有像素著色器的繪製使用的 D24 量化函式
+    std::shared_ptr<MetalShader> depth24_shader(MetalShader*,unsigned mode);
+    unsigned depth24_prepare(const GraphicsDraw&,const std::shared_ptr<GraphicsShader>& pixel,std::shared_ptr<MetalShader>& replacement);
     std::uint64_t reduction_shaders_{},reduction_uses_{}; // 診斷：另編的模擬版著色器數、使用它的繪製與派送次數
     std::map<std::string,std::string> tessellation_failures_;
     std::set<std::array<std::uint64_t,3>> tessellation_modern_only_; // HLSLcc 無法轉譯的 VS／HS／DS 組合（著色器序號）。
     // MetalFX 時間性升頻器：每個呼叫端歷史編號一個，格式或尺寸改變時重建（歷史隨之清空）。
-    struct TemporalScaler {std::string key;id scaler;std::array<id<MTLTexture>,4> staging{};};
+    // width、height：建立時的輸入尺寸（dynamic 時為上限）；mask：反應遮罩格式，0 表示沒有。
+    struct TemporalScaler {std::string key;id scaler;std::array<id<MTLTexture>,6> staging{};std::uint32_t width{},height{};bool dynamic{};MTLPixelFormat mask{MTLPixelFormatInvalid};};
     std::map<std::uint64_t,TemporalScaler> temporal_scalers_;
     std::atomic<std::uint64_t> shader_serial_{}; // 背景編譯與協調者都會配發
     // 背景著色器編譯（X64ARM_SHADER_ASYNC）：背景佇列轉譯與編譯後放進下方快取；工作表以票號（內容雜湊）登記進行中的工作，
-    // 失敗的內容改由同步路徑重做以回報原錯誤。shader_compile_mutex_ 序列化 HLSLcc 與 D3D9 的轉譯；DXIL／SM5.1 可同時轉譯，
-    // 只以內容鍵分段上鎖，讓同一份內容不重複轉譯。快取命中兩者都不取。
+    // 失敗的內容改由同步路徑重做以回報原錯誤。DXBC 容器以內容鍵分段上鎖，讓同一份內容不重複建立；shader_compile_mutex_ 只序列化
+    // HLSLcc 與 D3D9 的轉譯本身，取自共享快取的結果與 DXIL／SM5.1 不需要它。順序固定為內容鎖在前、轉譯鎖在後。快取命中兩者都不取。
     std::recursive_mutex shader_compile_mutex_;
-    std::array<std::recursive_mutex,16> modern_shader_mutexes_;
+    std::array<std::recursive_mutex,16> shader_content_mutexes_;
     std::recursive_mutex& shader_translation_mutex(std::uint64_t key,std::uint32_t stage,std::span<const std::uint8_t> bytes){
-        return metal_modern_translation(stage,bytes)?modern_shader_mutexes_[(key^key>>32)%modern_shader_mutexes_.size()]:shader_compile_mutex_;
+        return metal_independent_shader(stage,bytes)?shader_content_mutexes_[(key^key>>32)%shader_content_mutexes_.size()]:shader_compile_mutex_;
     }
-    bool shader_warm_started_{};
+    bool shader_warm_started_{}; // 與 shader_warm_ 同受 shader_cache_mutex_ 保護
     std::shared_ptr<MetalWarmLibraries> shader_warm_;
     std::mutex shader_jobs_mutex_;
     std::unordered_map<std::uint64_t,std::shared_ptr<SharedWake>> shader_jobs_;
@@ -1592,6 +1603,11 @@ private:
     struct BindShadow {std::array<BindEntry,31> buffers;std::array<BindEntry,128> textures;std::array<BindEntry,16> samplers;};
     std::array<BindShadow,2> bind_shadow_;std::uint64_t bind_generation_{1},binds_skipped_{},binds_set_{};
     BindEntry bind_key(const GraphicsResource*,std::uint64_t,const GraphicsView*,bool)const;
+    // 資源最小 LOD 在一個階段的套用方式（見 metal_resource_min_lod.inc）：各取樣器槽的下限，或改由貼圖檢視套用。
+    struct StageMinLod {std::array<float,16> samplers{};bool shift_views{};};
+    bool resource_min_lod_used_{};
+    StageMinLod stage_min_lod(const GraphicsStage&)const;
+    std::shared_ptr<GraphicsSampler> min_lod_sampler(const std::shared_ptr<GraphicsSampler>&,float);
     // 目前 encoder 已用 useResource 宣告過的描述元表項目（直接定位，衝突時重新宣告）；stages：VS 讀、VS 寫、PS 讀、PS 寫各一位元。
     struct UsedResource {std::uint64_t generation{};const void* resource{};const void* backing{};std::uint8_t stages{};};
     std::array<UsedResource,512> used_resources_;std::uint64_t uses_skipped_{};
@@ -1723,10 +1739,22 @@ private:
             else commands_=[queue_ commandBuffer];
             commands_gpu_work_=false;if(metal_timeline())commands_begin_=CACurrentMediaTime();
             // 分塊對映更新在另一個（Metal 4）佇列完成：之後建立的命令緩衝先等它的事件值。
-            if(commands_ && sparse_wait_>sparse_waited_){[commands_ encodeWaitForEvent:sparse_event_ value:sparse_wait_];sparse_waited_=sparse_wait_;}}
+            if(commands_ && sparse_wait_>sparse_waited_){[commands_ encodeWaitForEvent:sparse_event_ value:sparse_wait_];sparse_waited_=sparse_wait_;}
+            // 獨立通道的上傳同理：呼叫端要求排在其後的命令緩衝先等通道的事件值。
+            if(commands_ && upload_wait_>upload_waited_){[commands_ encodeWaitForEvent:upload_lane_->event() value:upload_wait_];upload_waited_=upload_wait_;}}
         if(!commands_)throw std::runtime_error("Metal command buffer 建立失敗");commands_gpu_work_|=gpu_work;}
     // encoder 串接 fence（見 metal_command_encoder.hpp）；D3D12 第一次提交時建立，其他呼叫端於第一次使用描述元表時建立；nil 表示未啟用。
-    id<MTLFence> encoder_chain_fence_;
+    id<MTLFence> encoder_chain_fence_,geometry_chain_fence_;
+    // 目前執行緒的 encoder 串接 fence。頂點階段另走一條 fence 的作法（X64ARM_METAL_STAGE_CHAIN=1，或 X64ARM_METAL_ALTERNATE=stages:<幀數> 同輪對照）
+    // 讓下一個 pass 的頂點階段與前一個 pass 的片段階段重疊；預設不建立，行為與單一 fence 相同。
+    void adopt_encoder_chain(){
+        static const bool overlap=[] {const auto* value=std::getenv("X64ARM_METAL_STAGE_CHAIN");return value && std::string_view(value)=="1";}();
+        static const bool enabled=overlap || MetalAlternate::instance().has("stages");
+        metal_encoder_chain=encoder_chain_fence_;
+        if(!enabled || !encoder_chain_fence_)return;
+        if(!geometry_chain_fence_)geometry_chain_fence_=[device_ newFence];
+        metal_geometry_chain=geometry_chain_fence_;metal_geometry_overlap=MetalAlternate::instance().on("stages",overlap);
+    }
     // 批次提交對齊 render pass（X64ARM_METAL_BATCH_PASS=0 關閉）：累計命令數到上限時若 render encoder 還開著，不在 pass 中間提交，
     // 改在 pass 自然結束（begin_commands）時補提交。否則一個大 pass 每 128 個命令就被切開，每段都要重新載入／寫回整張附件。
     // 33 號遠征隊 720p：每幀 render encoder 141 → 121、提交 23.6 → 9.4，GPU 忙碌約少 9%，CPU 等 GPU 約少 2 ms。
@@ -1746,10 +1774,16 @@ private:
         if(!path || (submissions_&63U))return;
         if(auto* file=std::fopen(path,"r")){unsigned limit=0,idle=0;if(std::fscanf(file,"%u %u",&limit,&idle)==2 && limit>=1 && limit<=32){flight_limit_=limit;idle_commit_=idle;}std::fclose(file);}
     }
-    // 單一 pass 命令太多時仍要提交，否則 GPU 要等到 pass 結束才開工（FF8 大部分繪製都在同一個 pass，完全對齊時平均約少 3%）。
-    // X64ARM_METAL_BATCH_PASS_LIMIT=<命令數>。
+    // 單一 pass 命令太多時仍要提交，否則 GPU 要等到 pass 結束才開工（大部分繪製都在同一個 pass 的程式，完全對齊時反而較慢）。
+    // 但 GPU 手上還有排隊的工作時，提早送出不會讓它更早開工，切開只換來整組附件寫回再載回；這時等到 GPU 快做完、或命令數到
+    // 上限的 8 倍才切。X64ARM_METAL_BATCH_PASS_LIMIT=<命令數>；X64ARM_METAL_BATCH_PASS_SPLIT=1 恢復到上限就切。
     static std::uint32_t batch_pass_limit(){static const std::uint32_t value=[] {const auto* text=std::getenv("X64ARM_METAL_BATCH_PASS_LIMIT");return text?static_cast<std::uint32_t>(std::strtoul(text,nullptr,10)):1024U;}();return value;}
-    void batch_commit(){if(pending_>=metal_batch_limit() && (!open_render_ || !batch_pass_aligned() || pending_>=batch_pass_limit()))flush(false,"batch_128");}
+    static bool batch_pass_keep(){static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_BATCH_PASS_SPLIT");return !text || std::string_view(text)!="1";}();return MetalAlternate::instance().on("split",value);}
+    void batch_commit(){
+        if(pending_<metal_batch_limit())return;
+        if(open_render_ && batch_pass_aligned() && (pending_<batch_pass_limit() || (pending_<batch_pass_limit()*8U && !gpu_running_dry() && batch_pass_keep())))return;
+        flush(false,"batch_128");
+    }
     // 側邊命令緩衝：細分因子的 compute 編在這裡，並在主命令緩衝之前提交，開啟中的 render encoder 不必為它結束
     //（TBDR 上每結束一次 pass 就要存回再載入附件；《古墓奇兵：崛起》地熱谷每幀約 40 次）。只有主命令緩衝到目前為止
     // 沒有編入繪製以外的 GPU 寫入（main_gpu_writes_==0）時才可用：側邊緩衝整個排在主緩衝之前執行，不能讀主緩衝的輸出。
@@ -1765,17 +1799,47 @@ private:
         if(side_compute_){metal_chain_update(side_compute_);[side_compute_ endEncoding];side_compute_=nil;}
     }
     id<MTLCommandBuffer> side_buffer(__strong id<MTLCommandBuffer>& buffer){
-        if(!buffer){buffer=[queue_ commandBuffer];if(buffer && sparse_wait_)[buffer encodeWaitForEvent:sparse_event_ value:sparse_wait_];}
+        if(!buffer){buffer=[queue_ commandBuffer];if(buffer && sparse_wait_)[buffer encodeWaitForEvent:sparse_event_ value:sparse_wait_];
+            // 側邊緩衝排在主命令緩衝之前提交，須自行等上傳通道。
+            if(buffer && upload_wait_ && upload_lane_->completed()<upload_wait_)[buffer encodeWaitForEvent:upload_lane_->event() value:upload_wait_];}
         if(!buffer)throw std::runtime_error("Metal command buffer 建立失敗");
         return buffer;
     }
+    // 獨立上傳通道（見 metal_upload_lane.inc）：第一次使用時建立，此後只讀。upload_wait_／upload_waited_ 只在編碼執行緒存取。
+    std::once_flag upload_lane_once_;std::unique_ptr<MetalUploadLane> upload_lane_;std::atomic<MetalUploadLane*> upload_lane_ready_{};
+    std::uint64_t upload_wait_{},upload_waited_{},upload_orders_{};
+    MetalUploadLane* upload_lane()const noexcept {return upload_lane_ready_.load(std::memory_order_acquire);}
+    void upload_order(std::uint64_t value){
+        const auto* lane=upload_lane();if(!lane || value<=upload_wait_ || lane->completed()>=value)return;
+        // 已編入的工作不需要等；切開命令緩衝，讓等待只擋之後的工作。
+        if(commands_)flush(false,"upload_order");
+        upload_wait_=value;++upload_orders_;
+    }
     id<MTLCommandBuffer> side_commands_=nil;std::uint64_t main_gpu_writes_=0,main_uav_writes_=0,main_texture_writes_=0,side_computes_=0;std::array<std::uint64_t,5> tess_main_{};
+    std::uint64_t geometry_refused_at_{}; // 最近一次幾何展開因主緩衝內的寫入而不能放側邊時的主命令緩衝序號＋1（見 graphics_geometry）。
     void note_gpu_buffer_write(MetalResource& resource){resource.gpu_write_mark=submissions_+1;}
+    // 緩衝的 GPU 複製寫入：範圍不明時以整塊計。
+    void note_gpu_buffer_copy(MetalResource& resource,std::uint64_t begin=0,std::uint64_t end=UINT64_MAX){
+        resource.gpu_written=true;note_gpu_buffer_write(resource);resource.note_write(begin,end,submissions_+1,submissions_-flights_.size());}
+    // CPU 要直接讀緩衝的 [begin,end)：只等到最後一個重疊且尚未完成的寫入所在的提交，其後的工作繼續在途。
+    void wait_buffer_writes(MetalResource& resource,std::uint64_t begin,std::uint64_t end,const char* why){
+        if(auto* lane=upload_lane())lane->wait(&resource,true);
+        const auto mark=resource.write_mark(begin,end);if(!mark)return;
+        reap();if(mark==submissions_+1)flush(false,why);
+        while(!flights_.empty() && submissions_-flights_.size()<mark)retire_front(true);
+    }
     // 繪製目標、深度、清除與獨立貼圖的目的都用同一個標記。共用記憶體或無法確定目的時仍保守阻擋。
-    void note_gpu_write(const std::shared_ptr<GraphicsResource>& resource){if(resource)note_gpu_buffer_write(metal_resource(resource));}
+    // 緩衝（OpenGL 的 SSBO、image 與回饋輸出）沒有範圍資訊，以整塊計。
+    void note_gpu_write(const std::shared_ptr<GraphicsResource>& resource){
+        if(!resource)return;auto& r=metal_resource(resource);note_gpu_buffer_write(r);
+        if(r.buffer && !r.texture)r.note_write(0,UINT64_MAX,submissions_+1,submissions_-flights_.size());}
     bool written_in_main(const std::shared_ptr<GraphicsResource>& resource){
         if(!resource)return false;auto& r=metal_resource(resource);
         return r.gpu_write_mark==submissions_+1 || (main_uav_writes_ && (r.desc.bind&0x90U) && !r.gpu_read_only);}
+    // 只核對緩衝的 [begin,end)：上傳與複製都記有範圍；UAV／串流輸出目標沒有，沿用整塊判斷。
+    bool range_written_in_main(const std::shared_ptr<GraphicsResource>& resource,std::uint64_t begin,std::uint64_t end){
+        if(!resource)return false;auto& r=metal_resource(resource);
+        return (r.desc.bind&0x90U)?written_in_main(resource):r.write_mark(begin,end)==submissions_+1;}
     // 著色器實際宣告的輸入是否在主緩衝內被 GPU 寫過：回傳 0（沒有）或原因（1 常數緩衝、2 貼圖／緩衝、3 UAV 或描述元表，後者不逐項核對）。
     // 只看宣告的綁定：D3D12 的根簽章常把整組資源開放給所有階段，階段綁了卻沒宣告的資源（例如只有 PS 取樣的場景深度）不算輸入。
     unsigned stage_inputs_written(const GraphicsStage& stage,const GraphicsShader& shader){
@@ -1825,7 +1889,7 @@ private:
         // 追蹤中的清除只讓不會碰到該資源的工作先編碼（draw 路徑另外核對附件）；未列出的工作一律先補做全部清除。
         static constexpr const char* unrelated[]{"dispatch","clear","clear_unordered_buffer","clear_unordered_texture","timestamp","copy","copy_bc","copy_bc_cast",
             "copy_depth_cast","copy_buffer_texture","copy_texture_buffer","upload","resolve","mips"};
-        materialize_clears(why,!(why && (!std::strncmp(why,"draw_",5) || listed(unrelated))));ensure_commands(gpu_work);metal_encoder_chain=encoder_chain_fence_;}
+        materialize_clears(why,!(why && (!std::strncmp(why,"draw_",5) || listed(unrelated))));ensure_commands(gpu_work);adopt_encoder_chain();}
     // 延後的 render target 清除（見 graphics_clear）：下一個 render pass 附加同一目標且尺寸相同時改用該附件的 load action，
     // 其他任何編碼、提交或 CPU 等待之前都先補編碼成獨立清除 pass。目標以 MetalRenderTarget 的 view 物件比對。
     // tracked：呼叫端（D3D12）保證改作其他用途前以 graphics_clear_barrier 通知。其間不相關的 pass、dispatch、複製不逼出這筆清除；
@@ -1834,7 +1898,7 @@ private:
         bool tracked{};std::uint32_t level{},slice{};bool implicit{};
         bool overlaps(const GraphicsView& view)const{
             return view.resource==resource && view.level==level && slice>=view.slice && (!view.slices || slice-view.slice<view.slices);}};
-    std::vector<PendingClear> pending_clears_;std::uint64_t clears_folded_{},clears_encoded_{};
+    std::vector<PendingClear> pending_clears_;std::uint64_t clears_folded_{},clears_encoded_{},target_loads_{},target_loads_skipped_{}; // 附件載入數與因內容作廢而省下的次數
     void encode_clear(id<MTLTexture> texture,unsigned slice,bool volume,const std::array<float,4>& values,std::uint32_t flags);
     // pass 追蹤的清除事件：K 登記、k 補編碼成獨立 pass（why 為逼出它的編碼）、f 併入繪圖 pass。
     void trace_clear(const char* event,const PendingClear& clear,const char* why=""){
@@ -1857,13 +1921,13 @@ private:
     void settle_clears(const GraphicsResource* resource=nullptr){for(auto& clear:pending_clears_)if(!resource || clear.resource.get()==resource)clear.tracked=false;}
     // D3D11 綁定可在清除前就已設定，延遲內容也可重播。以本次命令的快照檢查所有有效階段，
     // 不讀可能還在非同步編譯的 shader 反射資料。同一資源不同 view 也保守地先完成清除。
-    void settle_shader_clears(std::span<const GraphicsStage> stages){
+    template<class Stages> void settle_shader_clears(const Stages& stages,std::size_t count){
         bool touched=false;
         for(auto& clear:pending_clears_){
             if(!clear.implicit || !clear.tracked)continue;
             const auto matches=[&](const GraphicsView& view){return view.resource==clear.resource;};
-            for(const auto& stage:stages){
-                if(!stage.shader)continue;
+            for(std::size_t index=0;index<count;++index){
+                const GraphicsStage& stage=stages[index];if(!stage.shader)continue;
                 if(!stage.tables.empty() || std::any_of(stage.resources.begin(),stage.resources.end(),matches) ||
                    std::any_of(stage.unordered.begin(),stage.unordered.end(),matches)){
                     clear.tracked=false;touched=true;break;
@@ -1875,6 +1939,17 @@ private:
     }
     bool clears_due()const{return std::any_of(pending_clears_.begin(),pending_clears_.end(),[](const PendingClear& clear){return !clear.tracked;});}
     std::size_t flight_limit()const{return MetalAlternate::instance().on("flights",false)?std::size_t{24}:flight_limit_;}
+    // 在途名額限制的是還沒做完的工作量。只為圍欄或查詢提交的緩衝幾乎沒有內容，若同樣占名額，一串空提交就會讓編碼執行緒停下來
+    // 等前面的大緩衝做完，之後 GPU 一口氣消化空提交、反過來等編碼。命令少於 8 筆的不計入，總數仍以名額的 3 倍為上限。
+    // 明確指定 X64ARM_METAL_IN_FLIGHT 時照指定的數量。X64ARM_METAL_LIGHT_FLIGHTS=0 恢復每個緩衝都計入（同引擎對照）。
+    static constexpr std::uint64_t light_flight_commands=8;
+    bool flights_full()const{
+        static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_LIGHT_FLIGHTS");return !value || std::string_view(value)!="0";}();
+        const auto limit=flight_limit();
+        if(flight_explicit_ || !MetalAlternate::instance().on("light",enabled))return flights_.size()>=limit;
+        return heavy_flights_>=limit || flights_.size()>=limit*3;
+    }
+    void pop_flight(){if(!flights_.front().light)--heavy_flights_;flights_.pop_front();}
     void retire_front(bool wait){
         MetalStallScope timing("metal_flight_wait",0,UINT32_MAX,submissions_);
         auto command=flights_.front().command;
@@ -1903,12 +1978,12 @@ private:
         if(command.status==MTLCommandBufferStatusError && reset_.strategy()==gl_lose_context_on_reset){
             reset_.reporter().publish(metal_gl_reset_cause(command.error));
             if(reset_.lost()){
-                flights_.pop_front();
+                pop_flight();
                 reset_.abort_guest_call_if_lost();
                 return;
             }
         }
-        if(command.status==MTLCommandBufferStatusError && metal_innocent_victim(command)){flights_.pop_front();return;}
+        if(command.status==MTLCommandBufferStatusError && metal_innocent_victim(command)){pop_flight();return;}
         if(command.status==MTLCommandBufferStatusError){
             std::string detail;
             // 真正出錯的 encoder 不一定在最前面的命令緩衝；掃過所有在途批次，故障者排在最前面。
@@ -1929,7 +2004,7 @@ private:
             throw std::runtime_error("Metal GPU command failed："+std::string(command.error.localizedDescription.UTF8String)+faulted+detail);
         }
         timing.next("metal_flight_release");
-        flights_.pop_front();
+        pop_flight();
         if((++retired_batches_&15U)==0){
             timing.next("metal_pool_retire");
             discard_pool_->retire_batch_group();
@@ -1937,7 +2012,8 @@ private:
             geometry_private_pool_->retire_batch_group();
         }
     }
-    void reap(){while(!flights_.empty() && flights_.front().command.status>=MTLCommandBufferStatusCompleted)retire_front(false);}
+    void reap(){while(!flights_.empty() && flights_.front().command.status>=MTLCommandBufferStatusCompleted)retire_front(false);
+        if(auto* lane=upload_lane())lane->reap();}
     void flush(bool wait,const char* why="flush",bool presenting=false){
         reset_.abort_guest_call_if_lost();
         if(reset_.lost())return;
@@ -1954,10 +2030,10 @@ private:
         if(reset_.lost())return;
         if(commands_){
             timing.next("metal_limit");
-            if(flights_.size()>=flight_limit())retire_front(true);
+            while(!flights_.empty() && flights_full())retire_front(true);
             timing.next("metal_prepare");
             // 在 commit 之前配置追蹤節點；資源／額度保留至 GPU 完成，避免非同步重用。
-            flights_.emplace_back();auto& flight=flights_.back();flight.command=commands_;flight.labels=std::move(hang_labels_);hang_labels_.clear();
+            flights_.emplace_back();auto& flight=flights_.back();flight.command=commands_;flight.light=pending_<light_flight_commands;if(!flight.light)++heavy_flights_;flight.labels=std::move(hang_labels_);hang_labels_.clear();
             flight.leases=std::move(pending_leases_);flight.objects=std::move(graphics_pending_);flight.textures=std::move(retired_textures_);retired_textures_.clear();
             // 完成旗標供 D3D11 事件查詢輪詢；回呼只寫旗標，不觸碰後端狀態。
             flight.done=commands_done_?std::move(commands_done_):std::make_shared<std::atomic<bool>>(false);commands_done_=nullptr;auto done=flight.done;
@@ -2127,6 +2203,7 @@ private:
         reset_.abort_guest_call_if_lost();
     }
     void wait_resource(const std::shared_ptr<GraphicsResource>& resource){
+        if(auto* lane=upload_lane())lane->wait(resource.get(),false);
         if(!pending_clears_.empty()){
             for(auto& clear:pending_clears_)if(!clear.implicit || clear.resource==resource)clear.tracked=false;
             materialize_clears("wait_resource",false);
@@ -3173,8 +3250,9 @@ public:
         std::string uploads;for(const auto& [key,count]:upload_kinds_)uploads+="b"+std::to_string(key>>1)+((key&1)?"full:":"part:")+std::to_string(count)+",";
         uploads+=" metal_copy_encoders="+std::to_string(copies_.encoders)+" metal_copy_joined="+std::to_string(copies_.joined);
         uploads+=" metal_upload_encoders="+std::to_string(uploads_.encoders)+" metal_upload_joined="+std::to_string(uploads_.joined);
+        if(const auto* lane=upload_lane())uploads+=" metal_upload_lane_batches="+std::to_string(lane->submitted())+" metal_upload_lane_copies="+std::to_string(lane->copies())+" metal_upload_lane_orders="+std::to_string(upload_orders_);
         uploads+=" metal_input_plan_hits="+std::to_string(input_plan_hits_)+" metal_input_plan_misses="+std::to_string(input_plan_misses_)+" metal_input_plan_fallbacks="+std::to_string(input_plan_fallbacks_);
-        uploads+=" metal_reduction_shaders="+std::to_string(reduction_shaders_)+" metal_reduction_uses="+std::to_string(reduction_uses_);
+        uploads+=" metal_reduction_shaders="+std::to_string(reduction_shaders_)+" metal_reduction_uses="+std::to_string(reduction_uses_)+" metal_target_loads="+std::to_string(target_loads_)+"/"+std::to_string(target_loads_skipped_);
         uploads+=" metal_bc_direct="+std::to_string(bc_direct_copies_)+" metal_bc_staged="+std::to_string(bc_staged_copies_)+" metal_bc_direct_bytes="+std::to_string(bc_direct_bytes_);
         // 裝置已配置的 GPU 記憶體（含堆積、緩衝、貼圖）與引擎各暫存池目前留存的位元組。
         const auto pooled=[](const std::shared_ptr<MetalBufferPool>& pool){const std::lock_guard lock(pool->mutex);return std::to_string(pool->bytes);};
@@ -3240,6 +3318,9 @@ public:
     std::shared_ptr<GraphicsHeap> graphics_heap(std::uint64_t,bool)override;
     std::shared_ptr<GraphicsResource> graphics_resource_placed(const GraphicsResourceDesc&,const std::shared_ptr<GraphicsHeap>&,std::uint64_t)override;
     bool graphics_tiled_supported()override;
+    bool graphics_typed_uav_load_supported()override;
+    bool graphics_rasterizer_ordered_supported()override;
+    bool graphics_stencil_ref_supported()override;
     MeshSupport graphics_mesh_support()const noexcept override;
     bool graphics_atomic64_supported()override;
     std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc&,std::uint64_t)override;
@@ -3268,6 +3349,7 @@ public:
     std::shared_ptr<GraphicsShader> graphics_shader_static_samplers(std::uint32_t,std::span<const std::uint8_t>,std::span<const GraphicsStaticSampler>)override;
     std::uint64_t graphics_shader_prefetch(std::uint32_t,std::span<const std::uint8_t>,const std::shared_ptr<SharedWake>&,bool library)override;
     std::shared_ptr<GraphicsShader> graphics_shader_shared(std::uint32_t,std::span<const std::uint8_t>,std::shared_ptr<MetalPendingLibrary>* library=nullptr);
+    std::vector<std::shared_ptr<GraphicsShader>> graphics_shaders_prepared(std::span<const GraphicsShaderRequest>)override;
     std::array<std::uint64_t,16> recent_shader_jobs_{};std::size_t recent_shader_job_{}; // 最近 16 份背景轉譯的時間，由 shader_jobs_mutex_ 保護
     dispatch_group_t shader_settling_=dispatch_group_create(); // 票號還在等原生程式庫的工作：解構前要全部結束
     bool graphics_shader_ticket_ready(std::uint64_t)override;
@@ -3285,6 +3367,7 @@ public:
     void graphics_write_discard(const GraphicsView&,std::span<const std::uint8_t>,std::uint32_t,std::uint32_t)override;
     void graphics_write_no_overwrite(const GraphicsView&,std::span<const std::uint8_t>,std::uint32_t,std::uint32_t)override;
     void graphics_write_unused(const GraphicsView&,std::span<const std::uint8_t>)override;
+    std::uint8_t* graphics_shared_bytes(const std::shared_ptr<GraphicsResource>&)override;
     void graphics_write_scattered(std::span<const std::uint32_t>,std::span<const GraphicsScatter>)override;
     void graphics_write_region(const GraphicsView&,std::span<const std::uint8_t>,std::uint32_t,std::uint32_t,std::array<std::uint32_t,6>)override;
     std::vector<std::uint8_t> graphics_read(const GraphicsView&)override;
@@ -3319,6 +3402,7 @@ public:
     bool graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery>,const std::shared_ptr<GraphicsResource>&,std::uint64_t,bool)override;
     void graphics_handoff(NativeGraphics&,const GraphicsView&)override;
     void graphics_mips(const GraphicsView&)override;
+    void graphics_resource_min_lod(const std::shared_ptr<GraphicsResource>&,float)override;
     void graphics_present(const GraphicsView&)override;
     void graphics_capture(const GraphicsDraw&);
     void graphics_trace_dispatch(const GraphicsStage&,std::array<std::uint32_t,3>,const std::shared_ptr<GraphicsResource>&,std::uint32_t);
@@ -3329,6 +3413,18 @@ public:
     void graphics_capture_present(const GraphicsView&);
     void graphics_export_frame(const GraphicsView&,void*,std::size_t,std::uint32_t,std::shared_ptr<void>)override;
     void graphics_flush(bool wait)override{flush(wait);}
+    void graphics_wait_resource(const std::shared_ptr<GraphicsResource>& resource)override{wait_resource(resource);}
+    bool graphics_upload_accepts(const GraphicsUpload& upload)override{return MetalUploadLane::accepts(upload);}
+    std::shared_ptr<const std::atomic<bool>> graphics_upload(std::span<const GraphicsUpload> uploads)override{
+        std::call_once(upload_lane_once_,[&]{upload_lane_=std::make_unique<MetalUploadLane>(device_);upload_lane_ready_.store(upload_lane_.get(),std::memory_order_release);});
+        return upload_lane_->submit(uploads,reset_.reporter());
+    }
+    void graphics_upload_order()override{upload_order(upload_pending());}
+    std::uint64_t upload_pending()const{const auto* lane=upload_lane();if(!lane)return 0;const auto value=lane->submitted();return lane->completed()>=value?0:value;}
+    // 目的緩衝的內容已由 GPU 改寫：CPU 端保留的常數快照失效。寫入由通道的批次紀錄承接，不列入主命令緩衝的寫入標記。
+    void uploads_landed(std::span<const std::shared_ptr<GraphicsResource>> buffers){
+        for(const auto& item:buffers){auto& buffer=metal_resource(item);buffer.gpu_written=true;buffer.constant_bytes_valid=false;}}
+    void upload_order_through(std::uint64_t value){upload_order(value);}
     // D3D12 UAV barrier：開著的 render encoder 有像素 UAV 時結束，讓 barrier 之後的 draw 在新 pass 看見寫入（同 pass 內 draw 間不保證順序）。
     // 運算 encoder 預設依序派送，不需處理。
     void graphics_uav_barrier()override{compute_barrier_pending_=true;if(open_render_ && !open_render_uavs_.empty())end_open_render("uav_barrier");}
@@ -3336,7 +3432,7 @@ public:
     // fence 要在第一個工作之前就存在：若等到第一個使用描述元表的繪製才建立，它之前的 pass 沒有更新過 fence，那次讀取就沒有排序。
     void graphics_order_encoders()override{
         if(encoder_chain_fence_)return;
-        encoder_chain_fence_=[device_ newFence];if(!encoder_chain_fence_)throw std::bad_alloc{};metal_encoder_chain=encoder_chain_fence_;
+        encoder_chain_fence_=[device_ newFence];if(!encoder_chain_fence_)throw std::bad_alloc{};adopt_encoder_chain();
     }
     void graphics_clear_barrier(const std::shared_ptr<GraphicsResource>& resource)override{settle_clears(resource.get());}
     // 有待提交工作就提交；回傳最新 flight 的完成旗標（同一 queue 依序完成，涵蓋先前所有提交）。
@@ -4197,6 +4293,9 @@ std::uint64_t MetalGl::execute(GlOperation op,std::span<const std::uint64_t> a,s
     if(op==GlOperation::Color3f || op==GlOperation::Color4f || op==GlOperation::Color4fv || op==GlOperation::Color4dv)track_color();
     return 0;
 }}
+void metal_uploads_landed(NativeOpenGlContext& native,std::span<const std::shared_ptr<GraphicsResource>> buffers){if(auto* gl=dynamic_cast<MetalGl*>(&native))gl->uploads_landed(buffers);}
+std::uint64_t metal_upload_pending(NativeOpenGlContext& native){auto* gl=dynamic_cast<MetalGl*>(&native);return gl?gl->upload_pending():0;}
+void metal_upload_order(NativeOpenGlContext& native,std::uint64_t value){if(auto* gl=dynamic_cast<MetalGl*>(&native))gl->upload_order_through(value);}
 void metal_fence_relay(NativeOpenGlContext& native,std::shared_ptr<std::atomic<bool>> relay,bool flush){
     if(auto* gl=dynamic_cast<MetalGl*>(&native)){gl->fence_relay(std::move(relay),flush);return;}
     native.graphics_flush(true);relay->store(true,std::memory_order_release);
@@ -4206,6 +4305,15 @@ void metal_timestamp_relay(NativeOpenGlContext& native,const std::shared_ptr<Gra
     if(auto* gl=dynamic_cast<MetalGl*>(&native)){gl->timestamp_into(future);return;}
     future->value=native.graphics_timestamp();future->done.store(true,std::memory_order_release);
 }
+}
+bool graphics_temporal_upscale_available(){
+    if(@available(macOS 13.0,*))return true;
+    return false;
+}
+// 輸出解析度與帶抖動的動態向量由系統版本決定。
+bool graphics_temporal_upscale_motion_options(){
+    if(@available(macOS 27.0,*))return true;
+    return false;
 }
 // MTLCreateSystemDefaultDevice 每個程序第一次呼叫約 50 ms；只為裝置列舉取名稱時改讀 IOKit。
 // 單一 IOAccelerator 的 model 與 Metal 預設裝置的 name 相同（Apple Silicon 實測一致）；
@@ -4276,6 +4384,7 @@ std::uint32_t metal_opengl_window_sample_mask()noexcept{
     }}();
     return mask;
 }
+bool graphics_alternate(const char* name,bool fallback) noexcept {return MetalAlternate::instance().shared_on(name,fallback);}
 std::shared_ptr<NativeOpenGlContext> make_metal_command_thread(std::shared_ptr<NativeOpenGlContext> inner,std::function<void(const std::string&)> on_error){
     return std::make_shared<MetalCommandThread>(std::move(inner),std::move(on_error));}
 }

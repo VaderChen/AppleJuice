@@ -1,6 +1,7 @@
 #include "kernel_clock_layout.h"
 #include "visible_processors.hpp"
 #include "nt_time_bias.h"
+#include "host_time_zone.hpp"
 #include "registry_direct_write.hpp"
 #include "registry_native_status.hpp"
 #include "x64arm/registry_store.hpp"
@@ -234,6 +235,12 @@ void write_system_time(GuestMemory& memory,std::uint64_t address,const std::tm& 
     memory.check(GuestAddress{address},16,Access::Write);for(unsigned i=0;i<8;++i)memory.store(GuestAddress{address+i*2},16,out[i]);
 }
 
+// CRT 的時區名稱與狀態共用一塊客體儲存：標準與夏令名稱各 64 位元組（與 UCRT 的預設緩衝區相同），最後一個位元組記錄
+// 首次本地時間轉換時採用的來源。
+constexpr unsigned crt_zone_name_bytes=64,crt_zone_state=2*crt_zone_name_bytes;
+enum class CrtZoneSource : std::uint8_t {Unset,Environment,System};
+// 夏令時間的起訖：TZ 環境變數採美國規則，未設定 TZ 時採系統時區的規則。
+struct CrtZone {crt_time::Timezone base;std::optional<Zone> rules;};
 struct CrtZoneSetting {
     std::string_view standard="UTC",summer="UTC";
     std::int32_t west{};
@@ -263,33 +270,37 @@ CrtZoneSetting parse_crt_timezone(std::string_view text){
     return {standard,text,(east?-1:1)*(hours*3600+minutes*60+seconds),!text.empty()};
 }
 
-bool crt_local_calendar(std::int64_t utc,const crt_time::Timezone& zone,std::tm& value){
+bool crt_local_calendar(std::int64_t utc,const CrtZone& local,std::tm& value){
+    const auto& zone=local.base;
     auto stamp=static_cast<std::time_t>(utc-zone.west);
     if(!::gmtime_r(&stamp,&value))return false;
     if(!zone.daylight)return true;
     const auto year=static_cast<unsigned>(value.tm_year+1900);
     // TZ 指定夏令名稱時 CRT 採美國規則。起點為標準時間 02:00，終點為夏令時間 02:00。
     const bool modern=year>=2007;
-    const auto start=transition({0,modern?3U:4U,0,modern?2U:1U,2,0,0,0},year);
-    const auto end=transition({0,modern?11U:10U,0,modern?1U:5U,2,0,0,0},year);
+    const auto start=transition(local.rules?local.rules->daylight:SystemTime{0,modern?3U:4U,0,modern?2U:1U,2,0,0,0},year);
+    const auto end=transition(local.rules?local.rules->standard:SystemTime{0,modern?11U:10U,0,modern?1U:5U,2,0,0,0},year);
     if(!start || !end)return false;
-    if(stamp>=*start && stamp<*end+zone.bias){
+    // 南半球的夏令時間跨年，起點晚於終點。
+    const auto finish=*end+zone.bias;
+    if(*start<finish?stamp>=*start && stamp<finish:stamp>=*start || stamp<finish){
         stamp-=zone.bias;
         if(!::gmtime_r(&stamp,&value))return false;
         value.tm_isdst=1;
     }
     return true;
 }
-std::optional<std::int64_t> crt_local_epoch(std::tm& value,std::int64_t maximum,const crt_time::Timezone& zone){
+std::optional<std::int64_t> crt_local_epoch(std::tm& value,std::int64_t maximum,const CrtZone& local){
+    const auto& zone=local.base;
     const int requested=value.tm_isdst;
     const auto civil=::timegm(&value);
     auto utc=static_cast<std::int64_t>(civil)+zone.west;
     if(zone.daylight){
         std::tm candidate{};
-        if(!crt_local_calendar(utc,zone,candidate))return {};
+        if(!crt_local_calendar(utc,local,candidate))return {};
         if(requested>0 || (requested<0 && candidate.tm_isdst))utc+=zone.bias;
     }
-    if(utc<0 || utc>maximum || !crt_local_calendar(utc,zone,value))return {};
+    if(utc<0 || utc>maximum || !crt_local_calendar(utc,local,value))return {};
     return utc;
 }
 }
@@ -300,8 +311,12 @@ MachineTimeZone WindowsServices::current_time_zone() const {
 }
 void WindowsServices::initialize_machine_time_zone() {
     if(runtime_.machine_clock && !runtime_.machine_clock->time_zone_revision())
-        if(const auto zone=registry_time_zone(runtime_.registry))
-            runtime_.machine_clock->set_time_zone(*zone,true);
+    {
+        // 登錄中已設定的時區優先；沒有設定時宿主時鐘沿用宿主的時區，虛擬時鐘維持 UTC。
+        auto zone=registry_time_zone(runtime_.registry);
+        if(!zone && runtime_.host_clock)zone=host_time_zone::current();
+        if(zone && valid_zone(decode_time_zone(*zone)))runtime_.machine_clock->set_time_zone(*zone,true);
+    }
 }
 void WindowsServices::update_time_zone_page(GuestMemory& memory,std::uint64_t filetime,bool force) {
     const auto revision=runtime_.machine_clock?runtime_.machine_clock->time_zone_revision():
@@ -324,22 +339,39 @@ void WindowsServices::update_time_zone_page(GuestMemory& memory,std::uint64_t fi
 }
 void WindowsServices::initialize_crt_timezone_names(GuestMemory& memory){
     const unsigned width=x86_?4U:8U;
-    // 兩個三字母名稱保有固定儲存；最後一個位元組記錄首次本地時間轉換。
-    runtime_.timezone_name=runtime_allocate(memory,std::array<std::uint8_t,9>{'U','T','C',0,'U','T','C',0,0});
+    std::array<std::uint8_t,crt_zone_state+1> bytes{};
+    for(const auto at:{0U,crt_zone_name_bytes}){bytes[at]='U';bytes[at+1]='T';bytes[at+2]='C';}
+    runtime_.timezone_name=runtime_allocate(memory,bytes);
     for(unsigned i=0;i<2;++i)
         memory.store(GuestAddress{runtime_base_.value+crt_time::names_offset+i*width},
-                     static_cast<std::uint8_t>(width*8),runtime_.timezone_name+i*4);
+                     static_cast<std::uint8_t>(width*8),runtime_.timezone_name+i*crt_zone_name_bytes);
 }
 
 void WindowsServices::refresh_crt_timezone(GuestMemory& memory,bool force){
     const auto storage=runtime_.timezone_name;
-    if(!force && memory.load(GuestAddress{storage+8},8))return;
+    if(!force && memory.load(GuestAddress{storage+crt_zone_state},8))return;
     const auto env=crt_environment_value(memory,u"TZ",false);
     const auto text=env?read_ansi(memory,env):std::string{};
+    std::array<std::uint8_t,crt_zone_state+1> bytes{};
+    if(text.empty()){
+        // 未設定 TZ：與 GetTimeZoneInformation 同一份系統時區。
+        const auto data=current_time_zone();const auto zone=decode_time_zone(data);
+        const auto name=[&](unsigned from,unsigned to){
+            std::u16string value;for(unsigned i=0;i<32;++i){const auto c=static_cast<char16_t>(data[from+2*i]|(data[from+2*i+1]<<8));if(!c)break;value.push_back(c);}
+            const auto narrow=utf16_to_ansi(value);std::copy_n(narrow.begin(),std::min<std::size_t>(narrow.size(),crt_zone_name_bytes-1),bytes.begin()+to);
+        };
+        name(4,0);name(88,crt_zone_name_bytes);bytes[crt_zone_state]=static_cast<std::uint8_t>(CrtZoneSource::System);
+        const bool summer=zone.daylight[1] && zone.daylight_bias;
+        memory.write(GuestAddress{storage},bytes);
+        memory.store(GuestAddress{runtime_base_.value+crt_time::timezone_offset},32,static_cast<std::uint32_t>((zone.bias+(zone.standard[1]?zone.standard_bias:0))*60));
+        memory.store(GuestAddress{runtime_base_.value+crt_time::daylight_offset},32,summer);
+        memory.store(GuestAddress{runtime_base_.value+crt_time::dstbias_offset},32,summer?static_cast<std::uint32_t>((zone.daylight_bias-zone.standard_bias)*60):0U);
+        return;
+    }
     const auto setting=parse_crt_timezone(text);
-    std::array<std::uint8_t,9> bytes{};
     std::copy(setting.standard.begin(),setting.standard.end(),bytes.begin());
-    std::copy(setting.summer.begin(),setting.summer.end(),bytes.begin()+4);bytes[8]=1;
+    std::copy(setting.summer.begin(),setting.summer.end(),bytes.begin()+crt_zone_name_bytes);
+    bytes[crt_zone_state]=static_cast<std::uint8_t>(CrtZoneSource::Environment);
     memory.write(GuestAddress{storage},bytes);
     memory.store(GuestAddress{runtime_base_.value+crt_time::timezone_offset},32,static_cast<std::uint32_t>(setting.west));
     memory.store(GuestAddress{runtime_base_.value+crt_time::daylight_offset},32,setting.daylight);
@@ -720,7 +752,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
     const auto names=runtime_base_.value+crt_time::names_offset;
     const auto local_zone=[&](){
         refresh_crt_timezone(memory);
-        return crt_time::timezone(memory,runtime_base_);
+        CrtZone zone{crt_time::timezone(memory,runtime_base_),{}};
+        if(static_cast<CrtZoneSource>(memory.load(GuestAddress{runtime_.timezone_name+crt_zone_state},8))==CrtZoneSource::System)
+            if(const auto system=decode_time_zone(current_time_zone());system.daylight[1])zone.rules=system;
+        return zone;
     };
     const bool narrow_time=symbol.find("32")!=symbol.npos;
     const auto maximum=narrow_time?INT64_C(2147483647):static_cast<std::int64_t>(X64ARM_CRT_TIME64_MAX);
@@ -741,7 +776,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
             const auto zone=local_zone();
             std::tm local{};
             const bool valid=crt_local_calendar(static_cast<std::int64_t>((ticks-epoch)/10000000),zone,local);
-            memory.store(GuestAddress{arg(0)+width+2},16,static_cast<std::uint16_t>(zone.west/60));
+            memory.store(GuestAddress{arg(0)+width+2},16,static_cast<std::uint16_t>(zone.base.west/60));
             memory.store(GuestAddress{arg(0)+width+4},16,valid && local.tm_isdst>0);
         }
     }else if(symbol.starts_with("_utime") || symbol.starts_with("_wutime") || symbol.starts_with("_futime")){
@@ -890,14 +925,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
         const auto phase=zone_period(filetime_to_milliseconds(runtime_.system_filetime()),decode_time_zone(current_time_zone()));
         result=phase && phase->id==2;
     } else if (symbol=="EnumDynamicTimeZoneInformation") {
-        // 內建時區目錄只有 UTC。自訂目前時區不會新增目錄項目。
+        // 目錄依名稱排序，每項為目前年度的規則。自訂目前時區不會新增目錄項目。
+        const auto& zones=host_time_zone::catalog();const auto index=static_cast<std::uint32_t>(arg(0));
         if(!arg(1))result=87;
-        else if(static_cast<std::uint32_t>(arg(0)))result=259;
-        else {
-            memory.write(GuestAddress{arg(1)},utc_time_zone());
-        }
+        else if(index>=zones.size())result=259;
+        else memory.write(GuestAddress{arg(1)},zones[index]);
     } else if (symbol=="GetDynamicTimeZoneInformationEffectiveYears") {
-        // UTC 沒有 Dynamic DST 年度規則；與 Windows 對無規則時區相同回 ERROR_FILE_NOT_FOUND，不寫輸出。
+        // 目錄只有目前年度的規則，沒有 Dynamic DST 年度資料；與 Windows 對無規則時區相同回 ERROR_FILE_NOT_FOUND，不寫輸出。
         if(!arg(0) || !arg(1) || !arg(2))result=87;
         else {memory.check(GuestAddress{arg(0)},432,Access::Read);result=2;}
     } else if (symbol=="GetTimeZoneInformationForYear") {
@@ -989,7 +1023,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_time(GuestState& state,Gues
                     const auto crt_zone=local_zone();
                     const auto zone_pointer=memory.load(GuestAddress{names+(value.tm_isdst>0?(x86_?4:8):0)},x86_?32:64);
                     const auto zone=zone_pointer?crt_time::decode(read_ansi(memory,zone_pointer,256),category.codepage):std::optional<std::u16string>{std::u16string{}};
-                    const auto offset=-crt_zone.west_of_utc(value.tm_isdst>0);
+                    const auto offset=-crt_zone.base.west_of_utc(value.tm_isdst>0);
                     crt_time::Formatter formatter(data,value,zone.value_or(std::u16string{}),offset,static_cast<std::size_t>(arg(1)));auto converted=formatter.run(*format);
                     if(converted.error==crt_time::Error::Invalid){error(0);invalid_parameter=true;}
                     else if(converted.error==crt_time::Error::None){

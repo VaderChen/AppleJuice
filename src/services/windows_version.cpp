@@ -252,6 +252,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_version_install(GuestState&
     co_return finish(result);
     });
 }
+std::optional<std::array<std::uint16_t,4>> WindowsServices::application_file_version(std::u16string_view name){
+    try{
+        const auto opened=filesystem_.open_reader(utf16_to_utf8(runtime_.application_directory+std::u16string(name)),runtime_.application_source,utf16_to_utf8(runtime_.application_directory));
+        if(opened.error)return std::nullopt;
+        const auto bytes=PeReader(*opened.file,opened.metadata.size).version();
+        // VS_FIXEDFILEINFO：簽章、結構版本，接著是檔案版本的高、低 32 位元。
+        for(std::size_t at=0;at+16<=bytes.size();at+=4)if(number(bytes,at,4)==0xfeef04bdU){
+            const auto high=number(bytes,at+8,4),low=number(bytes,at+12,4);
+            return std::array<std::uint16_t,4>{static_cast<std::uint16_t>(high>>16),static_cast<std::uint16_t>(high),static_cast<std::uint16_t>(low>>16),static_cast<std::uint16_t>(low)};
+        }
+    }catch(const std::exception&){}catch(const VersionFailure&){}
+    return std::nullopt;
+}
 std::optional<std::uint32_t> WindowsServices::invoke_version(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(service.symbol.starts_with("VerFindFile") || service.symbol.starts_with("VerInstallFile"))return invoke_version_install(state,memory,service);
     const WindowsCall call(state,memory,service);const bool wide=service.symbol.ends_with('W');std::uint64_t result=0;
@@ -273,7 +286,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_version(GuestState& state,G
         std::vector<std::uint8_t> bytes;
         // 與 LoadLibrary 共用 provider 命名空間；私有路徑的同名檔案仍讀其實際 PE。
         if((key.find('\\')==key.npos || key=="c:\\windows\\system32\\"+name) && builtin_module(name)){
-            const auto host=api_set_target(key,memory,&state).value_or(windows_api_set_host(name));
+            const auto host=api_set_target(key,memory,&state).value_or(windows_module_host(name));
             if(host.empty())throw VersionFailure{126};
             if(host!=name)name=host;
             const auto embedded=detail::builtin_pe_bytes(name,x86_);

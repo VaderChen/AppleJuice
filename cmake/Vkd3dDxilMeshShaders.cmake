@@ -227,14 +227,22 @@ static struct sm6_value *x64arm_flat_constant(struct sm6_parser *sm6, unsigned i
     return dst;
 }
 
-/* A GEP into a flattened aggregate, or a chained GEP into dword-strided groupshared memory. */
+static const struct sm6_index *x64arm_flat_index(const struct sm6_value *value)
+{
+    return value->value_type == VALUE_TYPE_IDXTEMP ? &value->u.idxtemp.index : &value->u.groupsharedmem.index;
+}
+
+/* A GEP into a flattened aggregate, or a chained GEP into dword-strided groupshared or temporary memory. */
 static bool x64arm_flat_gep_applies(const struct sm6_value *value)
 {
     const struct sm6_type *pointee;
 
-    if (value->value_type != VALUE_TYPE_GROUPSHAREDMEM || value->structure_stride != 4 || !sm6_type_is_pointer(value->type))
+    if (value->value_type != VALUE_TYPE_IDXTEMP
+            && (value->value_type != VALUE_TYPE_GROUPSHAREDMEM || value->structure_stride != 4))
         return false;
-    if (value->u.groupsharedmem.index.index)
+    if (!sm6_type_is_pointer(value->type))
+        return false;
+    if (x64arm_flat_index(value)->index)
         return true;
     pointee = value->type->u.pointer.type;
     return !sm6_type_is_array(pointee) || !sm6_type_is_scalar(pointee->u.array.elem_type);
@@ -272,14 +280,15 @@ static bool x64arm_flat_step(struct sm6_parser *sm6, const struct sm6_type **typ
 static enum vkd3d_result x64arm_flat_constexpr_gep(struct sm6_parser *sm6, const struct dxil_record *record,
         struct sm6_value **operands, unsigned int count, struct sm6_value *dst)
 {
-    const struct sm6_value *base = operands[0], *index = base->u.groupsharedmem.index.index;
+    const struct sm6_value *base = operands[0], *index = x64arm_flat_index(base)->index;
     const struct sm6_type *type = base->type->u.pointer.type;
     unsigned int constant = 0, stride, k;
+    struct sm6_index *dst_index;
 
     if (index && !sm6_value_is_constant(index))
     {
         vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_OPERAND,
-                "A constexpr GEP on a dynamically indexed groupshared pointer is not supported.");
+                "A constexpr GEP on a dynamically indexed pointer is not supported.");
         return VKD3D_ERROR_INVALID_SHADER;
     }
     if (index)
@@ -303,9 +312,10 @@ static enum vkd3d_result x64arm_flat_constexpr_gep(struct sm6_parser *sm6, const
                 "Module does not define a pointer type for a constexpr GEP result.");
         return VKD3D_ERROR_INVALID_SHADER;
     }
-    if (!(dst->u.groupsharedmem.index.index = x64arm_flat_constant(sm6, constant)))
+    dst_index = sm6_get_value_index(sm6, dst);
+    if (!(dst_index->index = x64arm_flat_constant(sm6, constant)))
         return VKD3D_ERROR_OUT_OF_MEMORY;
-    dst->u.groupsharedmem.index.is_in_bounds = record->code == CST_CODE_CE_INBOUNDS_GEP;
+    dst_index->is_in_bounds = record->code == CST_CODE_CE_INBOUNDS_GEP;
     return VKD3D_OK;
 }
 
@@ -371,6 +381,20 @@ x64arm_vkd3d_patch("${X64ARM_VKD3D_MESH_DIR}/dxil.c"
 
     if (!(type = sm6_parser_get_type(sm6, record->operands[0])))
         return false;
+    /* x64arm: resource declarations keep their symbol in modules which are not stripped, as external constants or
+     * structs without an initialiser. Resources are accessed through handles, so any use of the value is still an error. */
+    if ((record->operands[1] & GLOBALVAR_FLAG_EXPLICIT_TYPE)
+            && (record->operands[1] >> GLOBALVAR_ADDRESS_SPACE_SHIFT) == ADDRESS_SPACE_DEFAULT
+            && ((record->operands[1] & GLOBALVAR_FLAG_IS_CONSTANT) || !x64arm_flat_dwords(type) || sm6_type_is_struct(type))
+            && !record->operands[2] && record->operands[3] == LINKAGE_EXTERNAL)
+    {
+        dst = sm6_parser_get_current_value(sm6);
+        if (!(dst->type = sm6_type_get_pointer_to_type(type, record->operands[1] >> GLOBALVAR_ADDRESS_SPACE_SHIFT, sm6)))
+            dst->type = type;
+        dst->value_type = VALUE_TYPE_UNDEFINED;
+        ++sm6->value_count;
+        return true;
+    }
     if ((sm6_type_is_array(type) && !sm6_type_is_scalar(type->u.array.elem_type)) || sm6_type_is_struct(type))
     {
         /* x64arm: aggregates are flattened into dwords; only groupshared memory accepts them (see below). */
@@ -608,12 +632,13 @@ x64arm_vkd3d_patch("${X64ARM_VKD3D_MESH_DIR}/dxil.c"
 static void x64arm_flat_gep(struct sm6_parser *dxil, struct function_emission_state *state,
         const struct dxil_record *record, const struct sm6_value *src, unsigned int operand_idx, struct sm6_value *dst)
 {
-    const struct sm6_value *base = src->u.groupsharedmem.index.index, *elem_value, *offset_value = NULL;
+    const struct sm6_value *base = x64arm_flat_index(src)->index, *elem_value, *offset_value = NULL;
     const struct sm6_type *type = src->type->u.pointer.type;
     struct vsir_src_operand offset, term, srcs[2];
     unsigned int constant = 0, stride, id, offset_id = UINT_MAX;
     const struct sm6_value *index_value;
     struct sm6_value *ssa_value;
+    struct sm6_index *dst_index;
     bool dynamic = false, first = true;
 
     if (base && sm6_value_is_constant(base))
@@ -707,8 +732,9 @@ static void x64arm_flat_gep(struct sm6_parser *dxil, struct function_emission_st
                 "Module does not define a pointer type for a GEP instruction.");
         return;
     }
-    dst->u.groupsharedmem.index.index = index_value;
-    dst->u.groupsharedmem.index.is_in_bounds = record->operands[0];
+    dst_index = sm6_get_value_index(dxil, dst);
+    dst_index->index = index_value;
+    dst_index->is_in_bounds = record->operands[0];
 }
 
 static bool x64arm_mesh_require(struct sm6_parser *dxil, unsigned int kind, const char *name)
@@ -1181,3 +1207,85 @@ x64arm_vkd3d_patch("${X64ARM_VKD3D_MESH_SPIRV}"
     builtin = x64arm_mesh_builtin(compiler, builtin);
 
     /* vPrim may be declared in multiple hull shader phases. */]=])
+
+# ---- dxil.c：函式內的結構與巢狀陣列變數 ----
+# 傳給 DispatchMesh 的區域變數直接使用整組共用的 payload；其餘攤平成可索引的暫存陣列。
+x64arm_vkd3d_patch("${X64ARM_VKD3D_MESH_DIR}/dxil.c"
+  [=[static void sm6_parser_emit_alloca(struct sm6_parser *sm6, struct function_emission_state *state)
+{
+]=]
+  [=[/* x64arm: the scalar type of a flattened aggregate when every member has the same type, or else i32. */
+static const struct sm6_type *x64arm_flat_scalar(struct sm6_parser *sm6, const struct sm6_type *type)
+{
+    const struct sm6_type *scalar, *next;
+    unsigned int i;
+
+    while (type->class == TYPE_CLASS_ARRAY || type->class == TYPE_CLASS_VECTOR)
+        type = type->u.array.elem_type;
+    if (type->class != TYPE_CLASS_STRUCT)
+        return type;
+    for (i = 0, scalar = NULL; i < type->u.struc->elem_count; ++i, scalar = next)
+    {
+        next = x64arm_flat_scalar(sm6, type->u.struc->elem_types[i]);
+        if (scalar && next != scalar)
+            return x64arm_i32_type(sm6);
+    }
+    return scalar;
+}
+
+/* x64arm: a local variable passed to DispatchMesh(). Every thread of the group stores its own part of the payload,
+ * so the variable has to be the group's payload memory itself. */
+static bool x64arm_is_payload_alloca(struct sm6_parser *sm6, const struct sm6_type *type)
+{
+    const struct sm6_type *function;
+    size_t i;
+
+    if (sm6->program->x64arm_mesh_kind != 2 || sm6->x64arm_mesh_payload || !sm6_type_is_struct(type))
+        return false;
+    for (i = 0; i < sm6->value_count; ++i)
+    {
+        const struct sm6_value *value = &sm6->values[i];
+
+        if (value->value_type != VALUE_TYPE_FUNCTION || !value->u.function.name
+                || strncmp(value->u.function.name, "dx.op.dispatchMesh.", strlen("dx.op.dispatchMesh.")))
+            continue;
+        function = value->type;
+        if (sm6_type_is_pointer(function))
+            function = function->u.pointer.type;
+        if (function->class != TYPE_CLASS_FUNCTION || !function->u.function->param_count)
+            continue;
+        function = function->u.function->param_types[function->u.function->param_count - 1];
+        if (sm6_type_is_pointer(function) && function->u.pointer.type == type
+                && function->u.pointer.addr_space == ADDRESS_SPACE_DEFAULT)
+            return true;
+    }
+    return false;
+}
+
+static struct vsir_tgsm *x64arm_mesh_declare_payload(struct sm6_parser *sm6, unsigned int dword_count);
+
+static void sm6_parser_emit_alloca(struct sm6_parser *sm6, struct function_emission_state *state)
+{
+    unsigned int x64arm_count = 0;
+]=])
+x64arm_vkd3d_patch("${X64ARM_VKD3D_MESH_DIR}/dxil.c"
+  [=[    if (packed_operands)
+        WARN("Ignoring flags %#"PRIx64".\n", packed_operands);
+
+    if (!(ins = sm6_parser_add_function_instruction(sm6, state)))]=]
+  [=[    if (packed_operands)
+        WARN("Ignoring flags %#"PRIx64".\n", packed_operands);
+
+    if (x64arm_count && x64arm_is_payload_alloca(sm6, type[0]))
+    {
+        if (!x64arm_mesh_declare_payload(sm6, x64arm_count))
+            return;
+        dst->value_type = VALUE_TYPE_GROUPSHAREDMEM;
+        dst->u.groupsharedmem.id = sm6->x64arm_mesh_payload - 1;
+        dst->u.groupsharedmem.index.index = NULL;
+        dst->u.groupsharedmem.index.is_in_bounds = true;
+        dst->structure_stride = 4;
+        return;
+    }
+
+    if (!(ins = sm6_parser_add_function_instruction(sm6, state)))]=])

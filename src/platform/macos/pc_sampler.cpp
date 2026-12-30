@@ -4,6 +4,8 @@
 // H＝宿主映像內的位址（依符號彙整），A＝宿主位址與名稱對照（供 timeline 使用）。X64ARM_PC_SAMPLER_US 調整間隔（預設 1000 微秒）。
 // solo-<pid>.txt 格式相同，只收「當下只有一條執行緒在執行」的取樣，用來找多核工作中無法平行的線段。
 // timeline-<pid>.txt 每次取樣一行：經過微秒、執行中執行緒數、其中執行轉譯碼的數量、各執行緒的「編號:PC」，用來算各時段實際用到幾個核心。
+// X64ARM_PC_SAMPLER_REGISTERS=1 另寫 registers-<pid>.txt：每次取到轉譯碼時的 PC、LR、SP 與 x0～x28（上限 64 MiB），
+// 用來查客體停在不呼叫任何服務的迴圈時正在讀寫哪些位址。
 #include "pc_sampler.hpp"
 
 #include <mach-o/dyld.h>
@@ -75,6 +77,9 @@ void sample_loop(std::string path,std::chrono::microseconds interval) {
     const auto solo_path=path.substr(0,slash)+"/solo-"+path.substr(slash+4);
     std::uint64_t solo_ticks=0;
     auto* timeline=std::fopen((path.substr(0,slash)+"/timeline-"+path.substr(slash+4)).c_str(),"w");
+    const auto* want_registers=std::getenv("X64ARM_PC_SAMPLER_REGISTERS");
+    auto* registers=want_registers && *want_registers=='1'?std::fopen((path.substr(0,slash)+"/registers-"+path.substr(slash+4)).c_str(),"w"):nullptr;
+    std::uint64_t register_bytes=0;
     const auto origin=std::chrono::steady_clock::now();
     std::vector<thread_act_t> threads;
     const auto release=[&] {for(const auto thread:threads)mach_port_deallocate(mach_task_self(),thread);threads.clear();};
@@ -100,11 +105,17 @@ void sample_loop(std::string path,std::chrono::microseconds interval) {
             arm_thread_state64_t state{};size=ARM_THREAD_STATE64_COUNT;
             if(thread_get_state(thread,ARM_THREAD_STATE64,reinterpret_cast<thread_state_t>(&state),&size)==KERN_SUCCESS)
                 {last=static_cast<std::uint64_t>(arm_thread_state64_get_pc(state));++counts[last];++running;
+                    if(registers && register_bytes<UINT64_C(64)<<20 && !names(last).host){
+                        auto written_bytes=std::fprintf(registers,"%llx %llx %llx",static_cast<unsigned long long>(last),
+                            static_cast<unsigned long long>(arm_thread_state64_get_lr(state)),static_cast<unsigned long long>(arm_thread_state64_get_sp(state)));
+                        for(const auto value:state.__x)written_bytes+=std::fprintf(registers," %llx",static_cast<unsigned long long>(value));
+                        written_bytes+=std::fprintf(registers,"\n");if(written_bytes>0)register_bytes+=static_cast<std::uint64_t>(written_bytes);
+                    }
                     if(timeline){translated+=!names(last).host;char text[48];std::snprintf(text,sizeof text," %x:%llx",thread,static_cast<unsigned long long>(last));positions+=text;}}
         }
         if(timeline)std::fprintf(timeline,"%lld %u %u%s\n",static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(now-origin).count()),running,translated,positions.c_str());
         if(running==1){++solo[last];++solo_ticks;}
-        if(now-written>std::chrono::seconds(5)){written=now;if(timeline)std::fflush(timeline);write_histogram(path,counts,ticks,names);write_histogram(solo_path,solo,solo_ticks,names);}
+        if(now-written>std::chrono::seconds(5)){written=now;if(timeline)std::fflush(timeline);if(registers)std::fflush(registers);write_histogram(path,counts,ticks,names);write_histogram(solo_path,solo,solo_ticks,names);}
     }
 }
 }

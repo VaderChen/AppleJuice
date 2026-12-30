@@ -91,7 +91,9 @@ public:
             count_=&lock_.readers_[slot()].dispatch;
             lock_.enter(*count_,[this]{return lock_.dispatch_writer_.load(std::memory_order_seq_cst)!=0;});
         }
-        ~DispatchRead(){if(count_)count_->fetch_sub(1,std::memory_order_release);}
+        ~DispatchRead(){release();}
+        // 放開外層讀鎖前先放開派送讀鎖：狀態寫者持鎖期間可能再取派送寫鎖，留著會互等。之後需要時重新登記。
+        void release() noexcept {if(count_)std::exchange(count_,nullptr)->fetch_sub(1,std::memory_order_release);}
     private:
         ParallelMappingLock& lock_;
         std::atomic<std::uint32_t>* count_{};
@@ -381,6 +383,11 @@ private:
     static inline thread_local std::uint64_t held_cpu_{},held_tick_{};
     static inline thread_local std::chrono::steady_clock::time_point held_since_{};
 };
+// Vulkan 錄製命令與描述元更新的讀鎖是否記為圖形範圍（X64ARM_VULKAN_GRAPHICS_SCOPE=0 關閉，對照用）。
+inline bool vulkan_graphics_scope_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_VULKAN_GRAPHICS_SCOPE");return !value || *value!='0';}();
+    return enabled;
+}
 // worker 服務入口持有的映射共用鎖（其他路徑為空）：D3D11 繪製前置路徑通過資格後可提早放開，之後不再碰客體記憶體。
 // 放開後才失敗時拋 D3D11RelockMapping：完整路徑要讀客體記憶體，由 worker 入口依鎖序（映射 → 圖形）重新取鎖後再呼叫一次。
 ParallelMappingLock& parallel_mapping_mutex() noexcept;

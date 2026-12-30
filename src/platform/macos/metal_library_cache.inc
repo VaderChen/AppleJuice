@@ -11,6 +11,8 @@
 // X64ARM_METAL_HLSLCC_MATH=safe 只把 D3D11 路徑恢復 safe（對照用）。
 // X64ARM_METAL_SHADER_MATH 覆寫全部路徑：safe、fastfunc（safe＋快速超越函式）、relaxed。
 inline bool metal_hlslcc_relaxed() noexcept {static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_HLSLCC_MATH");return !value || std::string_view(value)!="safe";}();return enabled;}
+// 頂點著色器的 MAD 以分開捨入的乘、加執行（與明列 MUL、ADD 的程式一致）；改變轉譯原文，跨程序快取的鍵要分開。
+inline bool metal_separate_vertex_mad() noexcept {static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_VERTEX_SEPARATE_MAD");return !value || std::string_view(value)!="0";}();return enabled;}
 // 產生的 MSL 以 3.1 為上限（SPIRV-Cross 的 set_msl_version 與 HLSLcc），編譯時也明確指定同一版本。不指定就使用系統最新版本，
 // 而新版標準庫的貼圖型別樣板在每份著色器都要重新具現化，編譯時間是 3.1 的數倍，
 // 輸出的 GPU 指令則相同。X64ARM_METAL_LANGUAGE=default 改用系統預設（對照用）。

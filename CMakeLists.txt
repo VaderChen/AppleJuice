@@ -281,9 +281,9 @@ target_sources(x64arm_windows PRIVATE src/services/windows_tls.cpp src/services/
     src/services/registry_store.cpp src/services/network_registry.cpp src/services/guest_strings.cpp src/services/ansi_codepage.cpp src/services/windows_shell.cpp
     src/services/windows_shell_execute.cpp src/services/windows_shell_notify.cpp src/services/windows_shell_item.cpp src/services/windows_shell_desktop.cpp)
 target_sources(x64arm_windows PRIVATE src/services/shared_wake.cpp)
-target_sources(x64arm_windows PRIVATE src/services/machine_clock.cpp)
+target_sources(x64arm_windows PRIVATE src/services/machine_clock.cpp src/services/host_time_zone.cpp)
 target_sources(x64arm_windows PRIVATE include/x64arm/machine_shutdown.hpp src/services/machine_shutdown.cpp src/services/windows_shutdown.cpp)
-target_sources(x64arm_windows PRIVATE src/services/gpu_memory.cpp src/services/resource_usage.cpp src/services/windows_mapping.cpp src/platform/system_performance.cpp src/platform/processor_information.cpp src/services/named_pipe.cpp src/services/windows_pipes.cpp src/services/shared_event.cpp src/services/shared_job.cpp src/services/windows_jobs.cpp src/services/windows_opengl.cpp src/services/windows_angle.cpp src/services/angle_api.cpp src/services/windows_process.cpp src/services/windows_handle_transfer.cpp src/services/file_position.cpp src/services/shared_file_state.cpp src/services/shared_file_table.cpp src/services/windows_hooks.cpp src/services/windows_activation.cpp src/services/windows_graphics_compat.cpp src/services/windows_legacy_gdi.cpp src/services/windows_legacy_user.cpp src/services/windows_kernel_driver.cpp)
+target_sources(x64arm_windows PRIVATE src/services/gpu_memory.cpp src/services/resource_usage.cpp src/services/windows_mapping.cpp src/platform/system_performance.cpp src/platform/processor_information.cpp src/services/named_pipe.cpp src/services/windows_pipes.cpp src/services/shared_event.cpp src/services/shared_job.cpp src/services/windows_jobs.cpp src/services/windows_opengl.cpp src/services/windows_angle.cpp src/services/angle_api.cpp src/services/windows_process.cpp src/services/windows_handle_transfer.cpp src/services/file_position.cpp src/services/shared_file_state.cpp src/services/shared_file_table.cpp src/services/session_reclaim.cpp src/services/windows_hooks.cpp src/services/windows_activation.cpp src/services/windows_graphics_compat.cpp src/services/windows_legacy_gdi.cpp src/services/windows_legacy_user.cpp src/services/windows_kernel_driver.cpp)
 target_sources(x64arm_windows PRIVATE src/services/windows_profile.cpp src/services/windows_legacy_devices.cpp src/services/windows_avifil32.cpp src/services/windows_avi_disk.cpp src/services/avi_frame_decode.cpp src/services/windows_vtable_proxy.cpp src/services/windows_shell_idlist.cpp src/services/windows_locale.cpp src/services/windows_fonts.cpp src/services/windows_theme.cpp src/services/windows_properties.cpp)
 target_sources(x64arm_windows PRIVATE src/services/windows_crt_character.cpp)
 target_sources(x64arm_windows PRIVATE src/services/windows_version.cpp)
@@ -452,12 +452,22 @@ if(X64ARM_CROSS_ARCH_PROFILE AND X64ARM_NATIVE_JIT)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   target_compile_definitions(x64arm PRIVATE X64ARM_CLI_BUNDLE_PATH="x64arm.app/Contents/MacOS/x64arm")
   # 引擎與需要原生 MMU 的測試沿用同一封裝及既有授權，不把未授權的 16 KiB 程序當成原生驗收。
+  # 引擎隨附 MoltenVK（Vulkan 程式的後端）；找不到時執行期改搜尋系統安裝的 Vulkan loader／MoltenVK。
+  find_library(X64ARM_MOLTENVK_LIBRARY NAMES libMoltenVK.dylib PATHS /opt/homebrew/lib /usr/local/lib)
+  if(NOT X64ARM_MOLTENVK_LIBRARY)
+    message(WARNING "找不到 libMoltenVK.dylib（可用 brew install molten-vk 安裝，或設定 X64ARM_MOLTENVK_LIBRARY）；成品不隨附 Vulkan 後端")
+  endif()
   function(x64arm_cross_arch_bundle target)
+    set(vulkan)
+    if(target STREQUAL "x64arm" AND X64ARM_MOLTENVK_LIBRARY)
+      set(vulkan --vulkan-library "${X64ARM_MOLTENVK_LIBRARY}")
+      set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${X64ARM_MOLTENVK_LIBRARY}")
+    endif()
     add_custom_command(TARGET ${target} POST_BUILD
       COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/bundle_cross_architecture.py"
         --binary "$<TARGET_FILE:${target}>" --output "${CMAKE_CURRENT_BINARY_DIR}/${target}.app"
         --profile "${X64ARM_CROSS_ARCH_PROFILE}" --identity "${X64ARM_CODESIGN_IDENTITY}"
-        --identifier "${X64ARM_CODESIGN_IDENTIFIER_PREFIX}.x64arm"
+        --identifier "${X64ARM_CODESIGN_IDENTIFIER_PREFIX}.x64arm" ${vulkan}
       VERBATIM COMMENT "建立 ${target} 已授權 TSO／4 KiB 的 bundle")
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/scripts/bundle_cross_architecture.py" "${X64ARM_CROSS_ARCH_PROFILE}")
   endfunction()

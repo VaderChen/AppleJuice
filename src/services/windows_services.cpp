@@ -3,6 +3,7 @@
 #include "../platform/macos/pc_sampler.hpp"
 #endif
 #include "kernel_clock_layout.h"
+#include "shared_clock_page.hpp"
 #include "event_waiter_match.hpp"
 #include "idle_cost.hpp"
 #include "cng_config_notify.hpp"
@@ -251,6 +252,7 @@
 #include "x64arm/security_access.hpp"
 #include "windows_globalroot_path.hpp"
 #include "file_open_prefetch.hpp"
+#include "pipeline_shader_prepare.hpp"
 #include "heap_state_writer.hpp"
 #include "windows_profile_security.hpp"
 #include "windows_processor_features.hpp"
@@ -278,6 +280,7 @@
 #include "autorelease_scope.hpp"
 namespace x64arm::detail {void peek_idle_invalidate() noexcept;}
 namespace x64arm::detail {std::atomic<bool>& d3d11_stream_full_request() noexcept;} // d3d11_command_stream.inc
+namespace x64arm::detail {bool d3d11_device_creation_service(std::string_view) noexcept;} // windows_d3d11.cpp
 // 定義於 windows_rtti.cpp：RTTI 轉型的純計算版（worker 與協調者本地路徑共用）。
 namespace x64arm {std::optional<std::uint64_t> rtti_dynamic_cast_x64(const GuestMemory& memory,std::uint64_t object,std::uint64_t vf_delta,std::uint64_t source_type,std::uint64_t target_type) noexcept;
 std::optional<std::uint64_t> rtti_cast_to_void(const GuestMemory& memory,std::uint64_t object,bool x86) noexcept;}
@@ -506,6 +509,36 @@ WindowsServices::~WindowsServices(){
         static_cast<unsigned long long>(io_wait_stats_.packets),static_cast<unsigned long long>(io_wait_stats_.timeouts),
         static_cast<unsigned long long>(io_wait_stats_.immediate),static_cast<unsigned long long>(io_wait_stats_.waits));
 }
+namespace detail {
+// 每幀輪詢的小型查詢：只讀寫本程序的宿主表、共享紀錄與參數緩衝區，不阻塞、不排程、不啟動回呼，不必全體靜止。
+// SteamAPI 每幀都以「讀登錄取得 Steam 的程序代碼→OpenProcess→GetExitCodeProcess→關閉」確認 Steam 是否執行，
+// 遊戲每秒約 200 組、每組 5～6 次服務原本每次全停。依物件狀態決定的資格見 resident_coordinated_service 的 local_query。
+// X64ARM_LOCAL_QUERY_FAMILIES=<位元遮罩> 個別開啟（0 全關）：1 程序查詢、2 登錄讀取、4 語系、8 視窗／DPI、16 交換鏈描述、32 NT 檔案讀寫、
+// 64 版本與錯誤模式、128 已載入模組的查找與參照、256 檔案屬性。
+bool local_query_enabled(unsigned family) noexcept {
+    static const unsigned mask=[] {
+        const auto* plain=std::getenv("X64ARM_LOCAL_PLAIN_SERVICE");if(plain && std::string_view(plain)=="0")return 0U;
+        const auto* value=std::getenv("X64ARM_LOCAL_QUERY_FAMILIES");return value?static_cast<unsigned>(std::strtoul(value,nullptr,0)):~0U;}();
+    return (mask&family)!=0;
+}
+}
+namespace {
+// 診斷 X64ARM_TRACE_LOCAL_REFUSAL=1：協調者本地服務交回全體靜止路徑的服務與拒絕點（原始檔與行號、回呼續行代碼或例外文字），
+// 依次數加倍時列出，用來找還有哪些輪詢落在全停。
+void trace_local_refusal(std::string_view symbol,std::string_view where,unsigned line,unsigned detail) noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_TRACE_LOCAL_REFUSAL");return value && std::string_view(value)=="1";}();
+    if(!enabled)return;
+    try{
+        static std::mutex mutex;static std::map<std::string,std::uint64_t> counts;
+        const auto slash=line?where.find_last_of('/'):std::string_view::npos;
+        const auto key=std::string(symbol)+" "+std::string(slash==std::string_view::npos?where:where.substr(slash+1))+":"+std::to_string(line)+" detail="+std::to_string(detail);
+        const std::lock_guard lock(mutex);
+        if(counts.size()>=4096 && !counts.contains(key))return;
+        const auto count=++counts[key];
+        if(std::has_single_bit(count))std::fprintf(stderr,"local_refusal %s count=%llu\n",key.c_str(),static_cast<unsigned long long>(count));
+    }catch(...){}
+}
+}
 bool WindowsServices::local_regular_file(std::uint64_t handle) const {
     const auto found=files_.find(handle);
     return found!=files_.end() && found->second.native && !found->second.pipe && !found->second.serial && !found->second.hid &&
@@ -530,6 +563,8 @@ bool WindowsServices::local_close_eligible(std::uint64_t handle) const {
     }
     // 本程序未具名、非檔案的 section：view 自己持有內容參照，關閉只從表格移除，宿主資源由背景釋放（見 SectionReaper）。
     if(plain_mapping_handle(handle))return true;
+    // 其他程序（或本程序）的程序 handle：關閉只移除 handle 表項目與共享紀錄的參照；子程序物件與偵錯器持有者留在完整路徑。
+    if(detail::local_query_enabled(1) && plain_process_handle(handle))return !waited();
     const auto object=runtime_.wait_objects.find(handle);
     if(!local_sync_close || object==runtime_.wait_objects.end() || (object->second.kind!=WaitObject::Kind::Event && object->second.kind!=WaitObject::Kind::Semaphore) ||
        object->second.shared_event || !object->second.name.empty())return false;
@@ -591,6 +626,10 @@ void WindowsServices::set_host_clock(GuestMemory& memory, bool enabled) {
     if (runtime_.host_clock == enabled) return;
     if (runtime_.clock_ticks || runtime_.machine_clock) throw std::logic_error("時鐘模式必須在客體開始執行前設定");
     runtime_.host_clock = enabled;
+    // 唯讀映射只由宿主改寫，位址在程序存續期間不變；計數指令的時鐘由執行進度決定，不需要宿主時脈。
+    shared_clock_page_.reset();
+    if(enabled)if(const auto page=memory.readable_prefix(GuestAddress{windows_address_layout::shared_user_data},GuestMemory::guest_page_size);page.size()==GuestMemory::guest_page_size)
+        shared_clock_page_=std::make_shared<detail::SharedClockPage>(const_cast<std::uint8_t*>(page.data()));
     if (enabled) {
         // 宿主 steady epoch 在各程序相同，父子 QPC／uptime 不可各自從零開始。
         const auto absolute = UINT64_C(116444736000000000) + static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::duration<std::int64_t,std::ratio<1,10000000>>>(std::chrono::system_clock::now().time_since_epoch()).count());
@@ -633,6 +672,7 @@ void WindowsServices::retired(GuestMemory& memory, std::uint64_t instructions) {
     } else runtime_.clock_ticks += instructions;
     // 一次快照同時提供單調與系統時間，避免 synchronize 後又重新同步。宿主時鐘已在上方讀過，快照直接沿用
     // （每個常駐服務收尾原本連讀三次硬體計數器，DQ3 讀檔後主執行緒約 10% 在讀時鐘）。
+    const auto host_ticks=runtime_.clock_ticks;
     const auto time=runtime_.host_clock?runtime_.system_time_state_fresh():runtime_.system_time_state();runtime_.clock_ticks=time.monotonic;
     std::array<std::uint8_t, 24> times{};
     if constexpr (std::endian::native == std::endian::little) {
@@ -652,6 +692,9 @@ void WindowsServices::retired(GuestMemory& memory, std::uint64_t instructions) {
             for (unsigned byte = 0; byte < 4; ++byte) times[item * 12 + 8 + byte] = static_cast<std::uint8_t>(value >> (32 + byte * 8));
         }
     }
+    // 客體長時間純運算時由宿主執行緒補寫這頁（shared_clock_page.hpp）；兩邊依序寫入，時間不倒退。
+    std::optional<detail::SharedClockPage::Hold> page_hold;
+    if(shared_clock_page_){page_hold.emplace(shared_clock_page_->busy());if(!shared_clock_page_->record(host_ticks,time.monotonic,time.filetime))return;}
     memory.update_readonly(GuestAddress{0x7ffe0008}, times);
     // TickCount（KSYSTEM_TIME，0x320）與 TickCountLowDeprecated（0x000）以 15.625 ms 為一刻（TickCountMultiplier 0x0fa00000），
     // GetTickCount 的內嵌版本以 (TickCount×Multiplier)>>24 換算毫秒；刻度改變時才改寫。
@@ -675,7 +718,7 @@ void WindowsServices::retired(GuestMemory& memory, std::uint64_t instructions) {
 }
 // KUSER_SHARED_DATA（0x7ffe0000，唯讀）：Windows 每個程序都映射同一頁系統資料，內嵌的 GetTickCount、RtlGetNtVersionNumbers、
 // IsProcessorFeaturePresent，以及 Steam、反作弊與防護層會直接讀取。版本、產品類型、處理器功能、XState、DEP、QPC 頻率、
-// 處理器數量與時區沿用對應 API 的同一來源；時間欄位（InterruptTime、SystemTime、TickCount）由 retired 更新。
+// 處理器數量與時區沿用對應 API 的同一來源；時間欄位（InterruptTime、SystemTime、TickCount）由 retired 更新，客體純運算時由 shared_clock_page.hpp 補寫。
 // QpcBypassEnabled 維持 0：客體沒有可直接讀取的 TSC 換算參數，QueryPerformanceCounter 一律經系統呼叫。
 void WindowsServices::map_shared_user_data(GuestMemory& memory) {
     std::vector<std::uint8_t> page(GuestMemory::guest_page_size);
@@ -4956,14 +4999,7 @@ bool graphics_context_service(std::size_t runtime_index) noexcept {
 // （QueryInterface、GetImmediateContext、命令列表、交換鏈與 DXGI 表面）、涉及視窗／輸出、裝置鎖、Effects／反射與
 // 視訊的方法；實際物件種類與 Map／Unmap 的持久映射另由 d3d11_local_eligible 核對。裝置的資源、view、狀態物件、
 // 著色器、輸入佈局與查詢建立會配置 heap，只在協調者本地執行（圖形 worker 不借用 heap，見 graphics_worker_service）。
-bool device_creation_service(std::string_view symbol) noexcept {
-    constexpr std::string_view names[]{"CreateBuffer","CreateTexture1D","CreateTexture2D","CreateTexture3D",
-        "CreateShaderResourceView","CreateUnorderedAccessView","CreateRenderTargetView","CreateDepthStencilView","CreateInputLayout",
-        "CreateVertexShader","CreateGeometryShader","CreateGeometryShaderWithStreamOutput","CreatePixelShader","CreateHullShader",
-        "CreateDomainShader","CreateComputeShader","CreateBlendState","CreateDepthStencilState","CreateRasterizerState",
-        "CreateSamplerState","CreateQuery","CreatePredicate","CreateCounter"};
-    return std::find(std::begin(names),std::end(names),symbol)!=std::end(names);
-}
+bool device_creation_service(std::string_view symbol) noexcept {return detail::d3d11_device_creation_service(symbol);}
 bool graphics_local_service(std::size_t runtime_index) noexcept {
     static const std::vector<bool> table=[] {
         // GetFullscreenState／Desc 只在圖形鎖下讀交換鏈狀態（UE 每幀一次），輸出頁由 graphics_worker_outputs_private 核對，不必回協調者。
@@ -5234,6 +5270,8 @@ bool WindowsServices::vulkan_fast_scalar(ResidentScalarCall& call,GuestMemory& m
         // RAX、RCX、RDX、RBX、RSP、RBP、RSI、RDI、R8～R15 的順序存在框架 +0。以 RSP 欄位核對版面，不符就交回原路徑。
         const auto* frame=reinterpret_cast<const std::uint64_t*>(reinterpret_cast<const std::uint8_t*>(&call)-416);
         if(frame[4]!=call.stack)return false;
+        // 只讀客體參數並呼叫宿主，不碰執行緒與等待狀態：記為圖形範圍，協調者改同步狀態（事件、換手）時兩邊不必互等。
+        const detail::ParallelMappingLock::GraphicsScope scope(detail::ParallelMappingLock::split() && detail::vulkan_graphics_scope_enabled());
         const std::shared_lock mapping_guard(detail::parallel_mapping_mutex());
         const auto stack=memory.native_window(GuestAddress{call.stack},1);
         if(!stack.data || stack.after<8)return false;
@@ -5416,7 +5454,7 @@ bool d3d12_swap_query(std::string_view symbol) noexcept {
     const auto member=symbol.substr(5);
     return member=="GetCurrentBackBufferIndex" || member=="GetBuffer" || member=="GetFullscreenState" ||
            member=="GetFrameStatistics" || member=="GetLastPresentCount" || member=="GetHwnd" ||
-           member=="GetDesc1" || member=="GetSourceSize" || member=="GetBackgroundColor" ||
+           member=="GetDesc1" || (member=="GetDesc" && detail::local_query_enabled(16)) || member=="GetSourceSize" || member=="GetBackgroundColor" ||
            member=="GetRotation" || member=="GetMaximumFrameLatency";
 }
 bool d3d12_local_service_category(std::string_view symbol) noexcept;
@@ -5425,7 +5463,7 @@ bool d3d12_local_service(std::string_view symbol) noexcept {
     static const unsigned mask=[] {const auto* value=std::getenv("X64ARM_TRACE_LOCAL_D3D12_MASK");return value?static_cast<unsigned>(std::strtoul(value,nullptr,0)):0x7ffU;}();
     if(mask!=0x7ffU){
         unsigned bit=0;
-        if(symbol=="Resource.QueryInterface" || symbol.ends_with(".GetDevice") || symbol=="Resource.GetHeapProperties" ||
+        if(symbol.ends_with(".QueryInterface") || symbol.ends_with(".GetDevice") || symbol=="Resource.GetHeapProperties" ||
            (d3d12_swap_query(symbol) && symbol!="Swap.GetFrameStatistics" && symbol!="Swap.GetLastPresentCount") ||
            symbol=="Queue.GetDesc")bit=1;
         else if(symbol.starts_with("Device.CreatePlacedResource") || symbol.starts_with("Device.CreateCommittedResource") ||
@@ -5438,7 +5476,7 @@ bool d3d12_local_service(std::string_view symbol) noexcept {
         else if(symbol=="Queue.Signal" || symbol=="Fence.Signal" || symbol=="Fence.SetEventOnCompletion")bit=512;
         else if(symbol=="Swap.Present" || symbol=="Swap.Present1")bit=1024;
         else if(symbol.starts_with("Device.MakeResident") || symbol=="Device.Evict" || symbol=="Device.SetResidencyPriority" || symbol.ends_with("Subresource") ||
-                symbol.starts_with("Device.GetResourceAllocationInfo") || symbol=="Device.GetCopyableFootprints" || symbol=="Device.CheckFeatureSupport" || symbol=="Device.GetNodeCount" ||
+                symbol.starts_with("Device.GetResourceAllocationInfo") || symbol.starts_with("Device.GetCopyableFootprints") || symbol=="Device.CheckFeatureSupport" || symbol=="Device.GetNodeCount" ||
                 symbol=="Device.GetResourceTiling")bit=256;
         else bit=64;
         if(!(mask&bit))return false;
@@ -5451,7 +5489,8 @@ bool d3d12_local_service_category(std::string_view symbol) noexcept {
     static const bool local_query=[] {const auto* value=std::getenv("X64ARM_LOCAL_D3D12_QUERY");return !value || std::string_view(value)!="0";}();
     // GetDevice 是 ID3D12DeviceChild 的共用方法，各種物件都相同（只查所屬裝置的介面並加計數；交換鏈回傳命令佇列），整個家族一併本地；
     // worker 版（d3d12_worker_get_device）交回時也落在這裡。原本只有 Resource.GetDevice 在清單內，其餘每次全停。
-    if(local_query && (symbol=="Resource.QueryInterface" || symbol.ends_with(".GetDevice") || symbol=="Resource.GetHeapProperties" ||
+    // QueryInterface 對每種物件都是同一段：核對介面鏈、加計數、回傳同一指標，同樣整個家族本地。
+    if(local_query && (symbol=="Resource.QueryInterface" || (symbol.ends_with(".QueryInterface") && detail::local_query_enabled(16)) || symbol.ends_with(".GetDevice") || symbol=="Resource.GetHeapProperties" ||
        d3d12_swap_query(symbol) || symbol=="Queue.GetDesc"))return true;
     // 每幀的時脈查詢：只讀佇列時脈（頻率為常數、校正值讀宿主時鐘），寫回參數緩衝區；
     // 不建立物件、不等 GPU、不啟動回呼。FH6 標題每幀各呼叫一次，原本每次全體靜止（每秒約 400 次）。同屬 X64ARM_LOCAL_D3D12_QUERY。
@@ -5492,7 +5531,7 @@ bool d3d12_local_service_category(std::string_view symbol) noexcept {
         "Device.CopyDescriptors","Device.CopyDescriptorsSimple","Device.CreateConstantBufferView","Device.CreateShaderResourceView",
         "Device.CreateUnorderedAccessView","Device.CreateRenderTargetView","Device.CreateDepthStencilView","Device.CreateSampler",
         "Device.GetDescriptorHandleIncrementSize","Device.GetResourceAllocationInfo","Device.GetResourceAllocationInfo1","Device.GetResourceAllocationInfo2",
-        "Device.GetResourceAllocationInfo3","Device.GetCopyableFootprints","Device.CheckFeatureSupport","Device.GetNodeCount","DescriptorHeap.GetCPUDescriptorHandleForHeapStart","DescriptorHeap.GetGPUDescriptorHandleForHeapStart",
+        "Device.GetResourceAllocationInfo3","Device.GetCopyableFootprints","Device.GetCopyableFootprints1","Device.CheckFeatureSupport","Device.GetNodeCount","DescriptorHeap.GetCPUDescriptorHandleForHeapStart","DescriptorHeap.GetGPUDescriptorHandleForHeapStart",
         "DescriptorHeap.GetDesc","Heap.GetDesc","Resource.GetGPUVirtualAddress","Resource.GetDesc","Fence.GetCompletedValue","Allocator.Reset","Queue.Wait",
         // 駐留管理：統一記憶體恆駐留，只核對物件表後回 S_OK（EnqueueMakeResident 會推進 fence、觸發事件，不在此列）。
         //《古墓奇兵：暗影》Benchmark 每秒約 51 次 MakeResident 原本每次全停。worker 版仍由 X64ARM_WORKER_D3D12_RESIDENCY=1 對照。
@@ -5528,11 +5567,15 @@ bool d3d12_worker_symbol(std::string_view symbol) noexcept {
     if(symbol.ends_with(".SetName") || symbol.find("PrivateData")!=std::string_view::npos)return false;
     if(symbol.starts_with("List."))return true;
     if(d3d12_worker_residency_service(symbol))return true;
+    if(pipeline_shader_prepare::service(symbol))return pipeline_shader_prepare::enabled();
     if(symbol=="Resource.GetDesc" || symbol=="DescriptorHeap.GetDesc")return display_identity::parallel_graphics_descriptions();
+    // 堆積屬性與堆積／佇列描述同樣只讀橋接層表格並寫回固定大小的輸出（worker 先核對輸出頁）。X64ARM_WORKER_D3D12_HEAP_QUERY=0 關閉。
+    static const bool heap_queries=[] {const auto* value=std::getenv("X64ARM_WORKER_D3D12_HEAP_QUERY");return !value || std::string_view(value)!="0";}();
+    if(symbol=="Resource.GetHeapProperties" || symbol=="Heap.GetDesc" || symbol=="Queue.GetDesc")return heap_queries;
     // 複製佈局只依描述計算、分塊資訊只讀橋接層的磚表，兩者只寫回輸出（worker 先核對輸出頁，見 windows_parallel_services.cpp）。
     // FH6 公路每秒約 300＋170 次原本都往返協調者。X64ARM_WORKER_D3D12_LAYOUT=0 關閉。
     static const bool layouts=[] {const auto* value=std::getenv("X64ARM_WORKER_D3D12_LAYOUT");return !value || std::string_view(value)!="0";}();
-    if(symbol=="Device.GetCopyableFootprints" || symbol=="Device.GetResourceTiling")return layouts;
+    if(symbol=="Device.GetCopyableFootprints" || symbol=="Device.GetCopyableFootprints1" || symbol=="Device.GetResourceTiling")return layouts;
     static constexpr std::string_view names[]{
         "Device.CopyDescriptors","Device.CopyDescriptorsSimple","Device.CreateConstantBufferView","Device.CreateShaderResourceView",
         "Device.CreateUnorderedAccessView","Device.CreateRenderTargetView","Device.CreateDepthStencilView","Device.CreateSampler",
@@ -5580,6 +5623,56 @@ bool local_gdi_region_enabled() noexcept {
         return (!plain || std::string_view(plain)!="0") && (!value || std::string_view(value)!="0");}();
     return enabled;
 }
+bool local_process_query(const WindowsServiceDescriptor& descriptor) noexcept {
+    return detail::local_query_enabled(1) && descriptor.family=="kernel32.dll" &&
+        (descriptor.symbol=="OpenProcess" || descriptor.symbol=="GetExitCodeProcess" || descriptor.symbol=="GetProcessId");
+}
+// 唯讀登錄存取與關閉登錄 handle；建立、寫入、刪除、通知與載入 hive 不在此列。
+bool local_registry_query(const WindowsServiceDescriptor& descriptor) noexcept {
+    if(!detail::local_query_enabled(2) || descriptor.family!="advapi32.dll")return false;
+    static constexpr std::string_view names[]{"RegOpenKeyA","RegOpenKeyW","RegOpenKeyExA","RegOpenKeyExW","RegQueryValueA","RegQueryValueW",
+        "RegQueryValueExA","RegQueryValueExW","RegGetValueA","RegGetValueW","RegEnumKeyA","RegEnumKeyW","RegEnumKeyExA","RegEnumKeyExW",
+        "RegEnumValueA","RegEnumValueW","RegQueryInfoKeyA","RegQueryInfoKeyW","RegCloseKey"};
+    return std::find(std::begin(names),std::end(names),descriptor.symbol)!=std::end(names);
+}
+// 字串比較、對應、分類與地區資料的讀取：輸出只由輸入、ICU 資料與執行緒的地區設定決定。
+bool local_locale_query(const WindowsServiceDescriptor& descriptor) noexcept {
+    if(!detail::local_query_enabled(4) || descriptor.family!="kernel32.dll")return false;
+    static constexpr std::string_view names[]{"CompareStringA","CompareStringW","CompareStringEx","CompareStringOrdinal","LCMapStringA","LCMapStringW","LCMapStringEx",
+        "GetStringTypeA","GetStringTypeW","GetStringTypeExA","GetStringTypeExW","FoldStringA","FoldStringW","GetLocaleInfoA","GetLocaleInfoW","GetLocaleInfoEx",
+        "GetThreadLocale","GetThreadUILanguage","IsValidLocale","IsValidLocaleName","LocaleNameToLCID","LCIDToLocaleName","ConvertDefaultLocale"};
+    return std::find(std::begin(names),std::end(names),descriptor.symbol)!=std::end(names);
+}
+// 系統版本的比對與查詢、錯誤模式：只讀固定的虛擬版本、KUSER 頁與參數，錯誤模式只改程序或執行緒的欄位。
+bool local_version_query(const WindowsServiceDescriptor& descriptor) noexcept {
+    if(!detail::local_query_enabled(64) || (descriptor.family!="kernel32.dll" && descriptor.family!="ntdll.dll"))return false;
+    static constexpr std::string_view names[]{"VerSetConditionMask","VerifyVersionInfoA","VerifyVersionInfoW","RtlVerifyVersionInfo","GetVersion","GetVersionExA","GetVersionExW",
+        "RtlGetVersion","RtlGetNtVersionNumbers","GetErrorMode","SetErrorMode","GetThreadErrorMode","SetThreadErrorMode"};
+    return std::find(std::begin(names),std::end(names),descriptor.symbol)!=std::end(names);
+}
+// 已載入模組的查找與參照計數（見 WindowsServices::reference_loaded_module）。
+bool local_module_reference(const WindowsServiceDescriptor& descriptor) noexcept {
+    if(!detail::local_query_enabled(128) || descriptor.family!="kernel32.dll")return false;
+    static constexpr std::string_view names[]{"LoadLibraryA","LoadLibraryW","LoadLibraryExA","LoadLibraryExW","FreeLibrary","GetModuleHandleA","GetModuleHandleW"};
+    return std::find(std::begin(names),std::end(names),descriptor.symbol)!=std::end(names);
+}
+// 視窗關係、鍵盤配置與 DPI 感知的讀取（SetThreadDpiAwarenessContext 只改執行緒表的欄位）。SystemParametersInfo 依動作判定，見 local_query。
+bool local_window_query(const WindowsServiceDescriptor& descriptor) noexcept {
+    if(!detail::local_query_enabled(8))return false;
+    if(descriptor.family=="shcore.dll")return descriptor.symbol=="GetDpiForMonitor";
+    if(descriptor.family!="user32.dll")return false;
+    static constexpr std::string_view names[]{"GetKeyboardLayout","GetKeyboardLayoutNameA","GetKeyboardLayoutNameW","GetKeyboardLayoutList","IsWindowUnicode","IsChild","GetThreadDpiAwarenessContext","SetThreadDpiAwarenessContext",
+        "GetWindowDpiAwarenessContext","GetAwarenessFromDpiAwarenessContext","GetDpiFromDpiAwarenessContext","AreDpiAwarenessContextsEqual","IsValidDpiAwarenessContext",
+        "GetDpiForWindow","GetDpiForSystem","GetSystemMetricsForDpi"};
+    return std::find(std::begin(names),std::end(names),descriptor.symbol)!=std::end(names);
+}
+// SystemParametersInfo 的讀取動作；設定動作會寫入桌面狀態並廣播 WM_SETTINGCHANGE，留在完整路徑。
+bool local_system_parameter_read(std::uint32_t action) noexcept {
+    if(action>=0x1000)return !(action&1U);
+    static constexpr std::uint32_t reads[]{0x01,0x03,0x05,0x0a,0x0e,0x10,0x12,0x16,0x19,0x1b,0x1f,0x26,0x29,0x2b,0x2d,0x30,0x32,0x34,0x36,0x38,0x3a,0x3c,0x3e,
+        0x42,0x44,0x46,0x48,0x4a,0x4f,0x50,0x53,0x54,0x56,0x59,0x5c,0x5e,0x5f,0x62,0x64,0x66,0x68,0x6a,0x6c,0x6e,0x70,0x72,0x73};
+    return std::find(std::begin(reads),std::end(reads),action)!=std::end(reads);
+}
 bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_LOCAL_PLAIN_SERVICE");return !value || std::string_view(value)!="0";}();
     if(!enabled)return false;
@@ -5610,10 +5703,16 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
         // 交回完整路徑。FH6 標題主執行緒每幀一次。X64ARM_LOCAL_STACK_TRACE=0 關閉。
         static const bool stack_trace=[] {const auto* value=std::getenv("X64ARM_LOCAL_STACK_TRACE");return !value || std::string_view(value)!="0";}();
         if(stack_trace && (family=="ntdll.dll" || family=="kernel32.dll") && symbol=="RtlCaptureStackBackTrace")return true;
+        // 桌面合成狀態與合成時間查詢：只寫回旗標或錯誤碼。呈現執行緒等待下一次更新時會連續輪詢，原本每次全停。
+        // X64ARM_LOCAL_DWM_QUERY=0 關閉。
+        static const bool dwm_query=[] {const auto* value=std::getenv("X64ARM_LOCAL_DWM_QUERY");return !value || std::string_view(value)!="0";}();
+        if(dwm_query && family=="dwmapi.dll" && (symbol=="DwmGetCompositionTimingInfo" || symbol=="DwmIsCompositionEnabled"))return true;
         // 游標查詢：向原生介面讀位置（協調者即宿主主執行緒）並更新 gui_ 的快取，寫回參數緩衝區。worker 路徑（cursor_info_worker_service）
         // 只在 8 ms 內更新過位置時生效，過期時原本每次全停；仁王遊玩中每幀約 4 次、每次約 240 µs。X64ARM_LOCAL_CURSOR=0 交回全停路徑。
         static const bool cursor=[] {const auto* value=std::getenv("X64ARM_LOCAL_CURSOR");return !value || std::string_view(value)!="0";}();
-        if(cursor && family=="user32.dll" && (symbol=="GetCursorInfo" || symbol=="GetCursorPos" || symbol=="GetPhysicalCursorPos"))return true;
+        // 游標限制範圍與位置同一份狀態；全螢幕或鎖定視角的程式每幀重設一次相同範圍。
+        if(cursor && family=="user32.dll" && (symbol=="GetCursorInfo" || symbol=="GetCursorPos" || symbol=="GetPhysicalCursorPos" ||
+           symbol=="ClipCursor" || symbol=="GetClipCursor"))return true;
         if(family=="crt" && (symbol=="_difftime64" || symbol=="_difftime32" || symbol=="difftime"))return true;
         // 開機期間的高頻純轉換與查詢：檔案時間換算、字串長度、除錯器旗標、實體記憶體量、目錄搜尋的下一筆（只讀本程序的搜尋快照）、
         // DOS→NT 路徑（輸出緩衝區由程序 heap 配置，與本地 Heap* 同一契約）、映像 RVA 換算與殼層視窗查詢。只讀參數、程序或 GUI 狀態
@@ -5721,8 +5820,14 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
         // GUI 等待。GETMESSAGE／CBT hook 存在時在進入前交回（見 run_plain_local）。TranslateMessage 只把 WM_CHAR 排入佇列。
         //《古墓奇兵：暗影》訊息執行緒每幀各一次，原本每次全停（4 vCPU 約 57 µs）。X64ARM_LOCAL_GET_MESSAGE=0 關閉。
         static const bool get_message=[] {const auto* value=std::getenv("X64ARM_LOCAL_GET_MESSAGE");return !value || std::string_view(value)!="0";}();
+        // DispatchMessage 的視窗程序在本地啟動（資格見 local_dispatch_ready），不符合時 provider 在改動狀態前拒絕。
+        static const bool dispatch_message=[] {const auto* value=std::getenv("X64ARM_LOCAL_CALLBACK_START");return !value || std::string_view(value)!="0";}();
+        if(dispatch_message && (symbol=="DispatchMessageW" || symbol=="DispatchMessageA" || symbol=="CallNextHookEx"))return true;
         if(get_message && (symbol=="GetMessageW" || symbol=="GetMessageA" || symbol=="TranslateMessage" || symbol=="TranslateMessageEx"))return true;
         static const bool window_query=[] {const auto* value=std::getenv("X64ARM_LOCAL_WINDOW_QUERY");return !value || std::string_view(value)!="0";}();
+        // 視窗屬性與親代關係的讀取同樣只讀視窗表（其他程序的視窗讀共享視窗狀態）；設定版會啟動樣式回呼，留在完整路徑。
+        // 遊戲執行緒讀檔時每秒數百次 GetWindowLongW 原本每次全停。
+        if(window_query && (symbol.starts_with("GetWindowLong") || symbol=="GetParent" || symbol=="GetAncestor"))return true;
         if(window_query && (symbol=="GetWindowRect" || symbol=="GetClientRect" || symbol=="ClientToScreen" || symbol=="ScreenToClient" || symbol=="WindowFromPoint" ||
            symbol=="ChildWindowFromPoint" || symbol=="ChildWindowFromPointEx" || symbol=="RealChildWindowFromPoint" || symbol=="SetCursor" || symbol=="GetCursor"))return true;
         return symbol=="GetCursorPos" || symbol=="IsIconic" || symbol=="IsZoomed" || symbol=="IsWindow" || symbol=="IsWindowEnabled" ||
@@ -5804,7 +5909,8 @@ bool plain_local_service(const WindowsServiceDescriptor& descriptor) noexcept {
     }
     // XInputGetState／GetStateEx（#100）：在協調者（宿主主執行緒）輪詢輸入後端、更新手把 slot 並寫回 16 位元組狀態，
     // 不啟動回呼、不阻塞、不改映射。Control 遊玩中每幀數次，原本每次全停。X64ARM_LOCAL_XINPUT=0 關閉。
-    if(family.starts_with("xinput"))return (symbol=="XInputGetState" || symbol=="#100") && [] {
+    // 能力與電量查詢走同一輪詢流程，只寫回參數緩衝區。
+    if(family.starts_with("xinput"))return (symbol=="XInputGetState" || symbol=="#100" || symbol=="XInputGetCapabilities" || symbol=="#108" || symbol=="XInputGetBatteryInformation") && [] {
         const auto* value=std::getenv("X64ARM_LOCAL_XINPUT");return !value || std::string_view(value)!="0";}();
     // CoCreateGuid／UuidCreate：只把宿主亂數寫入 16 位元組並設定版本與變體位元（死亡擱淺載入期間約 5.5 萬次原本每次全停）。
     if(family=="ole32.dll")return symbol=="CoCreateGuid";
@@ -6131,6 +6237,24 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     // X64ARM_LOCAL_THREAD_NOTIFY=0 關閉。
     static const bool local_thread_notify=[] {const auto* value=std::getenv("X64ARM_LOCAL_THREAD_NOTIFY");return !value || std::string_view(value)!="0";}();
     const bool xaudio_chain=local_xaudio_chain && (!x86_ || local_xaudio_chain_x86);
+    // 一般回呼的最後一次返回（視窗程序經 DispatchMessage、列舉與通知回呼、取出訊息後的 GETMESSAGE hook）：只彈出這條執行緒的框架、還原
+    // 原呼叫端的狀態並寫回傳值，不排程、不發訊、不動其他執行緒看得到的表格。帶 shell 資料、背景清除範圍、loader lock 或 hook 暫存區的
+    // 框架仍走完整路徑。X64ARM_LOCAL_SIMPLE_RETURN=0 關閉。
+    static const bool local_simple_return=[] {const auto* value=std::getenv("X64ARM_LOCAL_SIMPLE_RETURN");return !value || std::string_view(value)!="0";}();
+    // ReadFile／WriteFile 轉呼叫被改寫的 ntdll 入口後返回：收尾只讀 IOSB、寫回筆數與 LastError、歸還暫存，同步要求未完成時再呼叫一次等待；
+    // 都只碰這條執行緒。保護層改寫 ntdll 的遊戲每次讀寫原本各全停兩次（啟動與返回）。X64ARM_LOCAL_NATIVE_FILE_IO=0 關閉。
+    static const bool local_native_file_io=[] {const auto* value=std::getenv("X64ARM_LOCAL_NATIVE_FILE_IO");return !value || std::string_view(value)!="0";}();
+    const auto native_file_return=[&](const CallbackFrame& frame,std::uint64_t thread) {
+        return local_native_file_io && !x86_ && frame.continuation==Continuation::NestedResult && frame.value && frame.index+1==frame.callbacks.size() &&
+            !frame.gui_erase_window && frame.shell_deliveries.empty() && !frame.loader_notification_lock && !frame.unwind_target &&
+            service_callback::pending_kind(this,thread,frame.value)=="invoke_native_file_io";
+    };
+    const auto simple_return_frame=[](const CallbackFrame& frame) noexcept {
+        if(frame.index+1!=frame.callbacks.size() || frame.gui_erase_window || !frame.shell_deliveries.empty() || frame.loader_notification_lock || frame.unwind_target)return false;
+        if(frame.continuation==Continuation::Return || frame.continuation==Continuation::ReturnCallback)return true;
+        return frame.continuation==Continuation::GuiHook && frame.hook.scratch.empty() && !frame.hook.cbt_source &&
+            (frame.hook.continuation==Continuation::ReturnCallback || (frame.hook.continuation==Continuation::GuiRetrievedMessage && !(frame.hook.value&2U)));
+    };
     if(xaudio_chain || ((local_initterm || !x86_) && state.rip==callback_return_)){
         const auto chain_teb=x86_?state.fs_base:state.gs_base;
         const bool chain_return=state.rip==callback_return_;
@@ -6165,6 +6289,7 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             const auto key=resident_context_key(state);const auto found=threads_.items.find(key);
             if(found==threads_.items.end() || found->second.teb!=chain_teb)return false;
             const auto& frames=key==threads_.current?runtime_.callbacks:found->second.callbacks;
+            bool native_return=false;
             if(chain_return){
                 if(frames.empty() || frames.back().callbacks.empty())return false;
                 const auto continuation=frames.back().continuation;
@@ -6188,10 +6313,12 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
                         catch(const MemoryFault&){return false;}
                     }
                 }
+                else if(local_simple_return && simple_return_frame(frames.back())){}
+                else if(native_file_return(frames.back(),key))native_return=true;
                 else{
-                    if(!xaudio_chain || continuation!=Continuation::Return)return false;
-                    const auto* last=detail::runtime_stub_descriptor(stub_base_,GuestAddress{frames.back().callbacks.back().target});
-                    if(!last || last->family!="internal-xaudio")return false;
+                    const auto* last=!xaudio_chain || continuation!=Continuation::Return?nullptr:
+                        detail::runtime_stub_descriptor(stub_base_,GuestAddress{frames.back().callbacks.back().target});
+                    if(!last || last->family!="internal-xaudio"){trace_local_refusal("callback-return","continuation",0,static_cast<unsigned>(continuation));return false;}
                 }
             }
             // 目前客體的框架、排序與例外狀態在 runtime_／exceptions_（schedule 換出時才存回執行緒表）：借用期間換入這條執行緒的份。
@@ -6202,7 +6329,14 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             } borrow{*this,key==threads_.current?nullptr:&found->second,threads_.current,last_error_};
             if(borrow.thread){borrow.swap();threads_.current=key;}
             resident_service_requests_.erase(key);
-            const auto result=chain_return?resume_callback(state,memory):invoke_xaudio(state,memory,*chain_stub);
+            // 檔案讀寫的收尾會設定 LastError：與完整入口相同，先載入這條執行緒的值、完成後寫回 TEB；結果就緒時接著完成原 API，少回協調者一次。
+            const GuestAddress native_error{chain_teb+X64ARM_TLS_X64_ERROR_OFFSET};
+            if(native_return)last_error_=static_cast<std::uint32_t>(memory.load(native_error,32));
+            auto result=chain_return?resume_callback(state,memory):invoke_xaudio(state,memory,*chain_stub);
+            if(native_return && !result){
+                if(service_callback::completed(this,key,"invoke_native_file_io",state))result=invoke_service(state,memory);
+                memory.store(native_error,32,last_error_);
+            }
             if(result)throw std::logic_error("協調者本地回呼鏈意外終止客體");
             return true;
         }
@@ -6379,17 +6513,33 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         // 與 D3D11 本地路徑相同：完成時呼叫者若是目前執行緒，保留服務更新後的 last_error_；拒絕時全部還原。
         struct Restore {
             WindowsServices& self;std::uint64_t previous,current;std::uint32_t error;std::uint64_t errno_cell;const bool& completed;
-            ~Restore(){self.local_plain_service_=false;self.usb_prefetch_.reset();self.threads_.current=previous;self.runtime_.errno_cell=errno_cell;
+            ~Restore(){self.local_plain_service_=self.local_callback_frames_=self.local_callback_start_=self.direct_file_io_=false;self.usb_prefetch_.reset();self.threads_.current=previous;self.runtime_.errno_cell=errno_cell;
                 if(!completed || current!=previous)self.last_error_=error;}
         } restore{*this,previous,key,saved_error,saved_errno,completed};
+        // 取出訊息後的 GETMESSAGE hook 與 DispatchMessage 的視窗程序直接在本地啟動：換入呼叫執行緒的回呼框架、排序與例外狀態（schedule 換出時
+        // 才存回執行緒表），回呼返回由上面的一般回呼返回承接。Steam 覆蓋層替遊戲視窗裝 GETMESSAGE hook，取得每個訊息原本都全停。
+        // X64ARM_LOCAL_CALLBACK_START=0 關閉。
+        static const bool callback_start=[] {const auto* value=std::getenv("X64ARM_LOCAL_CALLBACK_START");return !value || std::string_view(value)!="0";}();
+        const bool callback_frames=callback_start && ((family=="kernel32.dll" && (symbol=="ReadFile" || symbol=="WriteFile")) || family=="user32.dll") &&
+            (family=="kernel32.dll" || symbol.starts_with("PeekMessage") || symbol.starts_with("GetMessage") || symbol.starts_with("DispatchMessage") || symbol=="CallNextHookEx");
+        struct Frames {
+            WindowsServices& self;GuestThread* thread;
+            void swap() noexcept {std::swap(self.runtime_.callbacks,thread->callbacks);std::swap(self.runtime_.sorts,thread->sorts);std::swap(self.exceptions_.stack,thread->exceptions);}
+            ~Frames(){if(thread)swap();}
+        } frames{*this,callback_frames && key!=previous?&thread->second:nullptr};
+        if(frames.thread)frames.swap();
         threads_.current=key;last_error_=entry_error;
         if(thread->second.errno_cell)runtime_.errno_cell=thread->second.errno_cell;
-        local_plain_service_=true;
+        local_plain_service_=true;local_callback_frames_=callback_frames;
         entry_runtime_profile::Scope duration(entry_runtime_profile::Kind::Service,state.rip.value,symbol);
         std::optional<std::uint32_t> result;
-        try{const LocalCodeSources sources{memory};result=invoke();}catch(...){state=entry_state;return false;}
+        try{const LocalCodeSources sources{memory};result=invoke();}
+        catch(const service_callback::Suspended&){} // 已在本地啟動客體回呼，由回呼返回接續原 API（見 native_file_return）。
+        catch(const LocalServiceRefused& refused){trace_local_refusal(symbol,refused.where.file_name(),refused.where.line(),refused.detail);state=entry_state;return false;}
+        catch(const std::exception& error){trace_local_refusal(symbol,error.what(),0,0);state=entry_state;return false;}
+        catch(...){trace_local_refusal(symbol,"unknown",0,0);state=entry_state;return false;}
         if(result){state=entry_state;return false;} // 終止程序的錯誤路徑由完整入口重做並回報。
-        local_plain_service_=false;
+        local_plain_service_=local_callback_frames_=local_callback_start_=false;
         if(last_error_!=entry_error)memory.store(error_slot,32,last_error_);
         completed=true;
         if(fold_system_return && !x86_ && state.rip.value==callback_return_.value+0xe0)
@@ -6425,13 +6575,29 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     // 全停合計 5.5 秒（每次平均 370 µs，期間其他 vCPU 一起停住），是載入慢的主因之一。X64ARM_LOCAL_FILE_IO=0 關閉。
     static const bool local_file_io=[] {const auto* value=std::getenv("X64ARM_LOCAL_FILE_IO");return !value || std::string_view(value)!="0";}();
     const auto regular_file=[&](std::uint64_t handle){return local_regular_file(handle);};
+    // 同步管道讀寫：已有資料可讀、或佇列放得下時不會阻塞，與重疊管道同一套完成流程。沒有資料、佇列已滿或對端已關閉者由完整路徑登記等待
+    // 或回報錯誤。X64ARM_LOCAL_SYNC_PIPE=0 關閉。
+    static const bool local_sync_pipe=[] {const auto* value=std::getenv("X64ARM_LOCAL_SYNC_PIPE");return !value || std::string_view(value)!="0";}();
+    const auto sync_pipe_ready=[&](std::uint64_t handle,bool writing,std::uint64_t bytes){
+        if(!local_sync_pipe)return false;
+        const auto file=files_.find(handle);
+        return file!=files_.end() && file->second.pipe && !file->second.serial && !file->second.hid && !(file->second.pipe_mode&1U) && file->second.io_signaled &&
+            file->second.pipe->io_ready(writing,static_cast<std::uint32_t>(bytes));
+    };
     // 固定 kernel32 服務表的 Heap*（由 invoke_service 依入口分派）：與延伸描述表的一般本地服務共用流程。
     if(!x86_ && state.rip.value>=stub_base_.value && state.rip.value<stub_base_.value+services.size()*16 && !((state.rip.value-stub_base_.value)&15U)){
         const auto symbol=services[(state.rip.value-stub_base_.value)/16].name;
         if(local_heap_service(symbol))return run_plain_local(symbol,"kernel32.dll",[&]{return invoke_service(state,memory);});
-        if(local_file_io && (symbol=="ReadFile" || symbol=="SetFilePointerEx" || symbol=="GetFileSizeEx") && regular_file(state.reg(Gpr::Rcx))){
+        // ntdll 的 NtReadFile／NtWriteFile 被改寫：這裡只啟動對掛勾的呼叫，實際讀寫由掛勾內的系統呼叫決定，與 handle 種類無關。
+        if(local_file_io && local_native_file_io && (symbol=="ReadFile" || symbol=="WriteFile")){
+            bool forwarded=false;
+            try{forwarded=native_file_io_forwarded(memory,state.reg(Gpr::Rcx),symbol=="WriteFile");}catch(...){forwarded=false;}
+            if(forwarded)return run_plain_local(symbol,"kernel32.dll",[&]{direct_file_io_=true;return invoke_service(state,memory);});
+        }
+        if(local_file_io && (symbol=="ReadFile" || symbol=="SetFilePointerEx" || symbol=="GetFileSizeEx" || (symbol=="WriteFile" && detail::local_query_enabled(32))) &&
+           regular_file(state.reg(Gpr::Rcx))){
             bool eligible=true;
-            if(symbol=="ReadFile"){
+            if(symbol=="ReadFile" || symbol=="WriteFile"){
                 // 同步讀取：第四參數 lpNumberOfBytesRead 必須存在。overlapped 讀取（第五參數 lpOverlapped，[rsp+0x28]）：一般檔案在
                 // provider 內同步完成（寫 OVERLAPPED 狀態、設完成事件與檔案 handle 的訊號），沒綁 I/O 完成埠（local_regular_file 已排除）
                 // 就不送完成封包、不排 APC；完成後在同一把鎖內解析物件等待，喚醒等完成事件／handle 的執行緒。worker 已在鎖外預讀
@@ -6444,7 +6610,10 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
                     local_objects_signaled=eligible && overlapped!=0;
                 }catch(...){eligible=false;}
             }
-            if(eligible)return run_plain_local(symbol,"kernel32.dll",[&]{return invoke_service(state,memory);});
+            if(eligible)return run_plain_local(symbol,"kernel32.dll",[&]{
+                std::optional<process_io::Scope> io_scope;if(symbol=="WriteFile")io_scope.emplace(runtime_.io_counters,io_publisher_.get());
+                return invoke_service(state,memory);
+            });
         }
         // 具名／匿名管道的重疊讀寫：以重疊旗標開啟的端點與第五參數 lpOverlapped 都在時不會阻塞——讀寫嘗試一次，未完成就排入待命清單回
         // ERROR_IO_PENDING。完成者會設事件、投遞封包，完成後在同一把鎖內解析兩種等待。Chromium 的行程間訊息全走這條路（Steam 商店頁捲動
@@ -6456,7 +6625,11 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
             if(file!=files_.end() && file->second.pipe && !file->second.serial && !file->second.hid && !(file->second.mode&0x30U) &&
                !(file->second.pipe_mode&1U) && !file->second.pipe->mailslot())
                 try{overlapped=memory.load(GuestAddress{state.reg(Gpr::Rsp)+0x28},64);}catch(...){overlapped=0;}
-            if(overlapped){
+            // 沒有 OVERLAPPED 的讀寫（呼叫者等到完成）：立即可完成者走同一流程。小於 4 KiB 的多半已在 worker 完成，這裡是較大的與訊息模式。
+            bool immediate=false;
+            if(!overlapped && state.reg(Gpr::R9))
+                try{immediate=!memory.load(GuestAddress{state.reg(Gpr::Rsp)+0x28},64) && sync_pipe_ready(state.reg(Gpr::Rcx),symbol=="WriteFile",state.reg(Gpr::R8));}catch(...){immediate=false;}
+            if(overlapped || immediate){
                 local_objects_signaled=true;posted_port=0;
                 return run_plain_local(symbol,"kernel32.dll",[&]{
                     process_io::Scope io_scope(runtime_.io_counters,io_publisher_.get()); // 與完整入口相同計入程序 I/O 統計。
@@ -6747,6 +6920,38 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
     static const bool x86_local_crt=[] {const auto* value=std::getenv("X64ARM_X86_LOCAL_CRT");return !value || std::string_view(value)!="0";}();
     if(x86_ && x86_local_crt && x86_local_crt_service(descriptor))
         return run_plain_local(descriptor.symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+    // 每幀輪詢的小型查詢（清單與開關見 local_query_enabled）。x86 與 Win64 相同：引數經 WindowsCall，不屬同步家族、沒有排程點顧慮。
+    // 登錄讀取只收命中已解析快取的一般機碼：快取失效要讀檔時 await_registry_io 在本地模式拒絕；有變更通知、應用程式 hive、交易或
+    // 印表機表單監看時每次交易都要同步其他狀態，效能資料的虛擬機碼會啟動收集，一律交回完整路徑。
+    const bool registry_query=local_registry_query(descriptor);
+    const bool local_query=[&]{
+        if(registry_query){
+            if(registry_io_busy_ || !registry_notifications_.empty() || !app_hives_.empty() || transactions_ || printer_form_notifications_waiting())return false;
+            try{
+                const auto root=static_cast<std::uint32_t>(WindowsCall(state,memory,descriptor)(0));
+                return root!=0x80000004U && root!=0x80000050U && root!=0x80000060U;
+            }catch(...){return false;}
+        }
+        if(local_process_query(descriptor) || local_locale_query(descriptor) || local_version_query(descriptor))return true;
+        if(x86_)return false;
+        if(descriptor.family=="user32.dll" && (descriptor.symbol=="SystemParametersInfoW" || descriptor.symbol=="SystemParametersInfoA"))
+            return detail::local_query_enabled(8) && local_system_parameter_read(static_cast<std::uint32_t>(state.reg(Gpr::Rcx)));
+        return local_window_query(descriptor);
+    }();
+    if(local_query)return run_plain_local(descriptor.symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+    // LoadLibrary／GetModuleHandle 命中已完成初始化的模組、FreeLibrary 仍有其他參照：只改參照計數，不映射、不執行 DllMain，不必全體靜止。
+    // 其他情形（要載入、卸載、回報錯誤、載入鎖由他人持有）由 reference_loaded_module 在改動前拒絕，交回完整路徑。
+    if(local_module_reference(descriptor))
+        return run_plain_local(descriptor.symbol,descriptor.family,[&]()->std::optional<std::uint32_t>{
+            return reference_loaded_module(state,memory,descriptor)?std::nullopt:std::optional<std::uint32_t>{1U};},plain_state_writer && !x86_);
+    // GetFileAttributes 家族：逐層解析與中繼資料讀取在取映射鎖前完成（見 prefetch_file_attributes），鎖內只核對權杖沒有變動並寫回結果。
+    // 相同條件不成立時（模擬權杖、NtQueryAttributesFile 被改寫、權杖正在變更）照原路徑處理。
+    if(detail::local_query_enabled(256) && descriptor.family=="kernel32.dll" && descriptor.symbol.starts_with("GetFileAttributes") &&
+       (descriptor.arguments==1 || descriptor.arguments==3)){
+        struct PrefetchClear {~PrefetchClear(){detail::file_attributes_prefetch()={};}} prefetch_clear;
+        if(prefetch_file_attributes(state,memory,descriptor))
+            return run_plain_local(descriptor.symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);},plain_state_writer && !x86_ && descriptor.arguments==1);
+    }
     if(x86_ && !x86_local_sync)return false;
     // RTTI 轉型與時間換算（純計算，只讀客體記憶體、寫回傳值或輸出緩衝區）：worker 沒接手時（FH6 開放世界每秒約 30 次
     // __RTDynamicCast、10 次 _localtime64_s）原本被拒後全停。__RTDynamicCast／__RTCastToVoid 先以與 worker 相同的純計算確認
@@ -6776,10 +6981,43 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         descriptor.symbol=="GetFileTime" || descriptor.symbol=="GetFileType");
     if(!x86_ && local_file_io && descriptor.family=="kernel32.dll" && (descriptor.symbol=="SetFilePointer" || descriptor.symbol=="GetFileSize" || file_query) && regular_file(state.reg(Gpr::Rcx)))
         return run_plain_local(descriptor.symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+    // GetOverlappedResult[Ex]：要求已完成時只核對 handle、讀 OVERLAPPED 並寫回筆數，不必等待也不必推進其他 I/O。以重疊 I/O 讀檔的程式
+    // 每次讀取後都要呼叫一次，原本每次全停。X64ARM_LOCAL_OVERLAPPED_RESULT=0 關閉。
+    static const bool local_overlapped_result=[] {const auto* value=std::getenv("X64ARM_LOCAL_OVERLAPPED_RESULT");return !value || std::string_view(value)!="0";}();
+    if(!x86_ && local_file_io && local_overlapped_result && descriptor.family=="kernel32.dll" &&
+       (descriptor.symbol=="GetOverlappedResult" || descriptor.symbol=="GetOverlappedResultEx")){
+        const auto file=files_.find(state.reg(Gpr::Rcx));bool finished=false;
+        if(file!=files_.end() && !(file->second.metadata.attributes&0x10U))
+            try{finished=static_cast<std::uint32_t>(memory.load(GuestAddress{state.reg(Gpr::Rdx)},64))!=0x103U;}catch(...){finished=false;}
+        if(finished)return run_plain_local(descriptor.symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+    }
     // NtQueryInformationFile 與上列檔案查詢同一資格（一般磁碟檔案；管道、裝置與目錄交回完整路徑）。X64ARM_LOCAL_NT_OPEN=0 一併關閉。
     static const bool local_nt_file_query=[] {const auto* value=std::getenv("X64ARM_LOCAL_NT_OPEN");return !value || std::string_view(value)!="0";}();
     if(!x86_ && local_nt_file_query && descriptor.family=="ntdll.dll" && descriptor.symbol=="NtQueryInformationFile" && regular_file(state.reg(Gpr::Rcx)))
         return run_plain_local(descriptor.symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);});
+    // NtReadFile／NtWriteFile 的一般磁碟檔案（沒有 APC）：內部的讀寫在宿主端巢狀同步完成（見 invoke_nt_native 的 start），寫回 IOSB 並設
+    // 完成事件與檔案 handle 的訊號，在同一把鎖內解析物件等待；與本地 overlapped ReadFile 同一契約。保護層改寫 ntdll 後以直接 syscall
+    // 讀寫的遊戲每秒約 150 次，原本每次全停。
+    // 重疊管道（沒有 APC）與本地 overlapped 管道讀寫相同：嘗試一次，未完成就排入待命清單回 STATUS_PENDING，完成時解析物件與完成埠兩種等待。
+    if(!x86_ && local_file_io && detail::local_query_enabled(32) && descriptor.family=="ntdll.dll" && (descriptor.symbol=="NtReadFile" || descriptor.symbol=="NtWriteFile")){
+        const auto file=files_.find(state.reg(Gpr::Rcx));const bool regular=regular_file(state.reg(Gpr::Rcx));
+        bool pipe=file!=files_.end() && file->second.pipe && !file->second.serial && !file->second.hid && !(file->second.mode&0x30U) &&
+            !(file->second.pipe_mode&1U) && !file->second.pipe->mailslot();
+        // 第七參數 Length：[rsp+0x38]。
+        if(!pipe && file!=files_.end() && file->second.pipe && (file->second.mode&0x30U))
+            try{pipe=sync_pipe_ready(state.reg(Gpr::Rcx),descriptor.symbol=="NtWriteFile",memory.load(GuestAddress{state.reg(Gpr::Rsp)+0x38},32));}catch(...){pipe=false;}
+        if(!state.reg(Gpr::R8) && (regular || pipe)){
+            local_objects_signaled=pipe || (state.reg(Gpr::Rdx)&~UINT64_C(1))!=0 || !(file->second.mode&0x30U);
+            if(pipe)posted_port=0;
+            return run_plain_local(descriptor.symbol,descriptor.family,[&]{
+                process_io::Scope io_scope(runtime_.io_counters,io_publisher_.get()); // 與完整入口相同計入程序 I/O 統計。
+                return invoke_runtime(state,memory,descriptor);
+            });
+        }
+        // 診斷：交回完整路徑的原因（1＝有 APC、2＝不是檔案、4＝管道、8＝同步模式、16＝完成埠、32＝目錄、64＝序列埠／HID／USB）。
+        trace_local_refusal(descriptor.symbol,"eligibility",0,(state.reg(Gpr::R8)?1U:0U)|(file==files_.end()?2U:(file->second.pipe?4U:0U)|(file->second.mode&0x30U?8U:0U)|
+            (file->second.completion_port?16U:0U)|(file->second.metadata.attributes&0x10U?32U:0U)|(file->second.serial || file->second.hid || file->second.usb?64U:0U)));
+    }
     // 未具名的事件／號誌建立：只建安全描述元、配置 handle 並插入本程序的等待物件表，不阻塞、不喚醒、不啟動回呼、不改映射；
     // worker 上讀寫等待物件表的服務都持共用映射鎖，與本地流程的獨占鎖互斥。具名物件要查跨程序命名空間（可能掃描具名物件），
     // 留在完整路徑。FH6 開機約 1.75 萬次 CreateEventA、1.4 千次 CreateSemaphoreA 原本每次全停。X64ARM_LOCAL_SYNC_CREATE=0 關閉。
@@ -6790,6 +7028,55 @@ bool WindowsServices::resident_coordinated_service(GuestState& state,GuestMemory
         const bool semaphore=symbol=="CreateSemaphoreA" || symbol=="CreateSemaphoreW" || symbol=="CreateSemaphoreExA" || symbol=="CreateSemaphoreExW";
         if(((event || semaphore) && !state.reg(Gpr::R9)) || (event_ex && !state.reg(Gpr::Rdx)))
             return run_plain_local(symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);},plain_state_writer);
+    }
+    // IoRing：Build*／Pop／查詢只讀寫本程序的環（只由協調者存取）與參數緩衝區；SubmitIoRing 在返回前同步完成定位讀寫（與本地 ReadFile 相同
+    // 不改映射），再觸發完成事件並替等待者完成呼叫。要寫回儲存裝置的作業（FlushFileBuffers 經客體入口）、共用事件、執行緒池登記等待
+    // 與持互斥鎖的提交者交回完整路徑。提交者多半是代其他執行緒送出請求的 I/O 執行緒：每次全停都會重選平行集合，把剛送出請求、
+    // 還在登記狀態的執行緒擠下 vCPU，讀取完成反而先被處理。X64ARM_LOCAL_IORING=0 關閉。
+    static const bool local_ioring=[] {const auto* value=std::getenv("X64ARM_LOCAL_IORING");return !value || std::string_view(value)!="0";}();
+    if(!x86_ && local_ioring && descriptor.family=="kernel32.dll" && descriptor.symbol.find("IoRing")!=std::string_view::npos){
+        const auto symbol=descriptor.symbol;const auto key=resident_context_key(state);
+        const auto submission=[&]{
+            const auto ring=io_rings_.find(state.reg(Gpr::Rcx));if(ring==io_rings_.end())return true; // 參數錯誤由 provider 回報。
+            for(const auto& entry:ring->second.pending)if(entry.op==6 || (entry.op==5 && (entry.flags&1U)))return false;
+            // 有執行緒在執行中被擠下 vCPU：完成通知送出前要先讓它們回來（見 detail::keep_request_thread），需要重選平行集合。
+            {
+                std::unique_lock<std::mutex> lock;const auto& index=resident_thread_index(lock);
+                for(const auto& [id,other]:index.live){(void)id;if(other->status==ThreadStatus::Runnable && !other->suspended && other->interrupted())return false;}
+            }
+            const auto handle=ring->second.event;if(!handle)return true;
+            const auto event=runtime_.wait_objects.find(handle);if(event==runtime_.wait_objects.end())return true;
+            const auto& object=event->second;
+            if(object.kind!=WaitObject::Kind::Event || object.shared_event || !(object.access&2U) || owns_local_mutex(key))return false;
+            const auto same_object=[&](std::uint64_t other){return detail::matches_event_handle(runtime_.wait_objects,object,handle,other);};
+            for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return false;}
+            for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return false;}
+            // 前一次設定還有等待者沒取走：兩次設定要各放行一次，由完整路徑先解析。
+            if(!object.manual_reset && object.signaled()){
+                std::unique_lock<std::mutex> lock;const auto& index=resident_thread_index(lock);
+                for(const auto& [id,other]:index.live){
+                    (void)id;
+                    if(other->status==ThreadStatus::Waiting && std::any_of(other->wait.handles.begin(),other->wait.handles.end(),same_object))return false;
+                }
+            }
+            return true;
+        };
+        if(symbol!="SubmitIoRing"){
+            // 只有完成項目寫入呼叫者的緩衝區；不在寫入時複製頁上就不改映射，可用狀態寫鎖。
+            const auto output=state.reg(Gpr::Rdx);
+            const bool state_only=symbol.starts_with("Build") || (symbol=="PopIoRingCompletion" && output &&
+                !memory.is_copy_on_write(GuestAddress{output}) && !memory.is_copy_on_write(GuestAddress{output+23}));
+            return run_plain_local(symbol,descriptor.family,[&]{return invoke_runtime(state,memory,descriptor);},plain_state_writer && state_only);
+        }
+        if(!submission())return false;
+        local_objects_signaled=true;
+        if(!run_plain_local(symbol,descriptor.family,[&]{
+            process_io::Scope io_scope(runtime_.io_counters,io_publisher_.get()); // 與完整入口相同計入程序 I/O 統計。
+            return invoke_runtime(state,memory,descriptor);
+        }))return false;
+        // 交出完成通知的提交者短暫保住 vCPU，與 SetEvent 相同。
+        if(const auto caller=threads_.items.find(key);caller!=threads_.items.end())caller->second.wake_grant_ticks=detail::monotonic_ticks();
+        return true;
     }
     // OpenGL 沒有 worker 版：遊戲執行緒在 worker slot 時每個 GL 呼叫原本都要全體靜止（MonoGame 每幀上千次，Stardew Valley 4 vCPU
     // 每秒約 5.8 萬次全停）。context 只由目前執行緒使用，服務只讀寫參數緩衝區與後端狀態，在協調者持獨占映射鎖本地執行；
@@ -7771,6 +8058,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_boundary(GuestState& state,
     }
     count_scope.phase("body");
     std::optional<std::uint32_t> result;
+    direct_file_io_=false;
+    if(state.rip.value>=stub_base_.value && state.rip.value<stub_base_.value+services.size()*16){
+        const auto symbol=services[(state.rip.value-stub_base_.value)/16].name;direct_file_io_=symbol=="ReadFile" || symbol=="WriteFile";
+    }
     try{result=invoke_service(state,memory);}
     catch(const service_callback::Suspended&){/* 客體回呼接續原 API；本次只發布已準備的狀態。 */}
     count_scope.phase("completion");
@@ -7882,6 +8173,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_service(GuestState& state, 
     if (state.rip == thread_start_) {
         if(await_loader(state,memory))return std::nullopt;
         auto& thread=threads_.items.at(threads_.current);
+        if(suspended_start_ && threads_.current==1){
+            // 初始執行緒的載入器工作已完成；進入點取自暫存器，暫停期間可被替換。
+            const auto entry=state.reg(x86_?Gpr::Rax:Gpr::Rcx);
+            state.rip=GuestAddress{entry};if(!x86_){state.reg(Gpr::Rcx)=peb_base_.value;state.reg(Gpr::Rdx)=entry;}
+            return std::nullopt;
+        }
         state.rip = GuestAddress{thread.entry};
         std::vector<GuestCallback> callbacks;
         if(!thread.skip_thread_attach){
@@ -8242,7 +8539,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_service(GuestState& state, 
 }
 std::optional<std::uint32_t> WindowsServices::invoke_file_readwrite(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     const WindowsCall frame(state,memory,service);const auto arg=[&](unsigned i){return frame(i);};
-    if(const auto value=invoke_native_file_io(state,memory,service)){frame.return_to(state,*value);return std::nullopt;}
+    bool guest_call_started=false;const bool outermost=std::exchange(direct_file_io_,false);
+    if(const auto value=invoke_native_file_io(state,memory,service,outermost?&guest_call_started:nullptr)){frame.return_to(state,*value);return std::nullopt;}
+    if(guest_call_started)return std::nullopt; // 已啟動對掛勾的呼叫，由回呼返回接續。
     const auto dword=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};const auto symbol=service.symbol;
     const bool native=service.family=="internal-nt-file";const auto key=native?dword(5):0U;
     std::uint64_t returned=0;const auto fail=[&](std::uint32_t error){last_error_=error;returned=0;};

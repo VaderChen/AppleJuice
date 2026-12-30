@@ -8,6 +8,7 @@ bool WindowsServices::gui_message_matches(const GuiMessage& message,std::uint64_
     const auto target=gui_.windows.find(message.window);
     const auto owner=message.window?(target==gui_.windows.end()?0:target->second.thread):(message.thread?message.thread:1);
     if(owner!=thread)return false;
+    if(message.hook_stage==2 || (message.hook_stage==1 && !gui_.hooks.empty() && runtime_.clock_ticks-message.hook_value<low_level_hook_timeout))return false;
     if(message.queue_priority==gui_quit_priority)return true;
     if(window==UINT64_MAX && message.window)return false;
     if(window && window!=UINT64_MAX){
@@ -21,6 +22,7 @@ bool WindowsServices::gui_message_matches(const GuiMessage& message,std::uint64_
     return (!minimum && !maximum) || (message.message>=minimum && message.message<=maximum);
 }
 bool WindowsServices::pending_gui_send(std::uint64_t thread,bool callbacks) const {
+    if(!gui_.hooks.empty() && std::any_of(gui_.queue.begin(),gui_.queue.end(),[&](const auto& item){return item.hook_stage==1 && low_level_hook_owner(item)==thread;}))return true;
     if(std::any_of(gui_.mouse_inputs.begin(),gui_.mouse_inputs.end(),[&](const auto& item){return item.second.thread==thread && !item.second.active;}))return true;
     if(callbacks && std::any_of(gui_.send_callbacks.begin(),gui_.send_callbacks.end(),[&](const auto& event){return event.thread==thread;}))return true;
     if(std::any_of(gui_.event_queue.begin(),gui_.event_queue.end(),[&](const auto& event){const auto hook=gui_.event_hooks.find(event.hook);return hook!=gui_.event_hooks.end() && hook->second.owner==thread;}))return true;
@@ -100,6 +102,9 @@ void WindowsServices::cancel_gui_thread(std::uint64_t thread,GuestMemory& memory
     std::erase_if(gui_.input_associations,[&](const auto& entry){return entry.second && !gui_.input_contexts.contains(entry.second);});
     std::erase_if(gui_.input_borrows,[&](const auto& entry){return !gui_.input_contexts.contains(entry.first.second);});
     std::erase_if(gui_.event_hooks,[&](const auto& entry){return entry.second.owner==thread;});
+    std::erase_if(legacy_hooks_,[&](const auto& entry){const auto hook=gui_.hooks.find(entry.second);return hook!=gui_.hooks.end() && (hook->second.thread==thread || hook->second.owner==thread);});
+    std::erase_if(gui_.hooks,[&](const auto& entry){return entry.second.thread==thread || (!entry.second.thread && entry.second.owner==thread);});
+    foreground_idle_notified_.erase(thread);
     std::erase_if(gui_.event_queue,[&](const auto& event){return !gui_.event_hooks.contains(event.hook);});
     std::erase_if(gui_.timers,[&](const auto& entry){return entry.second.thread==thread;});
     std::vector<std::uint64_t> fonts;
@@ -206,7 +211,8 @@ bool WindowsServices::dispatch_gui_send(GuestState& state,GuestMemory& memory,st
             std::any_of(gui_.sent_messages.begin(),gui_.sent_messages.end(),[&](const auto& item){
                 return item.second.receiver==current && !item.second.active && !item.second.done;}) ||
             // 滑鼠輸入的命中測試同樣要啟動回呼：dispatch_gui_mouse 會先標記 active，本地模式拒絕後完整路徑就不再處理。
-            std::any_of(gui_.mouse_inputs.begin(),gui_.mouse_inputs.end(),[&](const auto& item){return item.second.thread==current && !item.second.active;});
+            std::any_of(gui_.mouse_inputs.begin(),gui_.mouse_inputs.end(),[&](const auto& item){return item.second.thread==current && !item.second.active;}) ||
+            (!gui_.hooks.empty() && std::any_of(gui_.queue.begin(),gui_.queue.end(),[&](const auto& item){return item.hook_stage==1 && low_level_hook_owner(item)==current;}));
         if(pending)throw LocalServiceRefused{};
     }
     if(const auto thread=threads_.items.find(threads_.current);thread!=threads_.items.end())thread->second.gui_pump_time=runtime_.clock_ticks;
@@ -222,6 +228,12 @@ bool WindowsServices::dispatch_gui_send(GuestState& state,GuestMemory& memory,st
         if(hook->second.owner!=threads_.current){++it;continue;}
         const auto event=*it;const auto procedure=hook->second.procedure;gui_.event_queue.erase(it);
         start_callbacks(state,memory,{{procedure,{event.hook,event.event,event.window,event.object,event.child,event.thread,event.time}}},wait_message?Continuation::GuiWaitMessage:Continuation::GuiWinEvent,modal);return true;
+    }
+    // 低階鍵盤／滑鼠掛勾由安裝者執行緒依輸入順序執行；掛勾已解除的輸入直接放行。
+    if(!gui_.hooks.empty())for(auto& message:gui_.queue)if(message.hook_stage==1){
+        const auto owner=low_level_hook_owner(message);
+        if(!owner)message.hook_stage=0;
+        else if(owner==threads_.current && start_gui_input_hook(state,memory,message,gui_input_hook_type(message,true),true,modal,wait_message))return true;
     }
     for(auto it=gui_.sent_messages.begin();it!=gui_.sent_messages.end();){
         const auto token=it->first;auto& request=it->second;++it;

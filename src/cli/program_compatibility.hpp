@@ -18,6 +18,7 @@ struct ProgramCompatibility {
     unsigned gpu_vendor{};       // 回報的顯示卡廠商編號（X64ARM_GPU_VENDOR_ID；0＝不改，回報 Apple 0x106B；明確設定環境變數時以設定為準）
     std::string_view gpu_driver_version{}; // 與 gpu_vendor 一起回報的驅動版本 "a.b.c.d"（X64ARM_GPU_DRIVER_VERSION；空＝本引擎的版本）
     std::string_view guest_environment{};  // 加入程序初始環境的變數 "NAME=VALUE"（多筆以 \n 分隔；經 X64ARM_GUEST_ENVIRONMENT 傳入，見 services/guest_environment_request.hpp；明確設定的同名變數優先）
+    unsigned d3d12_feature_level{}; // D3D12CreateDevice 接受的最高特性等級（X64ARM_D3D12_FEATURE_LEVEL；0＝不改，實際支援的 12_1；明確設定環境變數時以設定為準）
 };
 inline constexpr ProgramCompatibility program_compatibility[]{
     // Forza Horizon 6：邏輯處理器少於 5 個即顯示 FH101 並只能結束。預設使用六個實際 vCPU。
@@ -34,6 +35,9 @@ inline constexpr ProgramCompatibility program_compatibility[]{
     // 驅動版本要一併回報：Chromium 對版本 8.17.12.6973 以下的同廠商驅動停用 D3D11（ANGLE 只剩 D3D9，GPU 程序無法啟動）。
     // 不選 NVIDIA：Chromium 會對 NVIDIA 使用可取樣的 NV12 貼圖與廠商私有的影片處理器擴充。
     {"steamwebhelper.exe", 0, 0, 0, 0x1002, "31.0.24033.1003"},
+    // FINAL FANTASY VII REBIRTH：以最低特性等級 12_2 建立裝置，失敗就顯示「DX12 is not supported on your system」並結束。實際用到的只有
+    // 網格著色器（已支援）；12_2 另外包含的光線追蹤、VRS 與 sampler feedback 照常由 CheckFeatureSupport 回報未支援，遊戲依此不使用。
+    {"ff7rebirth_.exe", 0, 0, 0, 0, {}, {}, 0xc200},
 };
 inline std::string program_compatibility_image_name(std::string_view image) {
     auto name = std::filesystem::path(std::string(image)).filename().string();

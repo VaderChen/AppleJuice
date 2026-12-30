@@ -510,6 +510,18 @@ void native_guest_key(std::uint64_t handle,std::vector<x64arm::GuiMessage>* even
 
 #include "dwm_thumbnail_view.inc"
 
+// X64ARM_TRACE_IME=1：輸入法送來的組字與提交，只印長度與前幾個字碼的類別，不印文字內容。
+static void trace_input_method(const char* action,std::uint64_t window,const std::u16string& text,bool silent) {
+    static const bool enabled=[]{const char* value=std::getenv("X64ARM_TRACE_IME");return value && std::string_view(value)=="1";}();
+    if(!enabled)return;
+    std::string kinds;
+    for(std::size_t i=0;i<text.size() && i<8;++i){
+        const auto c=text[i];
+        if(c<0x20 || (c>=0x7f && c<0xa1) || (c>=0x2000 && c<=0x206f) || c==0xfeff || c==0x3000 || c==0x20){char code[12];std::snprintf(code,sizeof(code),"U+%04X ",c);kinds+=code;}
+        else kinds+="text ";
+    }
+    std::fprintf(stderr,"[ime] pid=%d window=%llx %s length=%zu silent=%d %s\n",::getpid(),static_cast<unsigned long long>(window),action,text.size(),silent?1:0,kinds.c_str());
+}
 @interface X64ArmGuestView : NSView<NSTextInputClient,NSViewToolTipOwner> {
 @public
     x64arm::GuiImeData imeData;
@@ -807,6 +819,7 @@ static bool native_glass_window(NSWindow*);
     NSString* string=[value isKindOfClass:[NSAttributedString class]]?[value string]:value;
     if(![string isKindOfClass:[NSString class]] || string.length>32767)return;
     auto text=gueststring(string);
+    trace_input_method("marked",self.guestHandle,text,imeSilent);
     if(replacement.location!=NSNotFound && replacement.location<=imeData.text.size() && replacement.length<=imeData.text.size()-replacement.location){auto old=imeData.text;old.replace(replacement.location,replacement.length,text);text=std::move(old);}
     const auto original=imeData.composing?imeData.original:text;imeData={};imeData.text=std::move(text);imeData.original=original;imeData.composing=!imeData.text.empty();
     imeSelection=NSMakeRange(std::min<NSUInteger>(selected.location,imeData.text.size()),0);imeSelection.length=std::min<NSUInteger>(selected.length,imeData.text.size()-imeSelection.location);
@@ -818,6 +831,7 @@ static bool native_glass_window(NSWindow*);
 - (void)insertText:(id)value replacementRange:(NSRange)replacement {
     (void)replacement;NSString* string=[value isKindOfClass:[NSAttributedString class]]?[value string]:value;
     if(![string isKindOfClass:[NSString class]] || string.length>32767)return;const auto text=gueststring(string);
+    trace_input_method("insert",self.guestHandle,text,imeSilent);
     if(imeData.composing){imeData.result=text;imeData.result_clauses={0,static_cast<std::uint32_t>(text.size())};imeData.result_reading=imeData.reading;imeData.result_reading_clauses=imeData.reading_clauses;imeData.has_result=true;imeData.composing=false;imeData.text.clear();
         if(!imeSilent && self.events){x64arm::GuiMessage msg{self.guestHandle,0,0x1e00,0x10f};msg.ime=imeData;self.events->push_back(std::move(msg));}}
     else if(!imeSilent && self.events){
@@ -2016,7 +2030,9 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
                 NSMutableDictionary* calendar=[NSMutableDictionary dictionary];if(w.model.calendar){const auto& c=*w.model.calendar;NSMutableArray* cells=[NSMutableArray array];for(const auto& cell:c.cells)[cells addObject:@{@"date":@[@(cell.date[0]),@(cell.date[1]),@(cell.date[3])],@"rect":@[@(cell.rect[0]),@(cell.rect[1]),@(cell.rect[2]),@(cell.rect[3])],@"text":nsstring(cell.text),@"selected":@(cell.selected),@"disabled":@(cell.disabled),@"action":@(cell.action),@"bold":@(cell.bold),@"row":@(cell.row),@"column":@(cell.column),@"calendar":@(cell.calendar),@"end":@[@(cell.end[0]),@(cell.end[1]),@(cell.end[3])]}];[calendar addEntriesFromDictionary:@{@"value":@[@(c.value[0]),@(c.value[1]),@(c.value[3]),@(c.value[4]),@(c.value[5]),@(c.value[6])],@"last":@[@(c.last[0]),@(c.last[1]),@(c.last[3])],@"none":@(c.none),@"open":@(c.open),@"month_window":@(c.month_window),@"calendar_count":@(c.calendar_count),@"view":@(c.view),@"border":@(c.border),@"cells":cells}];}
                 [entries addObject:@{@"handle":@(h),@"id":@(w.model.id),@"parent":@(w.model.parent),@"class":nsstring(w.model.class_name),@"control_class":nsstring(gui_control_class(w.model)),@"text":nsstring(w.model.title),@"visible":@(w.view.window.visible && !w.view.hidden),@"raster_surface":@(graphics_surfaces_.contains(h)),@"native_key":@(w.view.window.keyWindow),@"native_active":@(NSApp.active),@"native_owner_pid":@(::getpid()),@"native_window_number":@(w.view.window.windowNumber),@"native_level":@(w.native?w.native.level:0),@"native_screen_display":@([w.view.window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]),@"native_sharing_type":@(w.view.window.sharingType),@"display_affinity":@(w.model.display_affinity),@"native_activation_allowed":@(interactive_activation_),@"native_pending_activation":@(pending_activation_),@"native_application_launched":@(application_launched_),@"enabled":@(w.model.enabled),@"x":@(w.model.x),@"y":@(w.model.y),@"width":@(w.model.width),@"height":@(w.model.height),@"style":@(w.model.style),@"ex_style":@(w.model.ex_style),@"check":@(w.model.check),@"selection":@(w.model.selection),@"items":items,@"columns":columns,@"native_columns":native_columns,@"native_title":w.native.title?:@"",@"native_frame":@[@(w.view.frame.origin.x),@(w.view.frame.origin.y),@(w.view.frame.size.width),@(w.view.frame.size.height)],@"header_visible":@(w.model.header && w.model.visible),@"toolbar":toolbar,@"native_buttons":native_buttons,@"native_tooltips":native_tooltips,@"native_edit_line_ranges":native_lines,@"native_edit_wrap":@(w.editor && w.editor.textContainer.widthTracksTextView),@"native_edit_font_size":@(w.editor.font.pointSize),@"image_count":@(w.model.list_icons.size()),@"native_tree_rows":@([w.control isKindOfClass:NSOutlineView.class]?[(NSOutlineView*)w.control numberOfRows]:0),@"menu_titles":menu_titles,@"icon":@(w.model.icon),@"status":status,@"drawing":drawing,@"calendar":calendar,@"tabs":tabs}];}
             NSMutableDictionary* native_views=[NSMutableDictionary dictionary];
-            if(copy)for(const auto& [h,w]:windows_)if(w.native && w.native.contentView){NSView* root=w.native.contentView.superview?:w.native.contentView;native_views[[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(h)]]=native_view_tree(root);}
+            // X64ARM_GUI_STATE_VIEWS=1：每次寫狀態檔都附上檢視階層，不需要自動化快照。
+            static const bool every_view=[]{const char* value=std::getenv("X64ARM_GUI_STATE_VIEWS");return value && std::string_view(value)=="1";}();
+            if(copy || every_view)for(const auto& [h,w]:windows_)if(w.native && w.native.contentView){NSView* root=w.native.contentView.superview?:w.native.contentView;native_views[[NSString stringWithFormat:@"%llu",static_cast<unsigned long long>(h)]]=native_view_tree(root);}
             NSData* data=[NSJSONSerialization dataWithJSONObject:@{@"windows":entries,@"actions":@(action_),@"action_times_unix":action_times_ ?: @[],@"automation_errors":automation_errors_,@"popups":popup_history_,@"native_views":native_views} options:NSJSONWritingPrettyPrinted error:nil];
             // 先寫暫存檔再 rename：讀取端仍看到完整內容，但不經 atomically:YES 的 fsync。
             // 自動化每個動作後都在主執行緒寫一次狀態，外接磁碟上 fsync 一次可達 100 ms 以上，會讓被操作的程式出現長幀。

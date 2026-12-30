@@ -89,7 +89,7 @@
                                         if(fog_table)source+="o.f=eye.z;";else if(fog_vertex==3)source+="o.f=(fogp.y-"+distance+")/(fogp.y-fogp.x);";else if(fog_vertex==1)source+="o.f=exp(-fogp.z*"+distance+");";
                                         else if(fog_vertex==2)source+="{float d=fogp.z*"+distance+";o.f=exp(-d*d);}";else source+=specular_alpha;}}
                                 source+="return o;}";
-                                auto& shader=object.fixed_shaders[source];if(!shader){const auto compiled=graphics_compile_hlsl(std::span(reinterpret_cast<const std::uint8_t*>(source.data()),source.size()),"D3D9 fixed vertex stage","main","vs_2_0",{},0);if(compiled.bytecode.empty())throw std::invalid_argument("固定頂點管線編譯失敗："+compiled.messages);shader=object.native->graphics_shader(0,compiled.bytecode);}draw.stages[0].shader=shader;
+                                auto& shader=object.fixed_shaders[source];if(!shader){const auto compiled=graphics_compile_hlsl(std::span(reinterpret_cast<const std::uint8_t*>(source.data()),source.size()),"D3D9 fixed vertex stage","main","vs_2_0",{},0);if(compiled.bytecode.empty())throw std::invalid_argument("固定頂點管線編譯失敗："+compiled.messages);shader=object.native->graphics_shader(0,compiled.bytecode);}draw.stages.edit(0).shader=shader;
                                 fixed_constants.resize(4096);const auto& v=object.viewport;const std::array<float,4> viewport{2.F/static_cast<float>(v[2]),-2.F/static_cast<float>(v[3]),-1.F+(1.F-2.F*static_cast<float>(v[0]))/static_cast<float>(v[2]),1.F-(1.F-2.F*static_cast<float>(v[1]))/static_cast<float>(v[3])};std::memcpy(fixed_constants.data(),viewport.data(),16);unsigned at=64;for(auto transform:{256U,2U,3U}){std::memcpy(fixed_constants.data()+at,object.transforms.at(transform).data(),64);at+=64;}
                                 for(unsigned component=0;component<3;++component){const auto fog_parameter=object.render.at(36+component);std::memcpy(fixed_constants.data()+256+component*4,&fog_parameter,4);}
                             }
@@ -105,13 +105,13 @@
                                         else if(usage==11 && index==0 && object.render.at(28) && !object.render.at(35))inputs.fog=1;}}
                                 for(unsigned texture_stage=0;texture_stage<d3d9_fixed::stage_count;++texture_stage){const auto binding=texture_stage?object.extra_textures[texture_stage-1]:object.texture;if(!binding)continue;
                                     const auto texture_kind=get_texture(binding)->kind;inputs.texture[texture_stage]=texture_kind==Kind::CubeTexture?2U:texture_kind==Kind::VolumeTexture?3U:1U;}
-                                auto& shader=object.fixed_pixel_shaders[d3d9_fixed::pixel_key(object.stage,inputs)];if(!shader){const auto source=d3d9_fixed::pixel_source(object.stage,inputs);const auto compiled=graphics_compile_hlsl(std::span(reinterpret_cast<const std::uint8_t*>(source.data()),source.size()),"D3D9 fixed pixel stage","main",d3d9_fixed::pixel_profile(inputs),{},0);if(compiled.bytecode.empty())throw std::invalid_argument("固定像素管線編譯失敗："+compiled.messages);shader=object.native->graphics_shader(1,compiled.bytecode);}draw.stages[1].shader=shader;
+                                auto& shader=object.fixed_pixel_shaders[d3d9_fixed::pixel_key(object.stage,inputs)];if(!shader){const auto source=d3d9_fixed::pixel_source(object.stage,inputs);const auto compiled=graphics_compile_hlsl(std::span(reinterpret_cast<const std::uint8_t*>(source.data()),source.size()),"D3D9 fixed pixel stage","main",d3d9_fixed::pixel_profile(inputs),{},0);if(compiled.bytecode.empty())throw std::invalid_argument("固定像素管線編譯失敗："+compiled.messages);shader=object.native->graphics_shader(1,compiled.bytecode);}draw.stages.edit(1).shader=shader;
                                 fixed_pixel_constants=d3d9_fixed::pixel_constants(object.stage,object.render.at(60),object.render.at(34),object.render.at(36),object.render.at(37),object.render.at(38));
                             }
                             // 像素取樣器綁定陰影深度紋理（D16／D24X8／D24S8）時，該取樣器以比較取樣編譯（依遮罩快取在 PS 物件上），取樣器設 LESS_EQUAL。
                             std::uint32_t shadow_mask=0;if(object.shaders[1])for(unsigned slot=0;slot<16;++slot){const auto binding=slot?object.extra_textures[slot-1]:object.texture;if(binding && d9_shadow_depth(get_texture(binding)->format))shadow_mask|=1U<<slot;}
-                            for(unsigned stage=0;stage<2;++stage){if(object.shaders[stage])draw.stages[stage].shader=get(object.shaders[stage],stage?Kind::PixelShader:Kind::VertexShader)->shader;
-                                if(stage==1 && shadow_mask){auto pixel=get(object.shaders[1],Kind::PixelShader);auto& variant=pixel->fixed_shaders["shadow:"+std::to_string(shadow_mask)];if(!variant)variant=object.native->graphics_legacy_shader_variant(1,pixel->pixels,shadow_mask);draw.stages[1].shader=variant;}
+                            for(unsigned stage=0;stage<2;++stage){if(object.shaders[stage])draw.stages.edit(stage).shader=get(object.shaders[stage],stage?Kind::PixelShader:Kind::VertexShader)->shader;
+                                if(stage==1 && shadow_mask){auto pixel=get(object.shaders[1],Kind::PixelShader);auto& variant=pixel->fixed_shaders["shadow:"+std::to_string(shadow_mask)];if(!variant)variant=object.native->graphics_legacy_shader_variant(1,pixel->pixels,shadow_mask);draw.stages.edit(1).shader=variant;}
                                 for(unsigned register_set=0;register_set<3;++register_set){
                                     static const bool reuse_constants=[] {const auto* v=std::getenv("X64ARM_D3D9_CONSTANT_REUSE");return !v || std::string_view(v)!="0";}();
                                     if(reuse_constants){
@@ -119,15 +119,15 @@
                                         auto& values=object.constant_scratch[stage][register_set];auto& cached=object.constant_resources[stage][register_set];auto& last=object.constant_values[stage][register_set];
                                         // 該組自上次繪製後沒有寫入（客體常式與宿主寫入都會設旗標）：沿用上次的緩衝，不讀不比。X64ARM_D3D9_CONSTANT_DIRTY=0 每次重讀。
                                         static const bool dirty_flags=[] {const auto* v=std::getenv("X64ARM_D3D9_CONSTANT_DIRTY");return !v || std::string_view(v)!="0";}();
-                                        if(!object.constants.take_dirty(stage,register_set) && dirty_flags && cached && !last.empty()){draw.stages[stage].constants[register_set]=cached;continue;}
+                                        if(!object.constants.take_dirty(stage,register_set) && dirty_flags && cached && !last.empty()){draw.stages.edit(stage).constants[register_set]=cached;continue;}
                                         if(register_set==2){std::array<std::uint8_t,64> raw;object.constants.read_into(stage,2,0,raw);values.assign(256,0);for(unsigned i=0;i<16;++i)std::copy_n(raw.data()+i*4,4,values.data()+i*16);}
                                         else{values.resize(d9_constant_limit(stage,register_set)*d9_constant_stride(register_set));object.constants.read_into(stage,register_set,0,values);}
                                         if(!cached || last!=values){if(d3d9_discard_rename() && cached && cached->desc.width==values.size())object.native->graphics_write_discard(GraphicsView{cached},values,0,0);else cached=buffer(values,4);last=values;}
-                                        draw.stages[stage].constants[register_set]=cached;continue;
+                                        draw.stages.edit(stage).constants[register_set]=cached;continue;
                                     }
                                     auto values=object.constants.read(stage,register_set);if(register_set==2){std::vector<std::uint8_t> padded(256);for(unsigned i=0;i<16;++i)std::copy_n(values.data()+i*4,4,padded.data()+i*16);values=std::move(padded);}
                                     // 常數內容與上次繪製相同就沿用同一個不可變緩衝（X64ARM_D3D9_CONSTANT_REUSE=0 關閉作對照）。
-                                    draw.stages[stage].constants[register_set]=buffer(values,4);}}
+                                    draw.stages.edit(stage).constants[register_set]=buffer(values,4);}}
                             {
                                 static const bool reuse_fixed=[] {const auto* v=std::getenv("X64ARM_D3D9_CONSTANT_REUSE");return !v || std::string_view(v)!="0";}();
                                 const auto fixed_buffer=[&](unsigned stage,std::vector<std::uint8_t>& values){
@@ -135,8 +135,8 @@
                                     auto& cached=object.fixed_constant_resources[stage];auto& last=object.fixed_constant_values[stage];
                                     if(!cached || last!=values){if(d3d9_discard_rename() && cached && cached->desc.width==values.size())object.native->graphics_write_discard(GraphicsView{cached},values,0,0);else cached=buffer(values,4);last=std::move(values);}
                                     return cached;};
-                                if(fixed_vertex)draw.stages[0].constants[0]=fixed_buffer(0,fixed_constants);
-                                if(!fixed_pixel_constants.empty())draw.stages[1].constants[0]=fixed_buffer(1,fixed_pixel_constants);
+                                if(fixed_vertex)draw.stages.edit(0).constants[0]=fixed_buffer(0,fixed_constants);
+                                if(!fixed_pixel_constants.empty())draw.stages.edit(1).constants[0]=fixed_buffer(1,fixed_pixel_constants);
                             }
                             profile_mark(2);
                             // SM2+ 允許宣告省略 shader 輸入，其值未定義；使用共用零步幅串流。
@@ -151,11 +151,11 @@
                                 }
                             }
                             for(unsigned slot=0;slot<20;++slot){const unsigned texture_stage=slot<16?1U:0U,texture_register=slot<16?slot:slot-16;const auto binding=slot?object.extra_textures[slot-1]:object.texture;if(!binding)continue;auto texture=get_texture(binding);const bool cube=texture->kind==Kind::CubeTexture,volume=texture->kind==Kind::VolumeTexture;GraphicsResourceDesc d;d.dimension=volume?4:3;d.depth=texture->depth;d.width=texture->width;d.height=texture->height;d.format=sampled_format(texture->format);d.bind=8;d.levels=texture->levels;d.layers=cube?6:1;d.misc=cube?4:0;auto native=texture_resource(object,*texture,object.sampler.at(slot*32+11)!=0);
-                                draw.stages[texture_stage].resources.edit(texture_register)={native,srgb_view_format(native->desc.format,object.sampler.at(slot*32+11)),texture->lod,texture->levels-texture->lod,0,d.layers};draw.stages[texture_stage].resources.edit(texture_register).dimension=volume?8:cube?9:4;if(d9_raw_depth(texture->format))draw.stages[texture_stage].resources.edit(texture_register).flags|=texture->format==0x5a544e49U?graphics_view_replicate_red:graphics_view_red_only;
+                                draw.stages.edit(texture_stage).resources.edit(texture_register)={native,srgb_view_format(native->desc.format,object.sampler.at(slot*32+11)),texture->lod,texture->levels-texture->lod,0,d.layers};draw.stages.edit(texture_stage).resources.edit(texture_register).dimension=volume?8:cube?9:4;if(d9_raw_depth(texture->format))draw.stages.edit(texture_stage).resources.edit(texture_register).flags|=texture->format==0x5a544e49U?graphics_view_replicate_red:graphics_view_red_only;
                                 {auto description=sampler_desc(object,slot,texture->lod,texture->levels,slot<16 && ((shadow_mask>>slot)&1U));auto& cached_sampler=object.sampler_cache[slot];
                                     // 描述與上次相同就沿用同一個取樣器物件，不再每張貼圖每次繪製查一次後端的取樣器表。
                                     if(!cached_sampler.second || cached_sampler.first!=description){cached_sampler.second=object.native->graphics_sampler(description);cached_sampler.first=std::move(description);}
-                                    draw.stages[texture_stage].samplers[texture_register]=cached_sampler.second;}}
+                                    draw.stages.edit(texture_stage).samplers[texture_register]=cached_sampler.second;}}
                             profile_mark(3);
                             for(unsigned slot=0;slot<4;++slot)if(object.render_targets[slot]){draw.targets[slot]=get(object.render_targets[slot],Kind::Surface)->native_view;if(!slot)draw.targets[slot].format=srgb_view_format(draw.targets[slot].format,object.render.at(194));}require(draw.targets[0].resource!=nullptr,unavailable);if(object.depth_target)draw.depth=get(object.depth_target,Kind::Surface)->native_view;const auto& v=object.viewport;draw.viewports.push_back({static_cast<float>(v[0]),static_cast<float>(v[1]),static_cast<float>(v[2]),static_cast<float>(v[3]),fixed_vertex && fixed_rhw?0.F:real(v[4]),fixed_vertex && fixed_rhw?1.F:real(v[5])});draw.scissors.push_back(object.scissor);
                             // D3D9 的像素中心在整數座標；原生光柵器在半整數取樣。

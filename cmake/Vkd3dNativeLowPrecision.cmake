@@ -574,6 +574,18 @@ x64arm_vkd3d_patch("${vkd3d_shader_SOURCE_DIR}/libs/vkd3d-shader/dxil.c"
     {
         elem_type = type[0];
     }
+    /* x64arm: structs and nested arrays are flattened (cmake/Vkd3dDxilMeshShaders.cmake). */
+    else if ((!sm6_type_is_array(type[0]) || !sm6_type_is_numeric(elem_type = type[0]->u.array.elem_type))
+            && (!(x64arm_count = x64arm_flat_dwords(type[0])) || !(elem_type = x64arm_flat_scalar(sm6, type[0]))))
+    {
+        vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_OPERAND,
+                "Result type of an ALLOCA instruction is not a numeric array or aggregate.");
+        return;
+    }]=]
+  [=[    if (sm6_type_is_numeric(type[0]))
+    {
+        elem_type = type[0];
+    }
     else if (!sm6_type_is_array(type[0]) || !sm6_type_is_numeric(elem_type = type[0]->u.array.elem_type))
     {
         vkd3d_shader_parser_error(&sm6->p, VKD3D_SHADER_ERROR_DXIL_INVALID_OPERAND,
@@ -582,6 +594,8 @@ x64arm_vkd3d_patch("${vkd3d_shader_SOURCE_DIR}/libs/vkd3d-shader/dxil.c"
     }]=])
 x64arm_vkd3d_patch("${vkd3d_shader_SOURCE_DIR}/libs/vkd3d-shader/dxil.c"
   [=[    sm6_parser_declare_indexable_temp(sm6, elem_type, type[0]->u.array.count, alignment, true, 0, ins, dst);]=]
+  [=[    sm6_parser_declare_indexable_temp(sm6, elem_type, x64arm_count ? x64arm_count
+            : sm6_type_is_array(type[0]) ? type[0]->u.array.count : 1, alignment, true, 0, ins, dst);]=]
   [=[    sm6_parser_declare_indexable_temp(sm6, elem_type, sm6_type_is_array(type[0]) ? type[0]->u.array.count : 1,
             alignment, true, 0, ins, dst);]=])
 

@@ -49,18 +49,18 @@ Apple M4 Pro、64 GiB のユニファイドメモリ、macOS 27.2.1 で 1920 × 
 
 <!-- compatibility:start -->
 
-**動作確認済みゲーム · 58** (2026-12-16) · 別掲のツール · 5
+**動作確認済みゲーム · 62** (2026-12-30) · 別掲のツール · 5
 
-- <img src="docs/images/support-levels/good.png" width="16" alt=""> 良好 · 39
-- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 良好（MetalFX） · 7
-- <img src="docs/images/support-levels/playable.png" width="16" alt=""> プレイ可 · 4
-- <img src="docs/images/support-levels/slow.png" width="16" alt=""> 低効率 · 4
-- <img src="docs/images/support-levels/menu.png" width="16" alt=""> 起動可 · 3
+- <img src="docs/images/support-levels/good.png" width="16" alt=""> 良好 · 48
+- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 良好（MetalFX） · 5
+- <img src="docs/images/support-levels/playable.png" width="16" alt=""> プレイ可 · 3
+- <img src="docs/images/support-levels/slow.png" width="16" alt=""> 低効率 · 3
+- <img src="docs/images/support-levels/menu.png" width="16" alt=""> 起動可 · 2
 - <img src="docs/images/support-levels/none.png" width="16" alt=""> 動作不可・対応中 · 1
 
 <!-- compatibility:end -->
 
-「良好（MetalFX）」は、Launcher のフレーム補間または 2 倍拡大（MetalFX）を有効にすると「良好」の基準を満たすことを示します。無効の場合は「低効率」です。
+「良好（MetalFX）」は、Launcher のフレーム補間または 2 倍拡大（MetalFX）を有効にすると「良好」の基準を満たすことを示します。無効の場合は「プレイ可」または「低効率」です。「プレイ可」は約 30～45 FPS、またはそれ以上でも安定して 50 FPS を超えない状態です。
 
 「良好」は安定して 50 FPS を超えるか、アプリ自身のフレームレート上限に達することを基準とします。
 

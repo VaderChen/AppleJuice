@@ -19,6 +19,10 @@
 
 namespace x64arm {
 namespace {
+// 大塊讀寫分段處理：不以單次大小限制客體，宿主端也只需要一段暫存。偶數大小，不會切開 UTF-16 單位。
+constexpr std::uint64_t crt_transfer_block=1U<<20;
+}
+namespace {
 constexpr std::optional<unsigned> file_sharing(unsigned mode,bool writable){
     switch(mode){
         case 0x10:return 0;
@@ -247,7 +251,21 @@ std::vector<std::uint8_t> WindowsServices::read_crt_file(GuestMemory& memory,Crt
             memory.write(GuestAddress{buffer.address},std::span(bytes).first(static_cast<std::size_t>(got.bytes)));
             buffer.used=static_cast<std::uint32_t>(got.bytes);position+=got.bytes;buffer.end=position;return true;
         };
-        while(output.size()<requested && !file.eof && available()){
+        while(output.size()<requested && !file.eof){
+            // 緩衝區已讀完且剩餘要求不小於緩衝區時，與 UCRT 相同直接讀入結果，不逐個緩衝區搬移。
+            if(!file.text && file.standard_handle!=0x100 && requested-output.size()>=buffer.capacity &&
+               !(buffer.direction==CrtFile::Buffer::Direction::Read && static_cast<std::uint64_t>(position)==buffer.end && buffer.cursor<buffer.used)){
+                buffer.used=buffer.cursor=buffer.visible_end=0;buffer.direction=CrtFile::Buffer::Direction::Read;
+                const auto at=output.size(),wanted=std::min<std::size_t>(requested-at,crt_transfer_block)/buffer.capacity*buffer.capacity;
+                if(wanted){
+                    output.resize(at+wanted);const auto got=read(std::span(output).subspan(at),position);
+                    output.resize(at+static_cast<std::size_t>(got.error?0:got.bytes));
+                    if(got.error){failed(crt_os_error::mapped(got.error));break;}
+                    if(!got.bytes){file.eof=true;break;}
+                    position+=got.bytes;buffer.end=position;continue;
+                }
+            }
+            if(!available())break;
             // 緩衝區內的資料整段複製，不逐 byte 讀客體記憶體；文字模式只複製到下一個 CR／Ctrl-Z 之前，
             // CR 與 Ctrl-Z 仍由下方逐 byte 路徑判定 CRLF、EOF 與互動式 stdin 的段尾情形。
             {
@@ -276,18 +294,22 @@ std::vector<std::uint8_t> WindowsServices::read_crt_file(GuestMemory& memory,Crt
         if(!output.empty())file.has_read=true;crt_buffer_fields(memory,file);return output;
     }
     while(output.size()<requested && !file.lowio_eof && (!stream || !file.eof)) {
-        std::vector<std::uint8_t> input(std::min<std::size_t>(requested-output.size()+(file.text?1:0),65536));
+        if(!file.text){
+            // 二進位模式沒有轉譯，直接讀到結果尾端。
+            const auto at=output.size();output.resize(at+std::min<std::size_t>(requested-at,crt_transfer_block));
+            const auto got=read(std::span(output).subspan(at),position);
+            output.resize(at+static_cast<std::size_t>(got.error?0:got.bytes));
+            if(got.error){failed(crt_os_error::mapped(got.error));break;}
+            if(!got.bytes){if(stream && (file.standard_handle!=0x100 || live_stdio_[0]<0 || live_input_eof_))file.eof=true;break;}
+            position+=got.bytes;continue;
+        }
+        std::vector<std::uint8_t> input(std::min<std::size_t>(requested-output.size()+1,65536));
         const auto got=read(input,position);
         if(got.error){failed(crt_os_error::mapped(got.error));break;}
         if(!got.bytes){if(stream && (file.standard_handle!=0x100 || live_stdio_[0]<0 || live_input_eof_))file.eof=true;break;}input.resize(static_cast<std::size_t>(got.bytes));
         // 游標先在本地推進，再一次寫回共用位置：共用游標每次存取都要取跨程序鎖，不能逐 byte 更新。
         // 讀取 CR 後的下一 byte 與提早返回前先寫回，與原逐 byte 更新觀察到的位置相同。
         std::uint64_t cursor=position;
-        if(!file.text){
-            const auto take=std::min(input.size(),requested-output.size());
-            output.insert(output.end(),input.begin(),input.begin()+static_cast<std::ptrdiff_t>(take));
-            position=cursor+take;continue;
-        }
         for(std::size_t i=0;i<input.size() && output.size()<requested;++i) {
             const auto byte=input[i];++cursor;
             if(byte==26){file.lowio_eof=true;if(stream)file.eof=true;cursor+=input.size()-i-1;break;}
@@ -351,7 +373,7 @@ bool WindowsServices::invoke_parallel_crt_file(GuestState& state,GuestMemory& me
 
     std::uint64_t requested=0,next=0;
     if(reading){
-        constexpr std::uint64_t limit=64U*1024U;
+        constexpr std::uint64_t limit=16U*crt_transfer_block;
         if(!arg(0) || arg(2)>limit/arg(1))return false;
         requested=arg(1)*arg(2);
         const auto output=arg(0);
@@ -391,9 +413,14 @@ bool WindowsServices::invoke_parallel_crt_file(GuestState& state,GuestMemory& me
 
     std::uint64_t result=0;
     if(reading){
-        const auto bytes=read_crt_file(memory,file,static_cast<std::size_t>(requested),true,errno_cell);
-        memory.write(GuestAddress{arg(0)},bytes);
-        result=bytes.size()/arg(1);
+        std::uint64_t done=0;
+        while(done<requested){
+            const auto wanted=std::min(requested-done,crt_transfer_block);
+            const auto bytes=read_crt_file(memory,file,static_cast<std::size_t>(wanted),true,errno_cell);
+            memory.write(GuestAddress{arg(0)+done},bytes);done+=bytes.size();
+            if(bytes.size()<wanted)break;
+        }
+        result=done/arg(1);
         publish_crt_lowio(memory,file);
     }else{
         commit_crt_seek(file,position,next);
@@ -613,6 +640,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_io(GuestState& state,Gu
         if(!info.error)return info.metadata.size;
         crt_os_error::store(memory,runtime_.errno_cell,info.error);
         return std::nullopt;
+    };
+    // 呼叫端給的上限常大於檔案剩餘內容；Windows 只要求實際寫入的部分可寫。整段可寫時不查詢檔案大小。
+    // 必須在移動檔案位置前檢查：由分頁錯誤處理常式補上頁面後，整個呼叫會重新執行。
+    const auto check_destination=[&](CrtFile& file,std::uint64_t address,std::uint64_t size,std::uint64_t terminator=0){
+        try{memory.check(GuestAddress{address},static_cast<std::size_t>(size),Access::Write);}
+        catch(const MemoryFault&){
+            if(file.standard_handle || file.text || !file.native || !file.native->local_stream_file())throw;
+            const auto length=file_length(file);if(!length)throw;
+            import_crt_buffer(memory,file,x86_,runtime_base_.value+0x800);
+            const auto position=static_cast<std::uint64_t>(crt_file_position(file));
+            const auto& buffer=file.buffer;
+            const auto unread=buffer.direction==CrtFile::Buffer::Direction::Read && position==buffer.end?buffer.used-buffer.cursor:0U;
+            const auto available=file.pushback.size()+unread+(*length>position?*length-position:0)+terminator;
+            if(available>=size)throw;
+            if(available)memory.check(GuestAddress{address},static_cast<std::size_t>(available),Access::Write);
+        }
     };
     if(symbol=="fread" || symbol=="fwrite"){
         const auto* file=crt_file(tracked_stream);
@@ -1001,11 +1044,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_io(GuestState& state,Gu
         const auto* descriptor_file=crt_file(stream);
         const bool bad_unicode_count=descriptor_file && descriptor_file->text && crt_lowio::text_mode(descriptor_file->lowio_extended)!=crt_lowio::TextMode::Ansi && count%2;
         if(!stream)error(9);
-        else if(count>output_limit || bad_unicode_count || (count && !arg(1))){error(22);if(current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,result);return std::nullopt;}}
+        else if(count>INT32_MAX || bad_unicode_count || (count && !arg(1))){error(22);if(current_invalid_parameter_handler()){start_callbacks(state,memory,{{current_invalid_parameter_handler(),{0,0,0,0,0}}},Continuation::Return,result);return std::nullopt;}}
 #include "crt_pipe_descriptor_io.inc"
         else if(symbol=="_write") {std::vector<std::uint8_t> bytes(count);memory.read(GuestAddress{arg(1)},bytes);auto* file=crt_file(stream);result=file?write_crt_file(memory,*file,bytes):0;if(!result && count)result=UINT32_MAX;}
         else if((u32(0)==1 || u32(0)==2) && stream==runtime_base_.value+0x800+u32(0)*128)error(9);
-        else {auto& file=stream==runtime_base_.value+0x800?runtime_.standard_input:runtime_.streams.at(stream);memory.check(GuestAddress{arg(1)},count,Access::Write);if(file.standard_handle==0x100 && !file.lowio_eof && !file.lowio_low_surrogate && count && !await_standard_input(state,memory,1,file.text))return std::nullopt;const auto bytes=read_crt_file(memory,file,count);if(bytes.empty() && file.standard_handle==0x100 && file.lowio_needed_input && !await_standard_input(state,memory,file.lowio_needed_input))return std::nullopt;memory.write(GuestAddress{arg(1)},bytes);result=file.lowio_error && bytes.empty()?UINT32_MAX:bytes.size();}
+        else {auto& file=stream==runtime_base_.value+0x800?runtime_.standard_input:runtime_.streams.at(stream);check_destination(file,arg(1),count);if(file.standard_handle==0x100 && !file.lowio_eof && !file.lowio_low_surrogate && count && !await_standard_input(state,memory,1,file.text))return std::nullopt;const auto bytes=read_crt_file(memory,file,count);if(bytes.empty() && file.standard_handle==0x100 && file.lowio_needed_input && !await_standard_input(state,memory,file.lowio_needed_input))return std::nullopt;memory.write(GuestAddress{arg(1)},bytes);result=file.lowio_error && bytes.empty()?UINT32_MAX:bytes.size();}
     } else if(symbol=="fputwc") {
         const std::u16string text(1,static_cast<char16_t>(arg(0)));result=write_crt_wide_stream(state,memory,arg(1),text)==1?arg(0)&65535U:65535U;
     } else if(symbol=="fputws") {
@@ -1016,9 +1059,19 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_io(GuestState& state,Gu
         const bool character=symbol=="fputc" || symbol=="putc",string=symbol=="fputs";
         const auto stream=crt_stream(arg(character || string?1:3));const auto size=character || string?1:arg(1),count=character?1:string?read_ansi(memory,arg(0)).size():arg(2);
         if(size && count) {
-            if(count>output_limit/size)throw HostCallFault("CRT 單次寫入超過上限");
-            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size*count));if(character)bytes[0]=static_cast<std::uint8_t>(arg(0));else memory.read(GuestAddress{arg(0)},bytes);
-            const auto written=write_crt_stream(memory,stream,bytes);result=character?(written?arg(0)&255:UINT32_MAX):string?(written==count?0:UINT32_MAX):written/size;
+            const auto total=size*count;
+            if(!character)memory.check(GuestAddress{arg(0)},static_cast<std::size_t>(total),Access::Read);
+            // Unicode 文字模式要一起編碼，避免代理對落在兩段之間；其餘模式逐段寫入。
+            const auto* file=crt_file(stream);
+            const auto block=file && file->text && crt_lowio::text_mode(file->lowio_extended)!=crt_lowio::TextMode::Ansi?total:crt_transfer_block;
+            std::vector<std::uint8_t> bytes;std::uint64_t written=0;
+            while(written<total){
+                bytes.resize(static_cast<std::size_t>(std::min(total-written,block)));
+                if(character)bytes[0]=static_cast<std::uint8_t>(arg(0));else memory.read(GuestAddress{arg(0)+written},bytes);
+                const auto part=write_crt_stream(memory,stream,bytes);written+=part;
+                if(part<bytes.size())break;
+            }
+            result=character?(written?arg(0)&255:UINT32_MAX):string?(written==count?0:UINT32_MAX):written/size;
         }
     } else {
         const bool descriptor=symbol=="_commit" || symbol=="_close" || symbol=="_isatty" || symbol=="_setmode" || symbol=="_lseeki64" || symbol=="_lseek" || symbol=="_telli64" || symbol=="_tell";
@@ -1092,17 +1145,32 @@ std::optional<std::uint32_t> WindowsServices::invoke_crt_io(GuestState& state,Gu
                     }
                     return character;
                 };
-                if(symbol=="fread") {const auto size=arg(1),count=arg(2);if(size && count){if(count>output_limit/size)throw HostCallFault("CRT 單次讀取超過上限");memory.check(GuestAddress{arg(0)},static_cast<std::size_t>(size*count),Access::Write);if(file.standard_handle==0x100 && !file.eof && !file.lowio_eof && size*count>file.pushback.size() && !await_standard_input(state,memory,size*count-file.pushback.size(),file.text))return std::nullopt;const auto bytes=read_crt_file(memory,file,static_cast<std::size_t>(size*count),true);memory.write(GuestAddress{arg(0)},bytes);result=bytes.size()/size;}}
+                if(symbol=="fread") {
+                    const auto size=arg(1),count=arg(2);
+                    if(size && count){
+                        const auto total=size*count;check_destination(file,arg(0),total);
+                        if(file.standard_handle==0x100 && !file.eof && !file.lowio_eof && total>file.pushback.size() &&
+                           !await_standard_input(state,memory,total-file.pushback.size(),file.text))return std::nullopt;
+                        std::uint64_t done=0;
+                        while(done<total){
+                            const auto wanted=std::min(total-done,crt_transfer_block);
+                            const auto bytes=read_crt_file(memory,file,static_cast<std::size_t>(wanted),true);
+                            memory.write(GuestAddress{arg(0)+done},bytes);done+=bytes.size();
+                            if(bytes.size()<wanted)break;
+                        }
+                        result=done/size;
+                    }
+                }
                 else if(symbol=="fgets") {
-                    const auto capacity=std::bit_cast<std::int32_t>(u32(1));if(capacity>1048576)throw HostCallFault("fgets 請求超過上限");
-                    if(capacity>0){memory.check(GuestAddress{arg(0)},static_cast<std::size_t>(capacity),Access::Write);if(file.standard_handle==0x100 && !file.eof && !file.lowio_eof && file.pushback.empty() && !await_standard_input(state,memory,static_cast<std::uint64_t>(capacity-1),file.text,true))return std::nullopt;std::vector<std::uint8_t> bytes;
+                    const auto capacity=std::bit_cast<std::int32_t>(u32(1));
+                    if(capacity>0){check_destination(file,arg(0),static_cast<std::uint64_t>(capacity),1);if(file.standard_handle==0x100 && !file.eof && !file.lowio_eof && file.pushback.empty() && !await_standard_input(state,memory,static_cast<std::uint64_t>(capacity-1),file.text,true))return std::nullopt;std::vector<std::uint8_t> bytes;
                         while(bytes.size()+1<static_cast<std::size_t>(capacity)){const auto part=read_crt_file(memory,file,1,true);if(part.empty())break;bytes.push_back(part[0]);if(part[0]==10)break;}
                         if(!bytes.empty() || capacity==1){bytes.push_back(0);memory.write(GuestAddress{arg(0)},bytes);result=arg(0);}}
                 } else if(symbol=="fgetws") {
                     // 逐字元讀到換行（含）或 count-1 個字元；讀到 WEOF 即停，沒有讀到任何字元時回 NULL。
-                    const auto capacity=std::bit_cast<std::int32_t>(u32(1));if(capacity>1048576)throw HostCallFault("fgetws 請求超過上限");
+                    const auto capacity=std::bit_cast<std::int32_t>(u32(1));
                     const bool ansi=file.text && crt_lowio::text_mode(file.lowio_extended)==crt_lowio::TextMode::Ansi;
-                    if(capacity>0){memory.check(GuestAddress{arg(0)},static_cast<std::size_t>(capacity)*2,Access::Write);
+                    if(capacity>0){check_destination(file,arg(0),static_cast<std::uint64_t>(capacity)*2,2);
                         if(file.standard_handle==0x100 && !file.eof && !file.lowio_eof && file.pushback.empty() && !await_standard_input(state,memory,static_cast<std::uint64_t>(capacity-1)*(ansi?1U:2U),file.text,true))return std::nullopt;
                         std::u16string text;
                         while(text.size()+1<static_cast<std::size_t>(capacity)){

@@ -22,9 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-extern "C" {
-#include "softfloat.h"
-}
+#include "guest_float_result.hpp"
 
 namespace x64arm {
 namespace d3drm {
@@ -372,22 +370,6 @@ std::span<const WindowsServiceDescriptor> d3drm_service_descriptors(){
     return rows;
 }
 
-namespace {
-// FLOAT 回傳值：x86 推入 x87 ST(0)，x64 放 XMM0 低 32 位元。
-void d3drm_float_result(GuestState& state,bool x86,float value){
-    if(x86){
-        const auto top=((state.x87_status>>11)+7U)&7U;
-        const auto converted=f64_to_extF80({std::bit_cast<std::uint64_t>(static_cast<double>(value))});
-        state.x87[top]={converted.signif,converted.signExp};
-        state.x87_status=static_cast<std::uint16_t>((state.x87_status&~0x3800U)|(top<<11));
-        state.x87_tag=static_cast<std::uint16_t>((state.x87_tag&~(3U<<(top*2)))|(x87_tag(state.x87[top])<<(top*2)));
-    }else{
-        const auto raw=std::bit_cast<std::uint32_t>(value);
-        for(unsigned i=0;i<4;++i)state.xmm[0][i]=static_cast<std::uint8_t>(raw>>(8*i));
-    }
-}
-}
-
 std::optional<std::uint32_t> WindowsServices::invoke_d3drm(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(!d3drm_)d3drm_=std::make_shared<D3drmState>();
     return nested_continuation(state,memory,service.symbol,[this,service](GuestState& gs,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
@@ -449,7 +431,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3drm(GuestState& state,Gue
         else result=co_await d3drm::dispatch(c,ret);
         (void)co_await d3drm::drain(c);
         call.return_to(gs,result);
-        if(c.float_return)d3drm_float_result(gs,x86_,*c.float_return);
+        if(c.float_return)guest_float_result(gs,x86_,*c.float_return);
         co_return std::nullopt;
     });
 }

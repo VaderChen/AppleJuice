@@ -84,7 +84,7 @@ bool MetalGl::graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery>
     const std::array<std::uint32_t,2> shape{static_cast<std::uint32_t>(queries.size()),binary?1U:0U};[encoder setBytes:shape.data() length:sizeof(shape) atIndex:2];
     const auto width=std::min<NSUInteger>(64,occlusion_resolve_pipeline_.maxTotalThreadsPerThreadgroup);
     [encoder dispatchThreads:MTLSizeMake(queries.size(),1,1) threadsPerThreadgroup:MTLSizeMake(width,1,1)];
-    scope.end();graphics_pending_.push_back(destination);output.gpu_written=true;note_gpu_buffer_write(output);output.constant_bytes_valid=false;
+    scope.end();graphics_pending_.push_back(destination);note_gpu_buffer_copy(output,offset,offset+std::uint64_t{queries.size()}*8);output.constant_bytes_valid=false;
     return true;
 }}
 
@@ -118,7 +118,7 @@ void MetalGl::graphics_write_scattered(std::span<const std::uint32_t> indices,st
         [encoder setBuffer:staging->buffer offset:at atIndex:1];[encoder setBuffer:output.buffer offset:0 atIndex:2];
         const std::array<std::uint32_t,2> shape{static_cast<std::uint32_t>(indices.size()),target.stride/4};[encoder setBytes:shape.data() length:sizeof(shape) atIndex:3];
         [encoder dispatchThreads:MTLSizeMake(indices.size(),1,1) threadsPerThreadgroup:MTLSizeMake(width,1,1)];
-        at+=target.data.size();graphics_pending_.push_back(target.destination);output.gpu_written=true;note_gpu_buffer_write(output);output.constant_bytes_valid=false;
+        at+=target.data.size();graphics_pending_.push_back(target.destination);note_gpu_buffer_copy(output);output.constant_bytes_valid=false;
     }
     scope.end();
 }}

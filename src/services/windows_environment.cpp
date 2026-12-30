@@ -107,6 +107,10 @@ std::vector<std::uint8_t> processor_relationships(std::uint32_t requested,unsign
     return bytes;
 }
 }
+// NtQuerySystemInformation(SystemLogicalProcessorInformation) 與 GetLogicalProcessorInformation 共用同一份客體拓撲。
+std::vector<std::uint8_t> logical_processor_information(unsigned processors,bool x86,unsigned cores){
+    return processor_relationships(0xffff,processors,x86,true,cores);
+}
 unsigned concrt_resource::node_count(unsigned processors){
     // 兩種關係皆由 GetLogicalProcessorInformation 的客體拓撲產生。其舊版記錄長度固定。
     const auto count=[&](unsigned relation){

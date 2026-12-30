@@ -40,7 +40,7 @@
             if(copy_format_family(a)==copy_format_family(b))return true;
             const auto x=family(a),y=family(b);return (x==1 && y==3) || (x==3 && y==1) || (x==2 && y==4) || (x==4 && y==2);
         };
-        const auto require=[&](bool value){if(!value)throw std::invalid_argument("D3D11 參數或狀態不合法："+std::string(symbol));};
+        const auto require=[&](bool value){if(!value)throw D3D11CallRejected("D3D11 參數或狀態不合法："+std::string(symbol));};
         const auto write_pointer=[&](std::uint64_t at,std::uint64_t value){memory.store(GuestAddress{at},pointer_bits,value);};
         const auto bytes32=[&](std::uint64_t at,std::uint32_t count){std::vector<std::uint32_t> values(count);for(unsigned i=0;i<count;++i)values[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{at+4*i},32));return values;};
         // 綁定資格與提交順序和前置快路徑共用（d3d11_setter_front_path.inc）；這裡的持有／釋放含最後一次釋放的銷毀與延後銷毀。
@@ -102,19 +102,14 @@
         };
         // 與 submit 的立即路徑相同的條件與計數；X64ARM_D3D11_DIRECT_DRAW=0 回到一律經 submit（同引擎對照）。
         const auto direct_submit=[&](const std::shared_ptr<Identity>& context){return d3d11_direct_draw_enabled() && !context->context_type && !binding(context,"Predicate");};
-        // 延遲內容的 Dispatch／DispatchIndirect 用的快照池物件；立即內容或停用快照池時為空（走輪替快取與整份複製）。
-        const auto dispatch_lease=[&](const std::shared_ptr<Identity>& context)->std::unique_ptr<D3D11DrawCache> {
-            if(!context->context_type || !d3d11_deferred_draw_pool_enabled() || !d3d11_deferred_dispatch_pool_enabled())return {};
-            if(!context->deferred_dispatch_pool)context->deferred_dispatch_pool=std::make_shared<D3D11DeferredDrawPool>();
-            return context->deferred_dispatch_pool->acquire();
-        };
         // 明確的 Flush／Flush1。OpenSharedResource 文件規定共用貼圖更新後要對該裝置呼叫 Flush；引擎沒有 keyed mutex，開啟時的同步只有一次，之後只靠這裡。
-        // 程序有共用控制代碼時等 GPU 完成才返回：兩個裝置各有 Metal 佇列，只提交不保證消費端之後的命令看得到新內容（資源釋放後紀錄留到下一次取得控制代碼才清除，期間保守視為有）；
-        // 其餘程式維持排入後立即返回。這裡同樣可能取回提交失敗的例外，處理與 flush_covering 相同。
+        // 有存活的共用貼圖時，等用到它的 GPU 工作完成才返回：兩個裝置各有 Metal 佇列，只提交不保證消費端之後的命令看得到新內容。
+        // 不使用它的工作不必等；全部釋放後恢復排入就返回（只在播放影片時共用過一次的程式，原本之後每次 Flush 都等整幀 GPU 完成，
+        // CPU 與 GPU 從此輪流執行）。這裡同樣可能取回提交失敗的例外，處理與 flush_covering 相同。
         const auto flush_explicit=[&](const std::shared_ptr<Identity>& context){
             d3d11_flush_covering(context,0);
-            if(bridge.shared_resources.empty())return;
-            try{context->native->graphics_flush(true);}catch(...){context->flush_ticket=0;throw;}
+            try{for(const auto& resource:bridge.live_shared_resources())context->native->graphics_wait_resource(resource);}
+            catch(...){context->flush_ticket=0;throw;}
         };
         const auto count_direct=[&](const std::shared_ptr<Identity>& context,std::uint64_t draws,std::uint64_t dispatches){
             context->draws+=draws;context->dispatches+=dispatches;bridge.graphics_draws+=draws;bridge.graphics_dispatches+=dispatches;};
@@ -264,7 +259,7 @@
                 // 空 box 是規範中的 no-op，不能讀取 pSrcData；非空區域保留其外部的既有像素。
                 if(box[0]<box[3] && box[1]<box[4] && box[2]<box[5]){
                     const auto update_require=[&](bool value,const char* what){
-                        if(!value)throw std::invalid_argument(std::string("D3D11 UpdateSubresource ")+what+"：dimension="+std::to_string(d.dimension)+" format="+std::to_string(d.format)+" size="+std::to_string(d.width)+"x"+std::to_string(d.height)+"x"+std::to_string(d.depth)+" level="+std::to_string(view.level)+" bind="+std::to_string(d.bind)+
+                        if(!value)throw D3D11CallRejected(std::string("D3D11 UpdateSubresource ")+what+"：dimension="+std::to_string(d.dimension)+" format="+std::to_string(d.format)+" size="+std::to_string(d.width)+"x"+std::to_string(d.height)+"x"+std::to_string(d.depth)+" level="+std::to_string(view.level)+" bind="+std::to_string(d.bind)+
                             " box="+std::to_string(box[0])+","+std::to_string(box[1])+","+std::to_string(box[2])+","+std::to_string(box[3])+","+std::to_string(box[4])+","+std::to_string(box[5])+" row="+std::to_string(u32(5))+" image="+std::to_string(u32(6)));
                     };
                     // 小於一個區塊的 BC mip 實體上佔完整 4×4 區塊，區塊對齊的大小要裁回 mip 的邏輯大小（與複製相同）。
@@ -425,7 +420,7 @@
                         <<" dimension="<<resource->resource->desc.dimension<<" width="<<resource->resource->desc.width<<" height="<<resource->resource->desc.height<<" format="<<resource->resource->desc.format;
                     if(d3d11_stream_){auto& stream=*d3d11_stream_;error<<" stream_context=0x"<<std::hex<<stream.context.load()<<" stream_owner=0x"<<stream.owner.load()<<" caller=0x"<<(x86_?state.fs_base:state.gs_base);
                         if(const auto* front=stream.front_maps.find(arg(1)))error<<" front_mapped="<<std::dec<<front->mapped<<" front_pointer=0x"<<std::hex<<front->pointer;else error<<" front=missing";}
-                    throw std::invalid_argument(error.str());
+                    throw D3D11CallRejected(error.str());
                 }
                 const auto mapping=found->second;if(mapping.type!=1){const auto view=subresource(resource,u32(2));
                     const auto kept_map=resource->persistent_maps.find(u32(2));const bool persistent=kept_map!=resource->persistent_maps.end() && kept_map->second.pointer==mapping.pointer;
@@ -496,7 +491,7 @@
                 if(symbol=="SetPrivateData" && guid==GUID_CompositionWindowBinding && id->kind==Kind::SwapChain && id->composition){
                     std::uint64_t bound=0;if(!value.empty()){require(value.size()==pointer_size);std::memcpy(&bound,value.data(),pointer_size);require(gui_.windows.contains(bound));}
                     id->window=bound;id->present_frame.reset();id->present_spare.reset();
-                    if(bound)id->native->drawable(native_gui_?native_gui_->graphics_view(bound):nullptr,word(id->desc,0),word(id->desc,4));
+                    if(bound)id->native->drawable(native_gui_?claim_graphics_view(bound):nullptr,word(id->desc,0),word(id->desc,4));
                 }
                 if(!value.empty())id->private_data.insert_or_assign(guid,std::move(value));else id->private_data.erase(guid);
                 const auto previous=id->private_interfaces.find(guid);const auto old=previous==id->private_interfaces.end()?0:previous->second;
@@ -567,9 +562,9 @@
         }else if(symbol=="OpenSharedResource"){
             graphics_handled=true;auto device=typed(arg(0),Kind::Device);output(3);write_pointer(arg(3),0);const auto guid=read_guid(memory,arg(2));
             if(guid!=IID_ID3D11Texture2D && guid!=IID_ID3D11Resource && guid!=IID_IUnknown)result=no_interface;
-            else{const auto found=arg(1)<=UINT32_MAX?bridge.shared_resources.find(u32(1)):bridge.shared_resources.end();auto resource=found==bridge.shared_resources.end()?std::shared_ptr<GraphicsResource>{}:found->second.resource.lock();
+            else{const auto found=bridge.shared_resource(arg(1));auto resource=found?found->resource.lock():std::shared_ptr<GraphicsResource>{};
                 if(!resource)result=0x887a0001U;
-                else{if(auto producer=found->second.producer.lock())producer->graphics_flush(true);auto id=create(Kind::Texture,device->root);id->resource=std::move(resource);id->desc=found->second.desc;for(unsigned i=0;i<11;++i)id->texture_desc[i]=word(id->desc,4*i);write_pointer(arg(3),id->root);}}
+                else{if(auto producer=found->producer.lock())producer->graphics_flush(true);auto id=create(Kind::Texture,device->root);id->resource=std::move(resource);id->desc=found->desc;for(unsigned i=0;i<11;++i)id->texture_desc[i]=word(id->desc,4*i);write_pointer(arg(3),id->root);}}
         }else if(symbol=="BufferGetDesc" || symbol=="Texture1DGetDesc" || symbol=="Texture3DGetDesc" || symbol=="GraphicsGetDesc"){
             graphics_handled=true;auto id=object(arg(0)).identity;memory.write(GuestAddress{arg(1)},id->desc);
         }else if(symbol=="ResourceGetType" && object(arg(0)).identity->resource){graphics_handled=true;memory.store(GuestAddress{arg(1)},32,object(arg(0)).identity->resource->desc.dimension);}
@@ -734,7 +729,7 @@
             // 延遲內容：從快照池取一份快取物件，就地更新後直接交給命令清單（見 D3D11DeferredDrawPool）。
             std::unique_ptr<D3D11DrawCache> lease;
             if(context->context_type && d3d11_deferred_draw_pool_enabled()){if(!context->deferred_draw_pool)context->deferred_draw_pool=std::make_shared<D3D11DeferredDrawPool>();lease=context->deferred_draw_pool->acquire();}
-            auto& draw=lease?d3d11_draw_state(bridge,context,D3D11DrawScope::All,symbol,lease.get()):draw_state(context);draw.count=u32(1);draw.indexed=symbol.find("Indexed")!=symbol.npos;const bool instanced=symbol.find("Instanced")!=symbol.npos;draw.instances=instanced?u32(2):1;draw.start=u32(instanced?3:2);if(draw.indexed)draw.base_vertex=static_cast<std::int32_t>(u32(instanced?4:3));if(instanced)draw.start_instance=u32(draw.indexed?5:4);assign_visibility(context,draw);
+            auto& draw=lease?d3d11_draw_state(bridge,context,d3d11_shared_stages(*context)?D3D11DrawScope::Graphics:D3D11DrawScope::All,symbol,lease.get()):draw_state(context);draw.count=u32(1);draw.indexed=symbol.find("Indexed")!=symbol.npos;const bool instanced=symbol.find("Instanced")!=symbol.npos;draw.instances=instanced?u32(2):1;draw.start=u32(instanced?3:2);if(draw.indexed)draw.base_vertex=static_cast<std::int32_t>(u32(instanced?4:3));if(instanced)draw.start_instance=u32(draw.indexed?5:4);assign_visibility(context,draw);
             // 立即模式且未設 predicate 時直接執行：submit 對立即 context 本來就同步呼叫，包成 std::function 只多一次
             // 63 KB 狀態的搬移與堆積配置（微基準每次約 3.9 µs）。延遲 context 與 predicate 仍走 submit。
             if(direct_submit(context)){context->native->graphics_draw_retained(draw);count_direct(context,1,0);}
@@ -748,11 +743,9 @@
             const auto& desc=arguments->resource->desc;
             if(arguments->device!=context->device || !(desc.misc&0x10U) || (offset&3U) || std::uint64_t{offset}+size>desc.width)bridge.last_error=std::string(symbol)+" 的參數 buffer、旗標或 offset 不合法";
             else if(dispatch){
-                auto lease=dispatch_lease(context);
-                const auto& stage=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol,lease.get()).stages[5];auto resource=arguments->resource;
-                if(direct_submit(context)){context->native->graphics_dispatch_indirect(stage,resource,offset);count_direct(context,0,1);}
-                else if(lease)submit(context,recorded_dispatch_indirect_pooled(context->deferred_dispatch_pool,std::move(lease),resource,offset));
-                else submit(context,recorded_dispatch_indirect(stage,resource,offset));
+                const auto& stages=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol).stages;auto resource=arguments->resource;
+                if(direct_submit(context)){context->native->graphics_dispatch_indirect(stages[5],resource,offset);count_direct(context,0,1);}
+                else submit(context,recorded_dispatch_indirect(stages,resource,offset));
             }else{
                 auto& draw=draw_state(context);draw.indexed=indexed;draw.indirect=arguments->resource;draw.indirect_offset=offset;
                 assign_visibility(context,draw);
@@ -763,13 +756,11 @@
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto& draw=draw_state(context);require(bool(draw.vertices[0].resource));
             submit(context,recorded_draw_auto(draw));
         }else if(symbol=="Dispatch"){
-            // 只建運算階段（與立即內容的前端路徑相同）：延遲內容不走前端路徑，原本每次 Dispatch 都重建整組繪製狀態（仁王每幀約 300 次、每次約 11 µs）。
-            // 延遲內容再從運算快照池取一份快取物件就地增量更新，直接交給命令清單（見 recorded_dispatch_pooled）；原本每次輪替 32 份快取並複製整個階段。
-            graphics_handled=true;auto context=typed(arg(0),Kind::Context);auto lease=dispatch_lease(context);
-            const auto& stage=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol,lease.get()).stages[5];const std::array groups{u32(1),u32(2),u32(3)};
-            if(direct_submit(context)){context->native->graphics_dispatch_retained(stage,groups);count_direct(context,0,1);}
-            else if(lease)submit(context,recorded_dispatch_pooled(context->deferred_dispatch_pool,std::move(lease),groups));
-            else submit(context,recorded_dispatch(stage,groups));
+            // 只建運算階段（與立即內容的前端路徑相同）；錄製的命令共用同一份階段狀態，不複製。
+            graphics_handled=true;auto context=typed(arg(0),Kind::Context);
+            const auto& stages=d3d11_draw_state(bridge,context,D3D11DrawScope::Compute,symbol).stages;const std::array groups{u32(1),u32(2),u32(3)};
+            if(direct_submit(context)){context->native->graphics_dispatch_retained(stages[5],groups);count_direct(context,0,1);}
+            else submit(context,recorded_dispatch(stages,groups));
         }else if(symbol=="ClearRenderTargetView" || symbol=="ClearDepthStencilView"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);auto view=view_of(arg(1));std::array<float,4> values{};const bool depth=symbol=="ClearDepthStencilView";if(depth){const auto bits=x86_?u32(3):(std::uint32_t{state.xmm[3][0]}|(std::uint32_t{state.xmm[3][1]}<<8)|(std::uint32_t{state.xmm[3][2]}<<16)|(std::uint32_t{state.xmm[3][3]}<<24));values[0]=std::bit_cast<float>(bits);values[1]=static_cast<float>(u32(4));}else {auto bytes=read_bytes(memory,arg(2),16);std::memcpy(values.data(),bytes.data(),16);}
             const auto flags=depth?u32(2):0U;if(depth)require(flags && !(flags&~3U));
@@ -795,6 +786,24 @@
         // Flush 文件的 ClearState＋Flush 後立即配置若額度不足，由代理的 graphics_resource 同步、提交後重試。仍記錄序號，讓之後的 GetData 知道 End 已被涵蓋。
         // 延遲內容的 Flush 沒有作用（命令要到 ExecuteCommandList 才送出），不是錯誤；3DMark Fire Strike 在 deinit 時會呼叫。
         else if(symbol=="Flush"){graphics_handled=true;auto context=typed(arg(0),Kind::Context);if(!context->context_type)flush_explicit(context);}
+        else if(symbol=="SetResourceMinLOD"){
+            // 只對以 D3D11_RESOURCE_MISC_RESOURCE_CLAMP 建立的貼圖有效；其他資源的設定由執行階段忽略。
+            graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto id=object(arg(1)).identity;
+            require(id->resource && id->device==context->device);
+            float value=0;if(x86_)value=std::bit_cast<float>(u32(2));else std::memcpy(&value,state.xmm[2].data(),4);
+            if((id->resource->desc.misc&0x80U) && id->resource->desc.dimension!=1){
+                value=std::isnan(value)?0.0F:std::clamp(value,0.0F,static_cast<float>(id->resource->desc.levels-1));
+                id->min_lod=value;submit(context,{[resource=id->resource,value](auto& native){native.graphics_resource_min_lod(resource,value);}});
+            }
+        }
+        else if(symbol=="GetResourceMinLOD"){
+            graphics_handled=true;(void)typed(arg(0),Kind::Context);const auto id=object(arg(1)).identity;require(bool(id->resource));float_result=id->min_lod;
+        }
+        else if(symbol=="WriteToSubresource" || symbol=="ReadFromSubresource"){
+            // 只能用於以 Map(…, NULL) 對應的預設用途貼圖。D3D11_FEATURE_D3D11_OPTIONS2 照實回報 MapOnDefaultTextures=FALSE，
+            // 這種對應不會成立；資源未對應時執行階段略過呼叫，不改變任何內容。
+            graphics_handled=true;(void)typed(arg(0),Kind::Device);
+        }
         else if(symbol=="GenerateMips"){graphics_handled=true;auto context=typed(arg(0),Kind::Context);const auto view=view_of(arg(1));submit(context,{[view](auto& native){native.graphics_mips(view);}});}
         else if(symbol=="ResolveSubresource"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context),destination=object(arg(1)).identity,source=object(arg(3)).identity;
@@ -959,7 +968,7 @@
             case 11:words({1});break; // D3D9_SIMPLE_INSTANCING_SUPPORT
             case 12:words({0});break; // MARKER_SUPPORT
             case 13:words({1,1,1,1});break; // D3D9_OPTIONS1
-            case 14:words({0,0,0,0,0,0,0,0});break; // OPTIONS2：無 ROV、保守光柵化、tiled、預設紋理映射與標準 swizzle
+            case 14:words({!legacy_format_caps && device->native->graphics_stencil_ref_supported()?1U:0U,!legacy_format_caps && device->native->graphics_typed_uav_load_supported()?1U:0U,!legacy_format_caps && device->native->graphics_rasterizer_ordered_supported()?1U:0U,0,0,0,0,0});break; // OPTIONS2：像素著色器輸出模板參考值、型別化 UAV 讀取、ROV；無保守光柵化、tiled、預設紋理映射與標準 swizzle
             case 15:case 17:case 18:case 19:words({0});break; // OPTIONS3、OPTIONS4、SHADER_CACHE、OPTIONS5
             case 16:words({32,40});break; // GPU 虛擬位址：每資源 32 位元、每程序 40 位元
             case 20:words({0,0});break; // DISPLAYABLE
@@ -997,7 +1006,7 @@
         }else if(symbol=="DxgiSubGetDevice"){
             graphics_handled=true;auto id=object(arg(0)).identity;output(2);const auto guid=read_guid(memory,arg(1));write_pointer(arg(2),0);
             std::uint64_t pointer=0;if(guid==IID_IUnknown || (object(id->device).identity->api10?(guid==d3d10_guid::IID_ID3D10Device || guid==d3d10_guid::IID_ID3D10Device1):guid==IID_ID3D11Device))pointer=id->device;
-            else if(guid==IID_IDXGIDevice || guid==IID_IDXGIDevice1 || guid==IID_IDXGIDevice2 || guid==IID_IDXGIObject)pointer=interface(object(id->device).identity,Kind::DxgiDevice);
+            else if(dxgi_device_guid(guid) || guid==IID_IDXGIObject)pointer=interface(object(id->device).identity,Kind::DxgiDevice);
             if(!pointer)result=no_interface;else {hold(pointer);write_pointer(arg(2),pointer);}
         }else if(symbol=="CreateSwapChain" || symbol=="CreateSwapChainForHwnd"){
             graphics_handled=true;const bool modern=symbol=="CreateSwapChainForHwnd";
@@ -1133,7 +1142,7 @@
                             cropped=swap->native->graphics_resource(desc);
                         }
                         if(gui_.windows.contains(swap->window))
-                            swap->native->drawable(native_gui_?native_gui_->graphics_view(swap->window):nullptr,width,height);
+                            swap->native->drawable(native_gui_?claim_graphics_view(swap->window):nullptr,width,height);
                     }
                     area.cropped=std::move(cropped);area.width=width;area.height=height;
                 }

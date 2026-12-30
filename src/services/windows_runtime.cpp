@@ -1133,7 +1133,9 @@ void WindowsServices::configure_image_after_unwind_validation(GuestState& state,
     const auto program_bits=static_cast<std::uint8_t>(x86_?32:64);
     memory.store(GuestAddress{runtime_base_.value+detail::crt_pgmptr_offset},program_bits,program_ansi);
     memory.store(GuestAddress{runtime_base_.value+detail::crt_wpgmptr_offset},program_bits,program_wide);
-    std::vector<std::uint64_t> builtins;const auto native=load_module(memory,u"ntdll.dll",0,builtins);runtime_.main_dependencies.insert(native);
+    // Windows 的每個程序都已載入 ntdll、kernel32 與 kernelbase，與主程式匯入什麼無關；走訪 PEB 模組串列找它們的程式不檢查串列結尾。
+    std::vector<std::uint64_t> builtins;
+    for(const auto* name:{u"ntdll.dll",u"kernel32.dll",u"kernelbase.dll"})runtime_.main_dependencies.insert(load_module(memory,name,0,builtins));
     install_guard(memory,runtime_.image);
     if(initial_thread){
         memory.map(teb_base_, x86_?0x4000:GUEST_CRT_TEB_SIZE, read_write);
@@ -2235,7 +2237,7 @@ void WindowsServices::enter_callback(GuestState& state, GuestMemory& memory) {
         if(found!=gui_.windows.end()){
             auto& dc=gui_.contexts[0x10000000+call.gui_erase_window];
             frame.gui_erase_clip=dc.paint_clip;frame.gui_erase_window=call.gui_erase_window;
-            dc.paint_clip=gui_update_region(found->second);gui_refresh_dc_clip(dc);found->second.paint_erase=false;
+            dc.paint_clip=gui_update_region(found->second);gui_refresh_dc_clip(dc);found->second.paint_erase=false;found->second.erasing=true;
         }
     }
     const auto original_sp=callback_stack::original(frame);
@@ -2289,9 +2291,22 @@ void WindowsServices::classify_callback(GuestCallback& callback, Continuation co
         std::any_of(gui_.hooks.begin(),gui_.hooks.end(),[&](const auto& item){return item.second.procedure==target;}) ||
         std::any_of(gui_.timers.begin(),gui_.timers.end(),[&](const auto& item){return item.second.procedure==target;});
 }
+bool WindowsServices::local_callback_ready(const GuestState& state,const GuestMemory& memory,std::uint64_t target) const noexcept {
+    if(!local_callback_frames_ || !target || runtime_.callbacks.size()>=127)return false;
+    // enter_callback 在原堆疊下方保留 256 位元組並寫入返回位址與引數；目標不可執行或堆疊將觸及保護頁時交回完整路徑引發例外。
+    const auto stack=x86_?state.reg(Gpr::Rsp)&UINT64_C(0xffffffff):state.reg(Gpr::Rsp);
+    if(stack<4096)return false;
+    try{
+        if(!handles(GuestAddress{target}))memory.check(GuestAddress{target},1,Access::Execute);
+        memory.check(GuestAddress{stack-512},512,Access::Write);
+    }catch(...){return false;}
+    return true;
+}
 void WindowsServices::start_callbacks(GuestState& state, GuestMemory& memory, std::vector<GuestCallback> callbacks, Continuation continuation, std::uint64_t value) {
-    if (local_plain_service_) throw LocalServiceRefused{}; // 協調者本地服務不切換回呼框架，交回完整路徑。
+    // 協調者本地服務不切換回呼框架，交回完整路徑。
+    if (local_plain_service_ && !local_callback_start_) throw LocalServiceRefused{std::source_location::current(),static_cast<unsigned>(continuation)};
     if (runtime_.callbacks.size() >= 128) throw HostCallFault("客體 callback 巢狀深度超過上限");
+    if(!gui_.hooks.empty())wrap_sent_messages(callbacks,continuation);
     for(auto& callback:callbacks)classify_callback(callback,continuation);
     runtime_.callbacks.emplace_back(state, std::move(callbacks), 0, continuation, value, exceptions_.stack.size());
     try {
@@ -2431,6 +2446,7 @@ void WindowsServices::discard_callbacks(std::size_t depth, GuestState& state, Gu
         if(frame.continuation==Continuation::GuiCbtAction)cancel_gui_cbt_action(frame.value,memory,state);
         if(frame.continuation==Continuation::FontEnumeration)discard_font_enumeration(frame.value,memory,state);
         if(frame.continuation==Continuation::GuiHook && frame.hook.continuation==Continuation::GuiCbtAction)cancel_gui_cbt_action(frame.hook.value,memory,state);
+        if(frame.continuation==Continuation::GuiHook && frame.hook.continuation==Continuation::GuiInputHook)cancel_gui_input_hook(frame.hook.type,frame.hook.value);
         if(frame.continuation==Continuation::GuiHook)release_gui_scratch(memory,state,frame.hook.scratch);
         if(frame.continuation==Continuation::InitOnce){
             const WindowsCall call(frame.saved,memory,4);auto& once=runtime_.once_initializations.at(call(0));once={};
@@ -2518,6 +2534,7 @@ std::optional<std::uint32_t> WindowsServices::resume_callback(GuestState& state,
         const unsigned unit=x86_?4U:8U;
         const auto dc=memory.load(GuestAddress{finished.value},x86_?32:64);
         if(dc<0x10000000 || !gui_.windows.contains(dc-0x10000000)){last_error_=1400;complete_call(state,memory,0);return std::nullopt;}
+        gui_.windows.at(dc-0x10000000).erasing=false;
         memory.store(GuestAddress{finished.value+unit},32,callback_value?0:1);
         complete_call(state,memory,dc);return std::nullopt;
     }

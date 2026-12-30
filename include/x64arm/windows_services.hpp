@@ -1,7 +1,9 @@
 #pragma once
+#include <source_location>
 #include <variant>
 #include <tuple>
 #include <iosfwd>
+#include "x64arm/gpu_signal_wake.hpp"
 #include "x64arm/host_services.hpp"
 #include <atomic>
 #include <bit>
@@ -10,6 +12,7 @@
 #include <cstdio>
 #include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include "x64arm/readonly_files.hpp"
 #include "x64arm/autoproxy.hpp"
@@ -43,6 +46,7 @@ struct UFormattedValue;
 
 namespace x64arm {
 struct CreationSecurity;
+namespace detail {class ParallelMappingLock;}
 struct KernelPoolRequest;
 namespace concrt_exception {enum class Kind : unsigned;}
 struct WindowsLocaleState;
@@ -52,7 +56,10 @@ namespace icu_abi {struct IcuStatus;}
 namespace dns_detail {struct Record;}
 namespace wlan {class Backend;}
 // 協調者本地一般服務的 provider 要啟動客體回呼時丟出；呼叫端恢復狀態交回完整路徑。
-struct LocalServiceRefused {};
+struct LocalServiceRefused {
+    std::source_location where;unsigned detail; // 拒絕點與補充代碼（回呼的續行種類），供 X64ARM_TRACE_LOCAL_REFUSAL 診斷。
+    LocalServiceRefused(std::source_location at=std::source_location::current(),unsigned code=0) noexcept:where(at),detail(code) {}
+};
 // 服務內部的巢狀呼叫要等同程序另一條執行緒的登錄交易時丟出；最外層服務入口還原狀態、等交易完成後重做整個服務。
 struct RegistryIoDeferred {};
 struct ResidentHostEnvironment;
@@ -72,7 +79,7 @@ struct WsdContextTables {
 struct WinmmMixerState;
 namespace security {struct SecurityDescriptor;}
 // 主控台 Ctrl+C（SIGINT 或虛擬主控台轉送）記下、尚未在完整排程處理（windows_console.cpp）。
-namespace detail {struct RemoteSnapshotWait;class ForegroundShare;bool console_interrupt_pending() noexcept;bool console_interrupt_installed() noexcept;bool console_interrupt_accept(std::uint64_t origin,std::uint32_t source) noexcept;}
+namespace detail {struct RemoteSnapshotWait;class ForegroundShare;class SharedClockPage;bool console_interrupt_pending() noexcept;bool console_interrupt_installed() noexcept;bool console_interrupt_accept(std::uint64_t origin,std::uint32_t source) noexcept;}
 struct SynchronizationDescriptor;
 // CPTABLEINFO 的宿主副本（RtlInitCodePageTable／RtlInitNlsTables／RtlResetRtlTranslations 共用）；表格本身留在客體記憶體，
 // 這裡只保存欄位與 MultiByteTable、WideCharTable、DBCSRanges、DBCSOffsets 的客體位址。
@@ -311,6 +318,9 @@ public:
     bool resident_commit_slot(GuestMemory&,GuestState*&,GuestState&) override;
     void resident_cancel_preempt() noexcept override { resident_preempt_pending_=nullptr; }
 #endif
+#ifdef X64ARM_HOST_SERVICES_RESIDENT_DEFER_PREEMPT
+    ResidentPreemptDeferral resident_defer_preempt(GuestMemory&,const GuestState&) override;
+#endif
 #endif
 #ifdef X64ARM_HOST_SERVICES_RESIDENT_BLOCK
     bool resident_block_service(GuestState&,GuestMemory&,std::span<GuestState* const>,GuestState*&) override;
@@ -396,6 +406,8 @@ public:
     void configure_loader(const std::filesystem::path& source, bool trap_unresolved,const std::filesystem::path& directory={});
     GuestAddress bind_image_import(GuestMemory&, const PeImport&, std::uint64_t owner);
     void prepare_image_startup(GuestState&);
+    // CREATE_SUSPENDED 的初始執行緒：暫停期間的內容與 Windows 相同（RtlUserThreadStart，暫存器帶進入點與 PEB）。
+    void prepare_suspended_start(GuestState&);
     // 以目前模組集合（主映像、內建系統模組、已載入 DLL）重建 PEB->Ldr 的三條模組串列；集合未變時不改寫。
     void publish_loader_data(GuestMemory& memory);
     std::optional<std::uint32_t> wait_for_initial_thread(GuestState&,GuestMemory&);
@@ -494,6 +506,7 @@ public:
     std::shared_ptr<class SharedWake> mapping_wake() const;
     // 常駐中斷的外部來源：排程器完整輪詢前取得的共用喚醒世代，與包裝它的等待來源。
     std::uint64_t resident_external_polled_{};
+    std::shared_ptr<GpuSignalWake> gpu_signal_wake_=std::make_shared<GpuSignalWake>(); // 提交執行緒叫醒本程序的協調者
     mutable std::shared_ptr<const ResidentExternalWake> resident_external_source_;
     mutable std::shared_ptr<const ResidentExternalWake> resident_console_source_; // 單一執行緒時只為主控台 Ctrl+C 武裝（見 resident_external_wake）。
     // 螢幕／工作區查詢結果的短期快取（X64ARM_GUI_AREA_CACHE_MS，預設 100）；NSScreen 每次約 0.45 ms，Chromium 每幀都查。
@@ -599,6 +612,7 @@ private:
     void configure_image_after_unwind_validation(GuestState&,GuestMemory&,RuntimeImage,bool initial_thread=true);
     bool awaiting_initial_thread_{};
     std::optional<std::uint64_t> initial_thread_entry_;
+    bool suspended_start_{};
     void discard_unstarted_thread(GuestMemory&,std::uint64_t,std::uint32_t);
     std::uint32_t process_image_source(std::uint64_t,ProcessImageSource&);
     NativeLibraries native_libraries_;
@@ -1073,8 +1087,11 @@ private:
     mutable MemoryStatusCache memory_status_cache_;
     // KUSER_SHARED_DATA（0x7ffe0000）的靜態欄位與 TickCount；TickCount 只在 15.625 ms 刻度改變時改寫。
     void map_shared_user_data(GuestMemory&);
+    std::uint32_t firmware_table(GuestMemory&,std::uint32_t provider,std::optional<std::uint32_t> table,std::vector<std::uint8_t>&);
+    std::uint64_t registry_quota_used();
     std::uint32_t query_system_information(GuestMemory&,std::uint32_t,std::uint64_t,std::uint32_t,std::uint64_t,bool wow64_native);
     std::uint64_t shared_user_tick_{UINT64_MAX};
+    std::shared_ptr<detail::SharedClockPage> shared_clock_page_; // 客體長時間純運算時補寫時間欄位（shared_clock_page.hpp）
     std::uint32_t process_parent_id() const;
     std::uint32_t capture_process_snapshot(GuestMemory&,std::vector<ProcessSnapshot::Process>&);
     // session 內程序的映像完整 DOS 路徑（本程序直接取，其他程序以遠端資訊查詢 NT 路徑後換回磁碟代號）；程序不存在時 1168。
@@ -1265,6 +1282,8 @@ private:
     bool local_close_eligible(std::uint64_t handle) const;
     // 一般磁碟檔案（宿主檔案、非管線／序列埠／HID／USB／完成埠、非目錄）：協調者本地檔案服務的共同前提。
     bool local_regular_file(std::uint64_t handle) const;
+    // 不帶子程序物件與偵錯器狀態的程序 handle：關閉只移除 handle 表項目。
+    bool plain_process_handle(std::uint64_t handle) const;
     // x64 Win32 包裝尾跳到被改寫的 ntdll 入口，返回時由 finish_system_call 轉成 BOOL／LastError；不適用時回 false。
     bool tail_call_native_bool(GuestState&,GuestMemory&,std::uint64_t target);
     std::optional<std::uint64_t> open_native_file(GuestState&,GuestMemory&,const std::u16string&,const FileOpenArguments&);
@@ -1528,6 +1547,8 @@ private:
     std::map<std::uint64_t,std::uint32_t> dpi_hosting_behavior_;
     std::optional<std::string_view> api_set_target(std::string_view key, const GuestMemory&, const GuestState*, const RuntimeImage* importer = nullptr) const;
     std::uint64_t load_module(GuestMemory&, std::u16string name, std::uint32_t flags, std::vector<std::uint64_t>& created, std::u16string_view search_directory = {}, GuestState* = nullptr);
+    // 把虛擬表的方法目標換成 module 映像內可供函式攔截的入口；入口用完或模組無法載入時保留原目標。只供協調者建立虛擬表時使用。
+    void publish_method_entries(GuestState&, GuestMemory&, std::string_view module, std::span<std::uint64_t> targets);
     std::uint64_t load_module(GuestMemory&, std::u16string name, std::uint32_t flags, std::vector<std::uint64_t>& created, std::u16string_view search_directory, GuestState*, const RuntimeImage* importer);
     // 裸名稱 DLL 依旗標搜尋的目錄（各項以 \ 結尾；空字串代表目前目錄），載入器與 LdrGetDllPath／RtlGetSearchPath 共用。
     std::vector<std::u16string> dll_search_directories(std::uint32_t flags, std::u16string_view search_directory) const;
@@ -1537,6 +1558,10 @@ private:
     std::optional<std::u16string> search_tree_for_file(std::u16string root, std::u16string_view file);
     // search_tree_for_file 與 EnumDirTree 共用的深度優先走訪：最多 limit 個同名檔案。
     std::vector<std::u16string> find_tree_files(std::u16string root, std::u16string_view file, std::size_t limit);
+    // 自帶升頻元件的這個匯出由內建模組 provider 承接時，回傳記錄原函式的集合；不承接時為空。
+    class AppProviderModules* intercepted_upscaler(std::string_view provider,std::string_view symbol);
+    // 應用程式目錄內檔案的版本資源（主、次、修訂、組建）；讀不到時為空。
+    std::optional<std::array<std::uint16_t,4>> application_file_version(std::u16string_view name);
     std::uint64_t module_export(GuestMemory&, std::uint64_t module, std::string_view symbol, std::optional<std::uint16_t> ordinal, std::vector<std::uint64_t>& created, unsigned depth = 0, GuestState* = nullptr);
     std::uint64_t socket_extension_entry(GuestState&,GuestMemory&,std::string_view);
     FileSnapshot read_module_file(GuestState*,GuestMemory&,const std::u16string&);
@@ -1544,7 +1569,12 @@ private:
     std::uint64_t call_guest_nested(GuestState&,GuestMemory&,std::uint64_t,std::vector<std::uint64_t>);
     void notify_dll(GuestState&,GuestMemory&,const RuntimeImage&,std::uint32_t reason);
     std::pair<std::uint64_t,bool> native_file_entry(GuestMemory&,std::string_view);
-    std::optional<std::uint64_t> invoke_native_file_io(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // ReadFile／WriteFile 會轉呼叫被改寫的 ntdll 入口（保護層掛勾）；資格與 invoke_native_file_io 相同。
+    bool native_file_io_forwarded(GuestMemory& memory,std::uint64_t handle,bool writing);
+    // suspended 非空時以旗標回報「已啟動客體回呼」，否則丟出 service_callback::Suspended（巢狀呼叫者依賴它停止後處理）。
+    std::optional<std::uint64_t> invoke_native_file_io(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,bool* suspended=nullptr);
+    // 下一個檔案讀寫是由客體直接呼叫，沒有外層後處理；由 invoke_file_readwrite 取用一次。
+    bool direct_file_io_{};
     std::optional<std::uint64_t> invoke_native_file_position(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint64_t> invoke_native_file_information(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint64_t> invoke_native_file_completion(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1564,6 +1594,9 @@ private:
     void initialize_thread_module_tls(GuestMemory&,std::uint64_t vector);
     std::vector<GuestCallback> module_thread_callbacks(std::uint32_t reason) const;
     bool await_loader(GuestState&,GuestMemory&);
+    std::uint64_t loaded_module_named(const GuestMemory&,std::u16string requested,const GuestState&) const;
+    bool reference_loaded_module(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    bool prefetch_file_attributes(const GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::shared_ptr<AccessibleState> accessible_;
     std::optional<std::uint32_t> invoke_eventlog(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::optional<std::uint32_t> invoke_wevtapi(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -1632,6 +1665,8 @@ private:
     std::shared_ptr<NativeHttp> read_http_cache(HttpHandle&);
     std::optional<std::uint32_t> invoke_fiber(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     void destroy_fiber(GuestState&,GuestMemory&,std::uint64_t);
+    // 釋放 fiber 堆疊的配置：先解除保護頁並清掉保護紀錄，歸還的堆積區塊才能再使用。
+    void release_fiber_stack(GuestState& state,GuestMemory& memory,std::uint64_t allocation,std::uint64_t base,std::uint64_t size,const ThreadStackGuard& guard);
     std::optional<std::uint32_t> invoke_dib_transfer(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     std::uint32_t read_gdiplus_image(GuestState&,GuestMemory&,std::span<const std::uint8_t> bytes,
                                      std::uint64_t output,std::string_view operation,std::uint64_t source_handle=0,
@@ -1660,6 +1695,9 @@ private:
     // worker 上的 COM 引用計數：AddRef 與不會歸零的 Release 只改計數；歸零（銷毀物件）回傳 false 交回協調者。
     bool d3d12_worker_reference(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool d3d12_worker_get_device(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    // worker 上的建立管線：先前轉譯過的著色器在鎖外取回後交回協調者（見 pipeline_shader_prepare.hpp）；
+    // 管線庫找不到名稱時直接完成。mapping 為呼叫端持有的共用映射鎖，取回期間會放開。
+    bool d3d12_worker_pipeline(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,std::shared_lock<detail::ParallelMappingLock>& mapping);
     bool d3d12_worker_descriptor_transfer(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     // MSVCP 絕對時間（_timespec64／xtime）到 Win32 等待毫秒數；已過期為 0。
     std::uint32_t msvcp_wait_milliseconds(GuestMemory&,std::uint64_t) const;
@@ -1669,6 +1707,7 @@ private:
     // DirectML 等建立在 D3D12 上的 API：錄製於命令清單、於 ExecuteCommandLists 重播時以裝置的共用後端執行。
     bool d3d12_record(GuestMemory&,std::uint64_t list,D3D12Replay replay);
     std::uint64_t d3d12_device_of(std::uint64_t object) const;
+    void release_temporal_upscaler(std::uint64_t device,std::uint64_t history);
     bool d3d12_resource_width(std::uint64_t resource,std::uint64_t& width) const;
     bool d3d12_swap_query_local(std::uint64_t swap) const;
     std::optional<std::uint32_t> invoke_webview2(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -2064,6 +2103,7 @@ private:
     // state_only：呼叫者只持狀態寫鎖，遇到需要完整寫鎖的通知就停住該順序鍵，留給下一次。
     void poll_gpu_signals(GuestMemory&,bool try_only=false,bool state_only=false);
     std::uint64_t gpu_signal_wakeup_ns() const;
+    static bool gpu_signal_idle_poll() noexcept;
     void d3d12_signal_fence(GuestMemory&,std::uint64_t,std::uint64_t);
     std::shared_ptr<DirectInputState> dinput_;
     std::optional<std::uint32_t> invoke_dinput(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
@@ -2135,6 +2175,7 @@ private:
     bool d3d11_stream_full_enqueue(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
     bool d3d11_stream_present_eligible(const GuestState&) const;
     void d3d11_stream_prepare_present(struct D3D11CommandStream&,std::uint64_t swap_pointer);
+    void d3d11_stream_prepare_draw(struct D3D11CommandStream&,std::uint64_t context_pointer);
     template<class Work> void d3d11_stream_post_present(const std::shared_ptr<class NativeOpenGlContext>&,Work);
     bool d3d11_stream_worker_stub(GuestAddress) const noexcept;
     void d3d11_stream_coordinated(const GuestState&,GuestMemory&,bool device_creation) noexcept;
@@ -2227,6 +2268,7 @@ private:
     // 原生批次執行後 RIP 可能已到 API；計帳須沿用批次開始時選定的執行緒。
     std::array<std::uint64_t,64> parallel_thread_ids_{};
     std::size_t parallel_thread_count_{};
+    const GuestMemory* resident_memory_{}; // 最近一次常駐批次收尾的客體記憶體，供重選讀取停點的指令。
     std::uint64_t parallel_cursor_{};
     std::uint64_t resident_object_wake_after_{}; // 服務邊界下一次解析物件等待的單調時鐘（100 ns）。
     std::uint64_t lock_retry_recheck_ticks_{}; // 不交接喚醒暫緩了其他等待者時，最晚再解析一次的單調時鐘（100 ns）；0 表示沒有。
@@ -2249,6 +2291,13 @@ private:
     bool graphics_service_epilogue_{};std::uint64_t last_graphics_epilogue_{};
     // 協調者本地一般服務執行中（resident_coordinated_service）：provider 要啟動客體回呼時改丟 LocalServiceRefused，交回完整路徑重做。
     bool local_plain_service_{};
+    // 本地服務已把呼叫執行緒的回呼框架換入（取出訊息、派送訊息）。provider 在改動共享狀態前以 local_callback_ready 確認目標、堆疊與深度，
+    // 通過後才設定 local_callback_start_ 啟動回呼；其他啟動一律照舊拒絕。
+    bool local_callback_frames_{},local_callback_start_{};
+    bool local_callback_ready(const GuestState& state,const GuestMemory& memory,std::uint64_t target) const noexcept;
+    // 目前執行緒下一個會執行的掛勾程序（執行緒掛勾先於桌面掛勾、後裝先執行）；沒有時為 0。
+    std::uint64_t gui_hook_procedure(std::int32_t type) const;
+    bool local_dispatch_ready(const GuestState& state,const GuestMemory& memory,const GuiMessage& message,bool wide) const;
     // 協調者本地 D3D9 服務執行中：物件銷毀（可能釋放客體 heap、啟動私有資料回呼）延到下一次完整 D3D9 呼叫。
     bool d3d9_local_call_{};
     // 協調者的 PeekMessage 抽完宿主事件仍沒有訊息時記下的期限（單調 tick，約 1 ms）：期限內訊息來源全空，worker 上的
@@ -2738,6 +2787,7 @@ private:
     std::optional<std::uint64_t> imm_control_message(GuestMemory&,const GuiMessage&,bool);
     void imm_release_context_storage(GuestMemory&,const GuestState&,std::uint64_t);
     void imm_notify_composition(std::uint64_t,std::uint32_t,bool=false,bool=false);
+    void imm_mark_native_composition(std::uint64_t handle);
     bool imm_native_message(GuiMessage&);
     void imm_default_result(const GuiMessage&);
     std::optional<std::uint32_t> invoke_input_api(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -3336,7 +3386,10 @@ private:
     // 以 DrawText(DT_WORDBREAK|DT_EXPANDTABS|DT_NOPREFIX) 相同的換行規則量測文字，回傳 {最寬一行, 總高度}。
     std::array<std::int32_t,2> measure_wrapped_text(const GuiFont& font,std::u16string_view text,std::int32_t width);
     std::optional<std::uint32_t> invoke_shell_idlist(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
-    void invalidate_window(std::uint64_t handle);
+    // erase：視窗剛顯示、改變大小或重新上層，重繪前要先送 WM_ERASEBKGND（內建控制項與 3D 視窗除外）。
+    void invalidate_window(std::uint64_t handle,bool erase=false);
+    // 3D／影片圖層要呈現到視窗時取得原生 view；先移除只有背景的 GDI 表面，避免它蓋在圖層上方並占用記憶體。
+    void* claim_graphics_view(std::uint64_t handle);
     void update_window_region(std::uint64_t handle,GuiRegion region);
     void finish_gui_erase_callback(const CallbackFrame&,std::uint64_t result);
     void erase_window(std::uint64_t handle,bool destroy_menus=true);
@@ -3453,6 +3506,24 @@ private:
     void cancel_gui_cbt_action(std::uint64_t,GuestMemory&,const GuestState&);
     bool start_gui_hooks(GuestState&,GuestMemory&,std::int32_t type,std::int32_t code,std::uint64_t wparam,std::uint64_t lparam,Continuation completion,std::uint64_t value=0,bool wide=true);
     bool enter_gui_hook(GuestState&,GuestMemory&,GuiHookFrame,std::int32_t code,std::uint64_t wparam,std::uint64_t lparam);
+    // 輸入掛勾（WH_KEYBOARD／WH_MOUSE 在取出訊息時、WH_KEYBOARD_LL／WH_MOUSE_LL 在輸入到達後由安裝者執行緒執行）與送出訊息的掛勾。
+    static constexpr std::uint64_t low_level_hook_timeout=3'000'000; // 100 ns；安裝者未抽取訊息時，逾時的輸入照常交付。
+    static std::int32_t gui_input_hook_type(const GuiMessage&,bool low_level) noexcept;
+    bool gui_hook_installed(std::int32_t type) const;
+    std::uint64_t low_level_hook_owner(const GuiMessage&) const;
+    bool start_gui_input_hook(GuestState&,GuestMemory&,GuiMessage&,std::int32_t type,bool remove,std::uint64_t modal=0,bool wait_message=false);
+    std::optional<std::uint32_t> finish_gui_input_hook(GuestState&,GuestMemory&,std::int32_t type,std::uint64_t order,std::uint64_t result);
+    void cancel_gui_input_hook(std::int32_t type,std::uint64_t order);
+    void wrap_sent_messages(std::vector<GuestCallback>&,Continuation);
+    std::optional<std::uint32_t> invoke_sent_message(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
+    std::optional<std::uint32_t> unhooked_message_; // 正在進入視窗程序、但不是送出（或已呼叫過掛勾）的訊息。
+    struct UnhookedMessage {
+        std::optional<std::uint32_t>& slot;std::optional<std::uint32_t> previous;
+        UnhookedMessage(WindowsServices& self,std::uint32_t message):slot(self.unhooked_message_),previous(self.unhooked_message_){slot=message;}
+        ~UnhookedMessage(){slot=previous;}
+        UnhookedMessage(const UnhookedMessage&)=delete;UnhookedMessage& operator=(const UnhookedMessage&)=delete;
+    };
+    std::set<std::uint64_t> foreground_idle_notified_; // WH_FOREGROUNDIDLE：每次取出訊息後最多通知一次。
     std::optional<std::uint32_t> resume_gui_hook(GuestState&,GuestMemory&,const CallbackFrame&,std::uint64_t);
     std::optional<std::uint32_t> invoke_crt_io(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service);
     bool invoke_parallel_crt_file(GuestState&,GuestMemory&,const WindowsServiceDescriptor&,std::uint64_t thread,std::uint64_t errno_cell);

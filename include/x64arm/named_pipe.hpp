@@ -57,6 +57,8 @@ public:
     bool server() const;
     // 不取鎖的提示：為 true 時，同條件的 read（非 peek）必然仍回 pending。false 不代表有資料。
     bool read_would_block() const;
+    // 無鎖提示：讀取時已有訊息、寫入時佇列放得下且沒有等待中的交易，這次讀寫可以立即完成。其他端點仍可能搶先，結果以實際讀寫為準。
+    bool io_ready(bool writing, std::size_t bytes) const;
     // 建立時固定的管線型別（PIPE_TYPE_MESSAGE），不需要 information() 的 session 鎖與存活檢查。
     bool message_type() const noexcept;
     // 只有同一喚醒物件才可省略排程器定期輪詢；指標不同時保守退回原路徑。
@@ -74,6 +76,8 @@ private:
 namespace named_pipe_detail {
 // 管道擁有者的存活判定：pid 存在、不是 zombie，且出生識別相符；birth 為 0 時只比對 pid。公開供測試。
 bool owner_alive(std::uint32_t pid, std::uint64_t birth);
+// 移除工作階段目錄中所有擁有者都已結束的管道或郵槽檔；仍有擁有者、剛建立或無法判定時保留並回傳 false。
+bool reclaim(int directory, const std::string& name) noexcept;
 }
 struct NamedPipe::Opened { std::shared_ptr<NamedPipe> pipe; std::uint32_t error{},access{}; };
 struct NamedPipe::Pair { std::shared_ptr<NamedPipe> read,write;std::uint32_t error{}; };

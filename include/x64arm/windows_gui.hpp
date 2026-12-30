@@ -104,6 +104,9 @@ struct GuiMessage {
     // INPUT_MESSAGE_SOURCE（裝置 IMDT_*、來源 IMO_*）；0 時由佇列類別推得，原生鍵盤／滑鼠為硬體。
     std::uint8_t source_device{},source_origin{};
     std::uint64_t ansi_lparam{}; // 已封送的文字訊息可提供 ANSI 取得介面專用位址。
+    // 視窗掛勾對輸入訊息的處理階段：0 尚未處理、1 等待低階掛勾（hook_value 為入列時間）、2 掛勾執行中（hook_value 為等待續行的模態視窗）、
+    // 3 已通過 WH_KEYBOARD／WH_MOUSE。階段 1 與 2 的訊息還不能取出。
+    std::uint8_t hook_stage{};bool hook_wait{};std::uint64_t hook_value{};
     bool operator==(const GuiMessage&) const = default;
 };
 inline std::uint32_t gui_queue_category(const GuiMessage& message){
@@ -612,6 +615,9 @@ struct GuiWindow {
     // ShowOwnedPopups(FALSE) 經 WM_SHOWWINDOW 隱藏的擁有者彈出視窗，等待 SW_PARENTOPENING 恢復。
     bool owned_popup_hidden{};
     bool paint_frame{},paint_erase{},internal_paint{};
+    // erasing：正在執行 WM_ERASEBKGND；background_raster：GDI 表面目前只有清除背景時畫的內容；
+    // graphics_target：畫面由 3D／影片圖層呈現（見 WindowsServices::claim_graphics_view）。
+    bool erasing{},background_raster{},graphics_target{};
     // invalid 且未指定區域表示整個工作區，沿用系統／控制項的全區失效流程。
     std::optional<GuiRegion> update_region;
     std::optional<GuiRegion> window_region;

@@ -6,6 +6,7 @@
 #include "x64arm/zeroed_array.hpp"
 #include "d3d11on12_bridge.hpp"
 #include "d3d_shared_resource.hpp"
+#include "guest_float_result.hpp"
 #include "parallel_mapping_lock.hpp"
 #include "guest_reference_count.hpp"
 #include "x64arm/entry_runtime_profile.hpp"
@@ -87,7 +88,16 @@ constexpr bool supports_shader_reflection(std::uint64_t abi,const Guid& iid){
 }
 constexpr std::uint32_t invalid=0x80070057U, no_interface=0x80004002U, not_supported=0x887a0004U,
     not_found=0x887a0002U, out_of_memory=0x8007000eU, failure=0x80004005U;
-enum class Kind { Mesh10, MeshBuffer10, Sprite10, Font10, Effect10, EffectPool10, EffectType10, EffectVariable10, EffectScalar10, EffectVector10, EffectMatrix10, EffectString10, EffectResource10, EffectRenderTarget10, EffectDepthView10, EffectBuffer10, EffectShader10, EffectBlend10, EffectDepth10, EffectRaster10, EffectSampler10, EffectTechnique10, EffectPass10, StateBlock10, ClassLinkage, ClassInstance, Reflection, Reflection10_1, ReflectionBuffer, ReflectionVariable, ReflectionType, Device, Context, VideoDevice, VideoContext, Multithread, Texture, Decoder, View, Factory, Adapter, BufferObject, Texture1D, Texture3D, ShaderResource, Unordered, RenderTarget, DepthView, VertexShader, PixelShader, ComputeShader, GeometryShader, HullShader, DomainShader, Layout, Blend, DepthState, Raster, Sampler, Query, Predicate, CommandList, DxgiDevice, SwapChain, Output, Blob, DxgiResource, Fence, Annotation, DataLoader, DataProcessor, On12Device, DxgiSurface, VideoEnumerator, VideoProcessor };
+// 執行階段驗證不通過的呼叫。沒有回傳值的方法由執行階段略過，不影響後續呼叫；其餘方法回 E_INVALIDARG。
+// 著色器轉譯與 Metal 端的 std::invalid_argument 不屬於這一類，仍視為引擎錯誤。X64ARM_D3D11_STRICT_VOID=1 時一律中止（診斷用）。
+struct D3D11CallRejected final:std::invalid_argument {using std::invalid_argument::invalid_argument;};
+bool d3d11_strict_void() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D11_STRICT_VOID");return text && std::string_view(text)=="1";}();return value;}
+// 每個方法在一個程序中只列出第一次，避免逐幀輸出。
+void d3d11_note_rejected(std::string_view symbol,const char* detail){
+    static std::mutex mutex;static std::set<std::string,std::less<>> seen;const std::lock_guard lock(mutex);
+    if(seen.emplace(symbol).second)std::fprintf(stderr,"[d3d11] 略過參數或狀態不合法的呼叫 %.*s：%s\n",static_cast<int>(symbol.size()),symbol.data(),detail);
+}
+enum class Kind { Mesh10, MeshBuffer10, Sprite10, Font10, Effect10, EffectPool10, EffectType10, EffectVariable10, EffectScalar10, EffectVector10, EffectMatrix10, EffectString10, EffectResource10, EffectRenderTarget10, EffectDepthView10, EffectBuffer10, EffectShader10, EffectBlend10, EffectDepth10, EffectRaster10, EffectSampler10, EffectTechnique10, EffectPass10, StateBlock10, ClassLinkage, ClassInstance, Reflection, Reflection10_1, ReflectionBuffer, ReflectionVariable, ReflectionType, Device, Context, VideoDevice, VideoContext, Multithread, Texture, Decoder, View, Factory, Adapter, BufferObject, Texture1D, Texture3D, ShaderResource, Unordered, RenderTarget, DepthView, VertexShader, PixelShader, ComputeShader, GeometryShader, HullShader, DomainShader, Layout, Blend, DepthState, Raster, Sampler, Query, Predicate, CommandList, ContextState, DxgiDevice, SwapChain, Output, Blob, DxgiResource, Fence, Annotation, DataLoader, DataProcessor, On12Device, DxgiSurface, VideoEnumerator, VideoProcessor };
 struct Buffer { std::uint64_t address{}; std::uint32_t capacity{}; bool acquired{}; std::vector<std::uint8_t> submitted; };
 struct ReferenceSurface {
     std::array<std::int32_t,2> poc;
@@ -116,13 +126,15 @@ struct RecordedGraphicsCommand {
         ordered.graphics_draw(*current);
     });},1,0};
 }
-[[gnu::noinline]] RecordedGraphicsCommand recorded_dispatch(const GraphicsStage& stage,std::array<std::uint32_t,3> groups){
-    auto copy=std::make_shared<const GraphicsStage>(stage);
-    return {[copy,groups](NativeOpenGlContext& native){native.graphics_dispatch_shared(copy,groups);},0,1};
+// 運算階段直接共用同一份狀態（見 GraphicsStages）：錄製端之後要改動時會先分出新的一份，快照不變。
+std::shared_ptr<const GraphicsStage> recorded_compute_stage(const GraphicsStages& stages){
+    std::shared_ptr<const GraphicsStage> stage=stages.part(5);return stage?stage:std::make_shared<const GraphicsStage>();
 }
-[[gnu::noinline]] RecordedGraphicsCommand recorded_dispatch_indirect(const GraphicsStage& stage,std::shared_ptr<GraphicsResource> resource,std::uint32_t offset){
-    auto copy=std::make_shared<const GraphicsStage>(stage);
-    return {[copy,resource=std::move(resource),offset](NativeOpenGlContext& native){native.graphics_dispatch_indirect_shared(copy,resource,offset);},0,1};
+[[gnu::noinline]] RecordedGraphicsCommand recorded_dispatch(const GraphicsStages& stages,std::array<std::uint32_t,3> groups){
+    return {[stage=recorded_compute_stage(stages),groups](NativeOpenGlContext& native){native.graphics_dispatch_shared(stage,groups);},0,1};
+}
+[[gnu::noinline]] RecordedGraphicsCommand recorded_dispatch_indirect(const GraphicsStages& stages,std::shared_ptr<GraphicsResource> resource,std::uint32_t offset){
+    return {[stage=recorded_compute_stage(stages),resource=std::move(resource),offset](NativeOpenGlContext& native){native.graphics_dispatch_indirect_shared(stage,resource,offset);},0,1};
 }
 // 繪製狀態快取輪替份數：重用某份前要等命令執行緒處理完上一次用它的繪製；份數越多越能吸收突發，但增量更新要與更舊的
 // 狀態比對。X64ARM_D3D11_DRAW_CACHES=<1～32>，預設 32：份數太少時，大量繪製突發會讓前端很快就追上命令執行緒，
@@ -130,6 +142,21 @@ struct RecordedGraphicsCommand {
 unsigned d3d11_draw_cache_count() noexcept {
     static const unsigned value=[] {const auto* text=std::getenv("X64ARM_D3D11_DRAW_CACHES");
         const auto parsed=text && *text?std::strtoul(text,nullptr,10):32UL;return static_cast<unsigned>(std::clamp<unsigned long>(parsed,1,32));}();
+    return value;
+}
+// 命令執行緒停在管線編譯時的份數上限：多排入的繪製讓編譯期間能一併準備它們的管線，下一次呈現後收回到平時份數。
+// X64ARM_D3D11_DRAW_CACHE_STALL=<份數>（最多 1024），設成平時份數以下即不擴充。
+unsigned d3d11_draw_cache_limit() noexcept {
+    static const unsigned value=[] {const auto* text=std::getenv("X64ARM_D3D11_DRAW_CACHE_STALL");
+        const auto parsed=text && *text?std::strtoul(text,nullptr,10):256UL;return static_cast<unsigned>(std::min<unsigned long>(parsed,1024));}();
+    return value;
+}
+// 命令執行緒還沒跟上（多半是剛被喚醒、尚未排到核心）時，先多配置幾份繼續排入的份數上限。原本在這裡睡著等最舊的一份：
+// 宿主忙碌時雙方的喚醒延遲都超過 32 份能吸收的時間，兩條執行緒便輪流睡著，每次繪製的成本多出數倍。
+// 每份約 70 KB，只在需要時增加，下一次呈現後收回到平時份數。X64ARM_D3D11_DRAW_CACHE_BURST=<份數>，0 回到一律等待。
+unsigned d3d11_draw_cache_burst() noexcept {
+    static const unsigned value=[] {const auto* text=std::getenv("X64ARM_D3D11_DRAW_CACHE_BURST");
+        const auto parsed=text && *text?std::strtoul(text,nullptr,10):96UL;return static_cast<unsigned>(std::min<unsigned long>(parsed,1024));}();
     return value;
 }
 // 立即內容的遮蔽查詢共用可見度池：Metal 每個 render pass 只能掛一個可見度緩衝，每個查詢各自持有緩衝時，查詢 draw
@@ -249,28 +276,11 @@ bool d3d11_deferred_draw_pool_enabled() noexcept {
     static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D11_DEFERRED_DRAW_POOL");return !text || std::string_view(text)!="0";}();
     return value;
 }
-// 運算快照池（recorded_dispatch_pooled）：驗證中，X64ARM_D3D11_DEFERRED_DISPATCH_POOL=1 才啟用（2026-12-09；跨遊戲確認後改為預設開啟）。
-bool d3d11_deferred_dispatch_pool_enabled() noexcept {
-    static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D11_DEFERRED_DISPATCH_POOL");return text && std::string_view(text)=="1";}();
-    return value;
-}
 [[gnu::noinline]] RecordedGraphicsCommand recorded_draw_pooled(const std::shared_ptr<D3D11DeferredDrawPool>& pool,std::unique_ptr<D3D11DrawCache> cache){
     auto* const raw=cache.release();
     // 建構 shared_ptr 失敗時會以同一刪除器處理，物件照樣回到池中。
     std::shared_ptr<const GraphicsDraw> snapshot(&raw->draw,[pool,raw](const GraphicsDraw*){pool->release(std::unique_ptr<D3D11DrawCache>(raw));});
     return {[snapshot=std::move(snapshot)](NativeOpenGlContext& native){native.graphics_draw_shared(snapshot);},1,0};
-}
-// 延遲內容的 Dispatch 沿用同一種快照池物件（只用其中的運算階段）：不再每次配置並複製約 11.5 KB 的階段狀態（272 個 view／資源引用），
-// 命令清單用完後回到運算專用的池（Identity::deferred_dispatch_pool），與繪製分開輪替，繪製池的對位不受影響。
-[[gnu::noinline]] RecordedGraphicsCommand recorded_dispatch_pooled(const std::shared_ptr<D3D11DeferredDrawPool>& pool,std::unique_ptr<D3D11DrawCache> cache,std::array<std::uint32_t,3> groups){
-    auto* const raw=cache.release();
-    std::shared_ptr<const GraphicsStage> snapshot(&raw->draw.stages[5],[pool,raw](const GraphicsStage*){pool->release(std::unique_ptr<D3D11DrawCache>(raw));});
-    return {[snapshot=std::move(snapshot),groups](NativeOpenGlContext& native){native.graphics_dispatch_shared(snapshot,groups);},0,1};
-}
-[[gnu::noinline]] RecordedGraphicsCommand recorded_dispatch_indirect_pooled(const std::shared_ptr<D3D11DeferredDrawPool>& pool,std::unique_ptr<D3D11DrawCache> cache,std::shared_ptr<GraphicsResource> resource,std::uint32_t offset){
-    auto* const raw=cache.release();
-    std::shared_ptr<const GraphicsStage> snapshot(&raw->draw.stages[5],[pool,raw](const GraphicsStage*){pool->release(std::unique_ptr<D3D11DrawCache>(raw));});
-    return {[snapshot=std::move(snapshot),resource=std::move(resource),offset](NativeOpenGlContext& native){native.graphics_dispatch_indirect_shared(snapshot,resource,offset);},0,1};
 }
 // 固定名稱綁定的節點指標（8 個共用名稱＋6 stage 各 5 個名稱＋繪製狀態 5 個名稱，見 d3d11_setter_front_path.inc）。
 using D3D11FixedBindings=std::array<std::vector<std::uint64_t>*,43>;
@@ -297,8 +307,9 @@ struct D3D11PipelineState {
     std::array<std::shared_ptr<GraphicsResource>,6> linkage_constants;
     std::array<std::vector<std::uint8_t>,6> linkage_keys;
     // 多份輪流使用：Metal 命令執行緒可能仍以參照讀取先前繪製的那幾份（見 draw_state）。
-    // 輪流使用的繪製狀態快取（實際份數見 d3d11_draw_cache_count，上限 32）。
-    std::array<std::unique_ptr<D3D11DrawCache>,32> draw_caches;unsigned draw_slot{};
+    // 輪流使用的繪製狀態快取（平時份數見 d3d11_draw_cache_count；命令執行緒停在管線編譯時暫時擴充，見 d3d11_stream_prepare_draw）。
+    std::vector<std::unique_ptr<D3D11DrawCache>> draw_caches;unsigned draw_slot{};
+    std::unique_ptr<D3D11DrawCache> recording_stages; // 延遲內容目前的著色階段，各筆快照共用（見 d3d11_shared_stages）；其餘欄位不用。
     std::shared_ptr<GraphicsStreamStatistics> stream_statistics{std::make_shared<GraphicsStreamStatistics>()};
     std::shared_ptr<GraphicsPipelineStatistics> pipeline_statistics{std::make_shared<GraphicsPipelineStatistics>()};
     std::vector<std::uint64_t> pipeline_queries;
@@ -307,7 +318,7 @@ struct Identity {
     explicit Identity(Kind type):kind(type) {
         // 每個資源與檢視都有獨立身分。專屬資料只由對應身分持有，介面別名仍共用同一份。
         switch(type){
-        case Kind::Context:case Kind::StateBlock10:pipeline=std::make_unique<D3D11PipelineState>();break;
+        case Kind::Context:case Kind::StateBlock10:case Kind::ContextState:pipeline=std::make_unique<D3D11PipelineState>();break;
         case Kind::ClassLinkage:class_linkage=std::make_unique<LinkageState>();break;
         case Kind::ClassInstance:class_instance=std::make_unique<InstanceState>();break;
         case Kind::Sprite10:sprite_state=std::make_unique<SpriteState>();break;
@@ -364,6 +375,9 @@ struct Identity {
     std::unique_ptr<FontState> font_state;
     // D3D10 裝置擁有私有內容。D3D11 僅記位址，內容反向持有裝置，銷毀前清除此欄。
     std::uint64_t immediate_context{};
+    // 立即內容目前使用中的 ID3DDeviceContextState（內容持有參照；0 表示還沒切換過，使用裝置的預設狀態）。使用中的狀態存放在內容本身，
+    // 切換出去才移到狀態物件。
+    std::uint64_t active_state{};
     std::array<std::uint32_t,2> text_filter_size{1,1};
     std::shared_ptr<NativeOpenGlContext> native;
     std::shared_ptr<GraphicsResource> resource;
@@ -382,7 +396,6 @@ struct Identity {
     //（D3D10 sprite 會整份換掉的是弱綁定內容）；bindings 整體被移走時（clear_bindings）要一併清掉。
     std::unique_ptr<D3D11FixedBindings> fixed_bindings;
     std::shared_ptr<D3D11DeferredDrawPool> deferred_draw_pool; // 延遲內容才建立。
-    std::shared_ptr<D3D11DeferredDrawPool> deferred_dispatch_pool; // 延遲內容的 Dispatch 專用（見 recorded_dispatch_pooled）。
     // 延遲內容的次要命令環（見 d3d11_command_stream.inc 的 D3D11DeferredStreams）：不在錄製執行緒上錄下的命令先放 side_commands，
     // 標記是當時環的 head，由錄製執行緒依序併入 commands。兩者都只在圖形鎖內存取。
     struct D3D11CommandStream* record_stream{};
@@ -586,7 +599,7 @@ void write_texture_desc(GuestMemory& memory,const Identity& id,std::uint64_t out
     }else memory.write(GuestAddress{output},{reinterpret_cast<const std::uint8_t*>(id.texture_desc.data()),44});
 }
 bool child(Kind k) {
-    switch(k){case Kind::ClassLinkage:case Kind::ClassInstance:case Kind::Context:case Kind::VideoContext:case Kind::Texture:case Kind::Texture1D:case Kind::Texture3D:case Kind::BufferObject:case Kind::Decoder:case Kind::View:case Kind::VideoEnumerator:case Kind::VideoProcessor:case Kind::ShaderResource:case Kind::Unordered:case Kind::RenderTarget:case Kind::DepthView:case Kind::VertexShader:case Kind::PixelShader:case Kind::ComputeShader:case Kind::GeometryShader:case Kind::HullShader:case Kind::DomainShader:case Kind::Layout:case Kind::Blend:case Kind::DepthState:case Kind::Raster:case Kind::Sampler:case Kind::Query:case Kind::Predicate:case Kind::CommandList:case Kind::Fence:return true;default:return false;}
+    switch(k){case Kind::ClassLinkage:case Kind::ClassInstance:case Kind::Context:case Kind::VideoContext:case Kind::Texture:case Kind::Texture1D:case Kind::Texture3D:case Kind::BufferObject:case Kind::Decoder:case Kind::View:case Kind::VideoEnumerator:case Kind::VideoProcessor:case Kind::ShaderResource:case Kind::Unordered:case Kind::RenderTarget:case Kind::DepthView:case Kind::VertexShader:case Kind::PixelShader:case Kind::ComputeShader:case Kind::GeometryShader:case Kind::HullShader:case Kind::DomainShader:case Kind::Layout:case Kind::Blend:case Kind::DepthState:case Kind::Raster:case Kind::Sampler:case Kind::Query:case Kind::Predicate:case Kind::CommandList:case Kind::ContextState:case Kind::Fence:return true;default:return false;}
 }
 }
 
@@ -663,13 +676,33 @@ public:
 private:
     mutable std::shared_mutex structure_;
 };
+// 可能還有存活的共用貼圖：命令環據此決定 Flush 能不能排入（見 d3d11_stream_flush_waits）。交出控制代碼時設定，
+// 處理 Flush 時發現全部釋放才清除。
+std::atomic<bool>& d3d11_shared_handles_live() noexcept {static std::atomic<bool> value{};return value;}
 struct D3D11SharedResource {std::weak_ptr<GraphicsResource> resource;std::weak_ptr<NativeOpenGlContext> producer;std::vector<std::uint8_t> desc;};
 struct DxgiDeviceLayer {std::uint64_t initialize{},size{},create{};};
 constexpr std::uint32_t dxgi_primary_layer=UINT32_MAX;
 struct D3D11State {
-    std::map<std::uint32_t,D3D11SharedResource> shared_resources;
+    // 共用貼圖登錄。D3D9 的建立與開啟在協調者、D3D11 的 Flush 在 worker 或串流執行緒，可能同時存取：一律經下面三個方法。
+    std::mutex shared_resources_mutex;std::map<std::uint32_t,D3D11SharedResource> shared_resources;
+    std::optional<D3D11SharedResource> shared_resource(std::uint64_t handle){
+        const std::lock_guard guard(shared_resources_mutex);
+        const auto found=handle<=UINT32_MAX?shared_resources.find(static_cast<std::uint32_t>(handle)):shared_resources.end();
+        return found==shared_resources.end()?std::nullopt:std::optional{found->second};
+    }
+    std::vector<std::shared_ptr<GraphicsResource>> live_shared_resources(){
+        if(!d3d11_shared_handles_live().load(std::memory_order_acquire))return {};
+        const std::lock_guard guard(shared_resources_mutex);std::vector<std::shared_ptr<GraphicsResource>> live;
+        for(auto it=shared_resources.begin();it!=shared_resources.end();){
+            if(auto resource=it->second.resource.lock()){live.push_back(std::move(resource));++it;}
+            else it=shared_resources.erase(it);
+        }
+        if(live.empty())d3d11_shared_handles_live().store(false,std::memory_order_release);
+        return live;
+    }
     std::uint32_t share(const std::shared_ptr<GraphicsResource>& resource,
                         const std::shared_ptr<NativeOpenGlContext>& producer,const std::vector<std::uint8_t>& desc){
+        const std::lock_guard guard(shared_resources_mutex);
         for(auto it=shared_resources.begin();it!=shared_resources.end();){
             const auto existing=it->second.resource.lock();
             if(!existing)it=shared_resources.erase(it);
@@ -678,6 +711,7 @@ struct D3D11State {
         }
         if(!next_shared_resource)throw std::bad_alloc{};
         const auto handle=next_shared_resource++;
+        d3d11_shared_handles_live().store(true,std::memory_order_release);
         shared_resources.emplace(handle,D3D11SharedResource{resource,producer,desc});
         return handle;
     }
@@ -778,14 +812,14 @@ std::shared_ptr<GraphicsResource> shared_graphics_texture(std::shared_ptr<D3D11S
     if(!producer || d.dimension!=3 || d.levels!=1 || d.layers!=1 || d.samples!=1 || d.misc!=2)return {};
     if(handle){
         if(!bridge)return {};
-        const auto found=bridge->shared_resources.find(handle);
-        if(found==bridge->shared_resources.end())return {};
-        auto resource=found->second.resource.lock();
+        const auto found=bridge->shared_resource(handle);
+        if(!found)return {};
+        auto resource=found->resource.lock();
         if(!resource)return {};
         const auto& src=resource->desc;
         if(src.dimension!=d.dimension || src.width!=d.width || src.height!=d.height || src.levels!=1 ||
            src.layers!=1 || src.samples!=1 || src.format!=d.format || (src.bind&d.bind)!=d.bind || src.misc!=2)return {};
-        if(auto owner=found->second.producer.lock())owner->graphics_flush(true);
+        if(auto owner=found->producer.lock())owner->graphics_flush(true);
         return resource;
     }
     if(!bridge)bridge=std::make_shared<D3D11State>();
@@ -936,6 +970,17 @@ std::uint32_t d3d11_read_issued_query(GuestMemory& memory,const std::shared_ptr<
         memory.write(GuestAddress{data},query->query_data);
     }
     return 0;
+}
+}
+namespace detail {
+// 裝置上只新增物件的建立方法。
+bool d3d11_device_creation_service(std::string_view symbol) noexcept {
+    constexpr std::string_view names[]{"CreateBuffer","CreateTexture1D","CreateTexture2D","CreateTexture3D",
+        "CreateShaderResourceView","CreateUnorderedAccessView","CreateRenderTargetView","CreateDepthStencilView","CreateInputLayout",
+        "CreateVertexShader","CreateGeometryShader","CreateGeometryShaderWithStreamOutput","CreatePixelShader","CreateHullShader",
+        "CreateDomainShader","CreateComputeShader","CreateBlendState","CreateDepthStencilState","CreateRasterizerState",
+        "CreateSamplerState","CreateQuery","CreatePredicate","CreateCounter"};
+    return std::find(std::begin(names),std::end(names),symbol)!=std::end(names);
 }
 }
 bool d3d11_worker_create_service(std::string_view symbol) noexcept;
@@ -1186,6 +1231,7 @@ bool d3d11_local_reflection_enabled() noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_LOCAL_D3D11_REFLECTION");return !value || std::string_view(value)!="0";}();
     return enabled;
 }
+namespace detail {bool local_query_enabled(unsigned family) noexcept;}
 bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service,bool coordinator) const try {
     d3d11_local_refusal="other";
     if(!d3d11_){d3d11_local_refusal="no-bridge";return false;}
@@ -1233,12 +1279,18 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
         if(id.kind==Kind::Texture && (guid==IID_ID3D11Texture2D || guid==IID_ID3D11Resource))return verdict(7,true);
         if(id.kind==Kind::BufferObject && (guid==IID_ID3D11Buffer || guid==IID_ID3D11Resource))return verdict(7,true);
         // DXGI 介面卡／工廠查自己支援的介面（IDXGIAdapter～4、IDXGIFactory～7、IDXGIObject）與任一物件查 IUnknown：完整路徑的目標種類
-        // 就是物件本身，上面已核對該介面早已建立，同樣只加參考計數回傳同一指標。《Forza Horizon 6》反覆查 IDXGIAdapter3
-        //（開機到標題約 5.4 萬次、Continue 後每次全停約 0.5 ms）。
+        // 就是物件本身，上面已核對該介面早已建立，同樣只加參考計數回傳同一指標。
+        // 有程式會大量反覆查 IDXGIAdapter3，每次都全停的成本可觀。
         if(guid==IID_IUnknown)return verdict(7,true);
         if(id.kind==Kind::Adapter && (dxgi_adapter_guid(guid) || guid==IID_IDXGIObject))return verdict(7,true);
         if(id.kind==Kind::Factory && (dxgi_factory_guid(guid) || guid==IID_IDXGIObject))return verdict(7,true);
         return verdict(6,false);
+    }
+    // SwapDeviceContextState：只在圖形鎖下交換狀態與增減參照。第一次切換要為裝置的預設狀態建立物件，交回完整路徑。
+    if(symbol=="SwapDeviceContextState"){
+        const WindowsCall call(state,memory,service);
+        const auto self=d3d11_->objects.find_fast(call(0));
+        if(self==d3d11_->objects.end() || self->second.kind!=Kind::Context || !self->second.identity || !self->second.identity->active_state)return false;
     }
     // worker 上：FinishCommandList 只取預備槽建立命令清單物件（vtable 已快取、至少 6 個槽且頁面不是寫入時複製頁），
     // ExecuteCommandList 只在立即內容重播；釋放進延後清單。X64ARM_D3D11_COMMAND_LIST_WORKER=0 交回協調者本地路徑。
@@ -1453,6 +1505,11 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
     }
     // 交換鏈的全螢幕狀態查詢（UE 每幀一次）只讀狀態；要取回輸出時會持有物件參照，交完整路徑。
     if(symbol=="GetFullscreenState")return found->second.kind==Kind::SwapChain && !arg(2);
+    // 交換鏈描述同樣只讀狀態並寫回參數緩衝區；呈現次數要等已排入的命令完成，只在協調者（已先清空命令串流）本地完成。
+    // 無效指標與種類不符交完整路徑回報。
+    if(symbol=="SwapGetDesc" || symbol=="SwapGetDesc1" || symbol=="GetFullscreenDesc" || symbol=="GetHwnd" || symbol=="GetRotation" ||
+       symbol=="GetBackgroundColor" || symbol=="GetLastPresentCount")
+        return detail::local_query_enabled(16) && found->second.kind==Kind::SwapChain && arg(1) && (coordinator || symbol!="GetLastPresentCount");
     // DXGI 工廠的 IsCurrent 只核對物件後回 TRUE（介面卡集合不會變動），不改狀態、不持參照；D3D12 遊戲主迴圈每幀一次，
     // 原本每次全停（《古墓奇兵：暗影》中畫質 4 vCPU 每次約 52～87 µs）。
     if(symbol=="FactoryIsCurrent")return found->second.kind==Kind::Factory;
@@ -1600,6 +1657,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11(GuestState& state,Gue
     static const bool setter_front_path=[] {const auto* value=std::getenv("X64ARM_D3D11_SETTER_FRONT_PATH");return front_path && (!value || std::string_view(value)!="0");}();
     static const bool draw_front_path=[] {const auto* value=std::getenv("X64ARM_D3D11_DRAW_FRONT_PATH");return front_path && (!value || std::string_view(value)!="0");}();
     const auto symbol=service.symbol;
+#include "d3d_creation_exports.inc"
 #include "d3d_layer_creation.inc"
     if(front_path && symbol=="Map" && graphics_local() && d3d11_ && service.family=="internal-d3d11" &&
        runtime_.network.external_io && !dxgi_guest_layers()){
@@ -1702,7 +1760,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
     std::array<std::uint64_t,20> adapted_arguments{};std::uint32_t adapted_mask=0;
     const auto arg=[&](unsigned i){return i<20 && (adapted_mask&(1U<<i))?adapted_arguments[i]:original_arg(i);};
     const auto adapt=[&](unsigned i,std::uint64_t value){adapted_arguments.at(i)=value;adapted_mask|=1U<<i;};
-    std::vector<std::uint64_t> temporary_arguments;std::function<void()> finish_adapter;
+    std::vector<std::uint64_t> temporary_arguments;std::function<void()> finish_adapter;std::optional<float> float_result;
     bool effect_compile=false,effect_compile_pool=false;
     unsigned effect_device_arg=0,effect_output_arg=0;
     std::uint64_t effect_code_slot=0,compile_status=0;
@@ -1728,7 +1786,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         ++count;
     };
     const auto internal_binding=[](const Identity& owner,std::string_view name) {
-        return owner.kind==Kind::Context || (owner.kind==Kind::SwapChain && (name=="Backbuffers" || name=="PresentResolve"));
+        return owner.kind==Kind::Context || owner.kind==Kind::ContextState || (owner.kind==Kind::SwapChain && (name=="Backbuffers" || name=="PresentResolve"));
     };
 #include "graphics_fullscreen_window.inc"
     const auto restore_fullscreen=[&](const std::shared_ptr<Identity>& id){
@@ -1867,6 +1925,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 if(bound && std::any_of(id->interfaces.begin(),id->interfaces.end(),[&](const auto& item){return item.second==bound;}))bound=0;}
         }
         if(!id->weak_bindings)for(auto& [name,values]:id->bindings){for(auto pointer:values)if(pointer)self(self,pointer,internal_binding(*id,name));}
+        if(id->active_state)self(self,id->active_state);
         if(id->sprite_state)for(const auto& item:id->sprite_state->items)if(item.retained)self(self,item.texture);
         for(auto& [guid,pointer]:id->private_interfaces){(void)guid;if(pointer)self(self,pointer);}
         if(id->font_state && id->font_state->dc){const auto found=gui_.contexts.find(id->font_state->dc);if(found!=gui_.contexts.end()){const auto bitmap=found->second.bitmap;rasters_.erase(bitmap);gui_.bitmaps.erase(bitmap);erase_gui_dc(id->font_state->dc);}gui_.fonts.erase(id->font_state->handle);}
@@ -1977,8 +2036,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         const bool com=methods.contains(1) && methods.contains(2) && methods.at(1)=="AddRef" && methods.at(2)=="Release";
         const auto add_ref=guest_refcount && com?guest_thread_routine("ComBridgeAddRef"):GuestAddress{0};
         const auto release_ref=guest_refcount && com?guest_thread_routine("ComBridgeRelease"):GuestAddress{0};
+        std::vector<std::uint64_t> targets(count);
         for(std::size_t i=0;i<count;++i){
-            auto target=resolve(family,methods.contains(i)?methods.at(i):"Unsupported").value;
+            auto& target=targets[i];target=resolve(family,methods.contains(i)?methods.at(i):"Unsupported").value;
             if(i==1 && add_ref.value && release_ref.value)target=add_ref.value;
             if(i==2 && add_ref.value && release_ref.value)target=release_ref.value;
             if(guest_queries && !api10 && !d10_table && add_ref.value && release_ref.value &&
@@ -1986,8 +2046,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 const auto routine=guest_thread_routine(i==10?"D3D11BufferGetDesc":"D3D11GetResource");
                 if(routine.value)target=routine.value;
             }
-            memory.store(GuestAddress{pointer+i*pointer_size},pointer_bits,target);
         }
+        // DXGI 介面與裝置的方法由所屬 DLL 提供入口，供覆蓋層一類的函式攔截使用。D3D10 裝置兼具繪製方法，只換 IUnknown 三項，
+        // 不讓每次繪製多一段跳躍。worker 與串流執行緒不載入模組，沿用原入口。
+        if(!graphics_local()){
+            const bool dxgi=kind==Kind::SwapChain || kind==Kind::Factory || kind==Kind::Output || kind==Kind::Adapter ||
+                kind==Kind::DxgiDevice || kind==Kind::DxgiResource || kind==Kind::DxgiSurface;
+            if(dxgi)publish_method_entries(state,memory,"dxgi.dll",targets);
+            else if(kind==Kind::Device)publish_method_entries(state,memory,"d3d11.dll",std::span(targets).first(d10_table?3:count));
+        }
+        for(std::size_t i=0;i<count;++i)memory.store(GuestAddress{pointer+i*pointer_size},pointer_bits,targets[i]);
         bridge.vtables.emplace(key,pointer);return pointer;
     };
     // 16 bytes 的客體區塊：先取回收槽（清零後與新配置相同），沒有才配置；槽所在頁被客體改過保護時放棄該槽。
@@ -2256,7 +2324,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 if(arg(od))memory.store(GuestAddress{arg(od)},pointer_bits,device->root);
                 if(arg(ol))memory.store(GuestAddress{arg(ol)},32,level);
                 if(arg(oc))memory.store(GuestAddress{arg(oc)},pointer_bits,context);
-                if(with_swap){try{if(arg(8)){require(arg(7)!=0);const auto swap=make_swap(device,0,arg(7),0,false);write_pointer(arg(8),swap->root);}}catch(...){if(context)release(context);release(device->root);throw;}}
+                if(with_swap){try{if(arg(8)){require(arg(7)!=0);const auto swap=make_swap(device,0,arg(7),0,false);write_pointer(arg(8),swap->root);}}catch(...){
+                    if(arg(od))write_pointer(arg(od),0);if(arg(oc))write_pointer(arg(oc),0); // 失敗時不留下已釋放的介面。
+                    if(context)release(context);release(device->root);throw;}}
                 if(!arg(od))release(device->root);
             }
         } else if(symbol=="QueryInterface") {
@@ -2297,13 +2367,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 if(child(id->kind) && guid==d3d10_guid::IID_ID3D10DeviceChild)supported=true;
                 if(resource_kind(id->kind) && guid==d3d10_guid::IID_ID3D10Resource)supported=true;
                 if(graphics_view_kind(id->kind) && guid==d3d10_guid::IID_ID3D10View)supported=true;
-                if(id->kind==Kind::Device){if(guid==IID_IDXGIDevice || guid==IID_IDXGIDevice1 || guid==IID_IDXGIDevice2 || guid==IID_IDXGIObject){target=Kind::DxgiDevice;supported=true;}if(guid==IID_ID3D10Multithread){target=Kind::Multithread;supported=true;}}
+                if(id->kind==Kind::Device){if(dxgi_device_guid(guid) || guid==IID_IDXGIObject){target=Kind::DxgiDevice;supported=true;}if(guid==IID_ID3D10Multithread){target=Kind::Multithread;supported=true;}}
             } else if(id->kind==Kind::Device){
                 if(guid==on12_iid && !id->on12_refs.empty()){target=Kind::On12Device;supported=true;}
                 // ID3D11Device1～5 的 vtable 是同一份延伸表。
                 if(guid==IID_ID3D11Device || guid==IID_ID3D11Device1 || guid==IID_ID3D11Device2 || guid==IID_ID3D11Device3 ||
                    guid==IID_ID3D11Device4 || guid==IID_ID3D11Device5){target=Kind::Device;supported=true;}
-                if(guid==IID_IDXGIDevice || guid==IID_IDXGIDevice1 || guid==IID_IDXGIDevice2 || guid==IID_IDXGIObject){target=Kind::DxgiDevice;supported=true;}
+                if(dxgi_device_guid(guid) || guid==IID_IDXGIObject){target=Kind::DxgiDevice;supported=true;}
                 if(guid==IID_ID3D11VideoDevice){target=Kind::VideoDevice;supported=true;}
                 if(guid==IID_ID3D10Multithread){target=Kind::Multithread;supported=true;}
             } else if(id->kind==Kind::Context){
@@ -2316,6 +2386,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 if(guid==IID_ID3D10Multithread && id->device){source=object(id->device).identity;target=Kind::Multithread;supported=true;}
             } else if(id->kind==Kind::Texture)supported=guid==IID_ID3D11Texture2D || guid==IID_ID3D11Texture2D1 || guid==IID_ID3D11Resource || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Fence)supported=guid==IID_ID3D11Fence || guid==IID_ID3D11DeviceChild;
+            else if(id->kind==Kind::ContextState)supported=guid==IID_ID3DDeviceContextState || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Decoder)supported=guid==IID_ID3D11VideoDecoder || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::View)supported=guid==(id->video_role==1?IID_ID3D11VideoProcessorInputView:id->video_role==2?IID_ID3D11VideoProcessorOutputView:IID_ID3D11VideoDecoderOutputView) || guid==IID_ID3D11View || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::VideoEnumerator)supported=guid==IID_ID3D11VideoProcessorEnumerator || guid==IID_ID3D11DeviceChild;
@@ -2407,6 +2478,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             (void)typed(arg(0),Kind::Factory);output(2);memory.store(GuestAddress{arg(2)},pointer_bits,0);const auto guid=read_guid(memory,arg(1));
             if(guid!=IID_IUnknown && !dxgi_adapter_guid(guid) && guid!=IID_IDXGIObject)result=no_interface;
             else {auto adapter=create(Kind::Adapter,arg(0));adapter->warp_adapter=true;memory.store(GuestAddress{arg(2)},pointer_bits,adapter->root);}
+        } else if(symbol=="CreateSoftwareAdapter") {
+            // 模組必須是實作顯示驅動程式介面的軟體光柵器；本機的繪圖一律由 Metal 執行，不載入 Windows 的使用者模式顯示驅動程式。
+            // WARP 身分的配接器由 EnumWarpAdapter 取得。
+            (void)typed(arg(0),Kind::Factory);output(2);memory.store(GuestAddress{arg(2)},pointer_bits,0);
+            result=arg(1)?0x887a0004U:invalid; // DXGI_ERROR_UNSUPPORTED
         } else if(symbol=="FactoryGetCreationFlags"){(void)typed(arg(0),Kind::Factory);result=0;}
         else if(symbol=="FactoryCheckFeatureSupport") {
             // DXGI_FEATURE_PRESENT_ALLOW_TEARING：可變更新率撕裂呈現不支援。
@@ -2428,8 +2504,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         } else if(symbol=="UnregisterStereoStatus" || symbol=="UnregisterOcclusionStatus"){(void)typed(arg(0),Kind::Factory);}
         else if(symbol=="GetSharedResourceAdapterLuid") {
             (void)typed(arg(0),Kind::Factory);
-            const auto found=arg(1)<=UINT32_MAX?bridge.shared_resources.find(u32(1)):bridge.shared_resources.end();
-            if(!arg(2) || found==bridge.shared_resources.end() || found->second.resource.expired())result=invalid;
+            const auto found=bridge.shared_resource(arg(1));
+            if(!arg(2) || !found || found->resource.expired())result=invalid;
             else {memory.check(GuestAddress{arg(2)},8,Access::Write);memory.store(GuestAddress{arg(2)},64,display_identity::adapter_luid);}
         } else if(symbol=="CreateSwapChainForCoreWindow") {
             // 桌面程序沒有 CoreWindow；與非 UWP 環境相同回 DXGI_ERROR_INVALID_CALL。
@@ -2449,7 +2525,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             const bool supported=guid==IID_IUnknown || guid==IID_IDXGIObject ||
                 (kind==Kind::Adapter && dxgi_adapter_guid(guid)) ||
                 (kind==Kind::Factory && dxgi_factory_guid(guid)) ||
-                (kind==Kind::DxgiDevice && (guid==IID_IDXGIDevice || guid==IID_IDXGIDevice1 || guid==IID_IDXGIDevice2));
+                (kind==Kind::DxgiDevice && dxgi_device_guid(guid));
             if(!parent || !supported)result=no_interface;
             else {hold(parent);memory.store(GuestAddress{arg(2)},pointer_bits,parent);}
         } else if(symbol=="AdapterGetDesc" || symbol=="AdapterGetDesc1" || symbol=="AdapterGetDesc2" || symbol=="AdapterGetDesc3") {
@@ -2657,7 +2733,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
       // 遠端目標在交付期間消失或暫時不可見時回 DXGI_STATUS_OCCLUDED，允許 Chromium 合成器繼續呈現後續視窗。
       // 本程序明確銷毀的 HWND 已於 Present 入口拒絕，保留 DXGI_ERROR_INVALID_CALL。
       catch(const WindowPresentationFault& error){result=symbol=="Present" || symbol=="Present1"?0x087a0001U:0x887a0001U;bridge.last_error=error.what();record_diagnostic("d3d11_present_fault");set_diagnostic("d3d11_present_fault_last",error.what());if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS"))std::fprintf(stderr,"[d3d11] %.*s: %s\n",static_cast<int>(symbol.size()),symbol.data(),error.what());}
-      catch(const std::invalid_argument& error){bridge.last_error=error.what();trace_invalid_argument();if(void_methods.contains(symbol)){
+      catch(const std::invalid_argument& error){bridge.last_error=error.what();trace_invalid_argument();
+        if(void_methods.contains(symbol) && !d3d11_strict_void() && dynamic_cast<const D3D11CallRejected*>(&error)){record_diagnostic("d3d11_rejected_calls");d3d11_note_rejected(symbol,error.what());}
+        else if(void_methods.contains(symbol)){
             // 診斷：X64ARM_TRACE_SHADER_FAILURE_DIR=<目錄> 時把繪製／分派的著色器編譯失敗寫成檔案並略過這次呼叫，一輪收集所有失敗的著色器；正常執行仍視為內部錯誤。
             static const char* const failure_dir=std::getenv("X64ARM_TRACE_SHADER_FAILURE_DIR");
             if(!failure_dir || bridge.last_error.find("Metal 著色器編譯失敗")==std::string::npos)throw HostCallFault(bridge.last_error);
@@ -2733,6 +2811,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,result);return std::nullopt;}
         }
     }
-    original_arg.return_to(state,result);return std::nullopt;
+    original_arg.return_to(state,result);if(float_result)guest_float_result(state,x86_,*float_result);return std::nullopt;
 }
 }

@@ -1,6 +1,6 @@
-        // 簽署目錄的讀寫（CryptCAT*）與 CAT_NAMEVALUE／CAT_MEMBERINFO 的 WVTAsn1 編解碼；DER 由 catalog_codec.hpp 處理。
+        // 簽署目錄的讀寫（CryptCAT*）；DER 由 catalog_codec.hpp 處理。
         // 回傳的 CRYPTCATMEMBER／CRYPTCATATTRIBUTE（含字串、SIP_INDIRECT_DATA 與編碼後資料）配置在程序堆積，保留到 CryptCATClose。
-        if(symbol.starts_with("CryptCAT") || symbol.starts_with("WVTAsn1Cat")){
+        if(symbol.starts_with("CryptCAT")){
             namespace codec=catalog_codec;
             const auto invalid=x86_?0xffffffffULL:~0ULL;
             const auto document_of=[&](std::uint64_t handle)->CatalogDocument&{const auto found=runtime_.catalog_documents.find(handle);require(found!=runtime_.catalog_documents.end(),87);return found->second;};
@@ -196,29 +196,5 @@
                 auto opened=filesystem_.open_host(path,0x40000000U,2,0x80,3);require(!opened.error,opened.error);
                 const auto written=opened.file->write(bytes,0);require(!written.error,written.error);if(const auto error=opened.file->truncate(bytes.size()))require(false,error);
                 last_error_=0;return 1;
-            }
-            if(symbol.starts_with("WVTAsn1Cat")){
-                // Encode(EncodingType, StructType, pInfo, pbEncoded, pcbEncoded)；Decode(EncodingType, StructType, pbEncoded, cbEncoded, Flags, pvStructInfo, pcbStructInfo)。
-                // 輸出緩衝區為 NULL 時只回報大小；不足時回 ERROR_MORE_DATA。CAT_NAMEVALUE {Tag, Flags, Value}、CAT_MEMBERINFO {SubjGuid, CertVersion}。
-                const bool name_value=symbol.starts_with("WVTAsn1CatNameValue"),encode=symbol.ends_with("Encode");
-                const auto deliver=[&](std::uint64_t buffer,std::uint64_t size_at,std::size_t needed,const auto& write)->std::uint64_t{
-                    require(size_at,87);memory.check(GuestAddress{size_at},4,Access::Write);const auto available=load(size_at,0);put(size_at,0,needed);
-                    if(!buffer){last_error_=0;return 1;}if(available<needed){last_error_=234;return 0;}write(buffer);last_error_=0;return 1;};
-                if(encode){
-                    require(arg(2),87);std::vector<std::uint8_t> bytes;
-                    if(name_value){const auto tag=load(arg(2),0,bits);require(tag,87);const auto count=load(arg(2),2*unit),pointer=load(arg(2),2*unit+unit,bits);require(count<=1048576 && (!count || pointer),87);
-                        std::vector<std::uint8_t> value(count);if(count)memory.read(GuestAddress{pointer},value);bytes=codec::encode_name_value({read_utf16(memory,GuestAddress{tag},32768),static_cast<std::uint32_t>(load(arg(2),unit)),value});}
-                    else{const auto subject=load(arg(2),0,bits);require(subject,87);bytes=codec::encode_member_info(read_utf16(memory,GuestAddress{subject},256),static_cast<std::uint32_t>(load(arg(2),unit)));}
-                    return deliver(arg(3),arg(4),bytes.size(),[&](std::uint64_t at){memory.write(GuestAddress{at},bytes);});
-                }
-                require(arg(2) && arg(3)<=1048576,87);std::vector<std::uint8_t> encoded(static_cast<std::size_t>(arg(3)));if(!encoded.empty())memory.read(GuestAddress{arg(2)},encoded);
-                if(name_value){
-                    const auto decoded=codec::decode_name_value(encoded);require(decoded.has_value(),0x8009310bU);const unsigned head=x86_?16U:32U;const auto tag=utf16_bytes(decoded->tag);
-                    const auto needed=head+tag.size()+decoded->value.size();
-                    return deliver(arg(5),arg(6),needed,[&](std::uint64_t at){memory.fill(GuestAddress{at},0,head);put(at,0,at+head,bits);put(at,unit,decoded->flags);put(at,2*unit,decoded->value.size());
-                        put(at,3*unit,decoded->value.empty()?0:at+head+tag.size(),bits);memory.write(GuestAddress{at+head},tag);if(!decoded->value.empty())memory.write(GuestAddress{at+head+tag.size()},decoded->value);});
-                }
-                const auto decoded=codec::decode_member_info(encoded);require(decoded.has_value(),0x8009310bU);const unsigned head=x86_?8U:16U;const auto subject=utf16_bytes(decoded->first);
-                return deliver(arg(5),arg(6),head+subject.size(),[&](std::uint64_t at){put(at,0,at+head,bits);put(at,unit,decoded->second);memory.write(GuestAddress{at+head},subject);});
             }
         }

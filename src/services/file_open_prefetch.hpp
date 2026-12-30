@@ -26,4 +26,18 @@ inline FileOpenPrefetch& file_open_prefetch() noexcept {
     return value;
 }
 
+// 檔案屬性查詢的鎖外預先讀取（見 windows_services.cpp 的 GetFileAttributes 分支），取用條件與 FileOpenPrefetch 相同。
+struct FileAttributesPrefetch {
+    bool valid{};
+    std::u16string path;
+    std::uint64_t thread{};
+    bool token_shared{};std::uint64_t token_revision{};
+    FileInformation information;
+};
+
+inline FileAttributesPrefetch& file_attributes_prefetch() noexcept {
+    static thread_local FileAttributesPrefetch value;
+    return value;
+}
+
 }  // namespace x64arm::detail

@@ -1,3 +1,4 @@
+#include "key_state.hpp"
 #include "ansi_codepage.hpp"
 #include "desktop_dpi.h"
 #include "service_callback_task.hpp"
@@ -580,6 +581,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
                 else for(const auto& [name,record]:gui_.classes){(void)name;if(record.atom==window->second.class_atom && record.procedure==procedure){encoding=record.unicode;break;}}
             }
             if(begin_gui_text_thunk(state,memory,{arg(1),arg(3),arg(4),static_cast<std::uint32_t>(arg(2))},wide,Continuation::ReturnCallback,0,procedure,encoding))return std::nullopt;
+            const UnhookedMessage direct(*this,static_cast<std::uint32_t>(arg(2))); // 直接呼叫視窗程序不是送出訊息。
             start_callbacks(state,memory,{{procedure,{arg(1),arg(2),arg(3),arg(4)}}},Continuation::ReturnCallback);return std::nullopt;
         }
     }else if(symbol.starts_with("MapVirtualKey")){
@@ -686,7 +688,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
     else if(symbol=="GetKeyState"){
         const auto vk=d(0);
         const auto byte=vk<256?threads_.input_queue(threads_.current).keys[vk]:0U;
-        result=((byte&0x80U)?0x8000U:0U)|(byte&1U);
+        result=detail::key_state_result(byte);
     }
     else if(symbol.starts_with("GetClassInfo")){
         return invoke_gui_support(state,memory,service);

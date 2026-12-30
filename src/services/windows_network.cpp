@@ -145,6 +145,34 @@ bool WindowsServices::socket_select_ready(const ThreadWait& wait) const {
 namespace {
 // 完整網路輪詢（含 socket 閒置監看安靜狀態的定期複查）中的全量抽取不受安靜閘門影響（見 pump_gui_network）。
 bool watch_pump_forced=false;
+// bind 的埠共用規則，依 Winsock「同一使用者帳號」的結果表，TCP 與 UDP 相同：
+//   萬用位址與特定位址可以並存，與先後無關；同一位址重複綁定回 WSAEADDRINUSE；先綁萬用位址的一方要求獨占時，特定位址回 WSAEACCES。
+// Darwin 預設把萬用與特定位址視為衝突，綁定當下暫時開啟 SO_REUSEADDR 才只比對完全相同的位址；它同時允許只剩 TIME_WAIT 連線的
+// TCP 埠（伺服器重開後立即接聽），也是 Windows 的行為。客體讀回的選項不變。
+int bind_socket(const NativeSocket& socket,int fd,const sockaddr* address,socklen_t size,const std::map<std::uint64_t,std::shared_ptr<NativeSocket>>& sockets){
+    const bool ipv6=address->sa_family==AF_INET6,exclusive=socket.shared->data().exclusive_address.load()!=0;
+    const auto* v4=reinterpret_cast<const sockaddr_in*>(address);const auto* v6=reinterpret_cast<const sockaddr_in6*>(address);
+    const bool wildcard=ipv6?IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr)!=0:v4->sin_addr.s_addr==htonl(INADDR_ANY);
+    const auto port=ntohs(ipv6?v6->sin6_port:v4->sin_port);
+    if(port && !wildcard)for(const auto& [handle,other]:sockets){
+        // 只看得到本程序的獨占旗標；其他程序獨占的埠由宿主判斷。
+        if(!other || other.get()==&socket || other->family!=socket.family || other->type!=socket.type || !other->shared->data().exclusive_address.load())continue;
+        const auto bound=other->bound_address();const auto first=ipv6?8U:4U,count=ipv6?16U:4U;
+        if(bound.size()<first+count || ((bound[2]<<8)|bound[3])!=port)continue;
+        if(std::all_of(bound.begin()+first,bound.begin()+first+count,[](auto byte){return byte==0;})){errno=EACCES;return -1;}
+    }
+    if(!::bind(fd,address,size))return 0;
+    if(errno!=EADDRINUSE)return -1;
+    int reuse=0;socklen_t length=sizeof(reuse);const int enabled=1;
+    if(::getsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,&length)<0){errno=EADDRINUSE;return -1;}
+    // 要求共用而對方沒有允許時是 WSAEACCES。TCP 在宿主上無法分辨雙方都要求共用的情形，保留 WSAEADDRINUSE。
+    if(reuse){errno=socket.type==SOCK_DGRAM?EACCES:EADDRINUSE;return -1;}
+    // 要求獨占時，只有特定位址能與既有的萬用位址並存；TCP 還要保證沒有殘留連線，不放寬。
+    if(exclusive && (wildcard || socket.type!=SOCK_DGRAM)){errno=EADDRINUSE;return -1;}
+    if(::setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&enabled,sizeof(enabled))<0){errno=EADDRINUSE;return -1;}
+    const auto status=::bind(fd,address,size);const auto saved=errno;
+    (void)::setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));errno=saved;return status;
+}
 }
 void WindowsServices::poll_network_io(GuestMemory& memory){
     poll_socket_lookups(memory);
@@ -1271,15 +1299,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network(GuestState& state,G
                     else {const auto* pointer=reinterpret_cast<const sockaddr*>(&address.storage);
                         int status=-1;
                         if(!connecting){
-                            status=::bind(fd,pointer,address.size);
-                            // Windows 允許綁定只剩 TIME_WAIT 連線的 TCP 埠（伺服器重開後立即接聽）；Darwin 需要 SO_REUSEADDR。仍有接聽者時照樣失敗，
-                            // 客體讀回的選項不變。SO_EXCLUSIVEADDRUSE 要求獨占，不放寬。
-                            if(status<0 && errno==EADDRINUSE && socket->type==SOCK_STREAM && !socket->shared->data().exclusive_address.load()){
-                                int previous=0;socklen_t length=sizeof(previous);const int reuse=1;
-                                if(::getsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&previous,&length)==0 && !previous && ::setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse))==0){
-                                    status=::bind(fd,pointer,address.size);const auto saved=errno;(void)::setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&previous,sizeof(previous));errno=saved;
-                                }else errno=EADDRINUSE;
-                            }
+                            status=bind_socket(*socket,fd,pointer,address.size,runtime_.network.sockets);
                         }else if(socket->type==SOCK_STREAM && (socket_resumed() || blocking_socket(fd))){
                             // 阻塞式連線：以非阻塞方式開始，停駐到可寫或出錯，再取回結果。
                             if(socket_resumed()){

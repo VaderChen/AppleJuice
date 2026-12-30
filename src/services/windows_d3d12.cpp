@@ -3,12 +3,15 @@
 #include "x64arm/host_yield.hpp"
 #include "x64arm/resource_usage.hpp"
 #include "d3d12_shader_pending.hpp"
+#include "pipeline_shader_prepare.hpp"
+#include "parallel_mapping_lock.hpp"
 #include "graphics_view_flags.hpp"
 #include "autorelease_scope.hpp"
 #include "d3d11on12_bridge.hpp"
 #include "x64arm/windows_services.hpp"
 #include "x64arm/windows_opengl.hpp"
 #include "x64arm/d3d12_abi.hpp"
+#include "x64arm/gpu_timeline.hpp"
 #include "x64arm/unicode.hpp"
 #include "windows_display_identity.hpp"
 #include "builtin_module_data.hpp"
@@ -87,7 +90,7 @@ struct D3D12DrawPool {
         }
         auto& target=slot.draw;const bool keep=share_enabled();
         for(unsigned s=0;s<target.stages.size();++s){
-            auto& stage=target.stages[s];const auto& from=source.stages[s];
+            auto& stage=target.stages.edit(s);const auto& from=source.stages[s];
             // 這次設定的槽位（種類 0 常數、1 資源、2 取樣器、3 UAV）；上次設定、這次沒設定的才清除。
             std::array<std::uint64_t,2> resources{};std::uint32_t constants=0,samplers=0,unordered=0;
             const auto mark=[&](std::uint8_t kind,std::uint8_t index){
@@ -208,6 +211,15 @@ struct D3D12State {
         struct HostTile {std::uint8_t* at{};std::shared_ptr<void> owner;};
         bool host_capable{},host_pages{},mirrored{};std::uint32_t tag{},replaced{};std::map<std::uint32_t,HostTile> host_tiles;
     };
+    // 資源仍存在的旗標，由已發布的描述元翻譯共用（見 MirrorCache::published）；資源釋放時設為假。第一次發布時才配置。
+    struct ResourceLife {
+        std::shared_ptr<std::atomic<bool>> alive;
+        ResourceLife()=default;ResourceLife(ResourceLife&&) noexcept=default;
+        ResourceLife& operator=(ResourceLife&& other) noexcept {if(this!=&other){end();alive=std::move(other.alive);}return *this;}
+        ~ResourceLife(){end();}
+        void end() noexcept {if(alive)alive->store(false,std::memory_order_release);}
+        const std::shared_ptr<std::atomic<bool>>& share(){if(!alive)alive=std::make_shared<std::atomic<bool>>(true);return alive;}
+    };
     struct Resource {
         std::uint32_t dimension{},format{},height{1},depth{1},levels{1},samples{1},flags{},heap_type{1};std::uint64_t width{};
         std::uint64_t address{},cpu{},cpu_size{};std::shared_ptr<GraphicsResource> gpu;
@@ -232,6 +244,9 @@ struct D3D12State {
         bool placed{}; // 位於程式建立的堆積內（記憶體算在堆積）；只供 X64ARM_TRACE_D3D12_MEMORY 分類。
         // 只有保留資源需要對映索引與磚別名。一般資源無須建立兩個空容器或保存別名狀態。
         std::unique_ptr<TileStorage> reserved;
+        ResourceLife life;
+        // 後端物件建立後不再更換、GPU 使用前也不必上傳影子：描述元翻譯一次後可一直沿用。
+        bool stable_view() const {return gpu && (dimension!=1 || (!reserved && (!uploads() || host_shared)));}
         std::uint64_t cpu_address(std::uint64_t offset)const{
             if(cpu)return cpu+offset;
             if(reserved){
@@ -260,8 +275,23 @@ struct D3D12State {
     };
     // 描述元鏡像值快取：SRV／UAV 建立時配置，複製描述元時一併共用。編碼執行緒第一次算出的鏡像值（貼圖 ID、緩衝位址＋長度）
     // 連同當時的後端資源記下，之後同一份描述元被複製到著色器可見堆積時直接沿用，不再逐項呼叫 graphics_descriptor。
-    // 只由編碼執行緒讀寫（描述元複製只複製 shared_ptr）。
-    struct MirrorCache {std::uint64_t resource{};bool valid{},uav{};std::uint64_t texture{},texture_meta{};std::array<std::uint64_t,2> buffer{};std::shared_ptr<void> keep;};
+    // 發布前只由編碼執行緒讀寫（描述元複製只複製 shared_ptr）。published 設定後內容不再改變，複製描述元的執行緒可直接讀取，
+    // 把翻譯結果寫進目的鏡像（見 d3d12_write_mirror）；只有 Resource::stable_view 的資源才發布，alive 為假時不可再用。
+    struct MirrorCache {std::uint64_t resource{};bool valid{},uav{};std::uint64_t texture{},texture_meta{};std::array<std::uint64_t,2> buffer{};std::shared_ptr<void> keep;
+        std::shared_ptr<const std::atomic<bool>> alive;std::atomic<bool> published{};};
+    // 著色器可見堆積每個槽位一個位元組：pending＝待更新；ordered＝有依命令順序的改寫尚未在 GPU 完成；
+    // 其餘位元（每筆 posted）＝已取出、編碼執行緒尚未寫入鏡像的更新數。三者皆無時，鏡像內容等於槽位目前的描述元，
+    // 寫入槽位的執行緒可以直接改寫鏡像；否則必須標記待更新，由重播依序處理，避免較舊的更新晚到而蓋掉新值。
+    // 編碼執行緒的工作可能比堆積活得久，因此由雙方共同持有。
+    struct SlotStates {
+        static constexpr std::uint8_t pending=1,ordered=2,posted=4,crowded=0xf0;
+        std::shared_ptr<std::uint8_t[]> bytes;std::size_t count{};
+        bool empty() const noexcept {return !count;}
+        std::uint8_t& operator[](std::size_t index) const noexcept {return bytes.get()[index];}
+        void assign(std::size_t size,std::uint8_t value){bytes=std::shared_ptr<std::uint8_t[]>(new std::uint8_t[size]);std::memset(bytes.get(),value,size);count=size;}
+    };
+    // 可直接寫入的鏡像內容（鏡像 0、1、3）。編碼執行緒把鏡像填成空描述元之後才發布位址；empty 為空貼圖項目的值。
+    struct MirrorBytes {std::atomic<std::uint8_t*> textures{},buffers{},typed{};std::atomic<std::uint64_t> empty{};};
     // 描述元複製共用不可變的 view／sampler，鏡像值的生命週期也由同一份資料承接。
     // CBV 與空描述元直接放在槽內，毋須額外配置，也不搬移完整 GraphicsView。
     struct DescriptorData : std::enable_shared_from_this<DescriptorData> {
@@ -295,7 +325,7 @@ struct D3D12State {
         // dirty_summary：每 64 個區塊一個位元的摘要（寫入方在區塊位元之後設定）。重播每次綁定描述元表都可能更新鏡像，
         // 原本只要 any_dirty 就掃描全部區塊（百萬項的堆積約 1.6 萬個字組；worker 錄製下一幀時幾乎一直有新描述元）。
         // shadow 與 keep 只供沒有編碼執行緒時的重播使用，用到才配置。
-        std::vector<std::shared_ptr<void>> keep;std::vector<std::uint8_t> dirty;std::vector<std::uint64_t> dirty_chunks,dirty_summary;bool any_dirty{};
+        std::vector<std::shared_ptr<void>> keep;SlotStates dirty;std::shared_ptr<MirrorBytes> direct;std::vector<std::uint64_t> dirty_chunks,dirty_summary;bool any_dirty{};
         // CBV 也寫入緩衝鏡像（位址＋大小）：只有直接索引堆積（SM6.6）或 CBV 描述元表第一次綁定本堆積時才開啟，
         // 開啟時整個堆積標為待更新；之後數值槽的 CBV／空描述元寫入也標記（見 d3d12_try_write_word）。取樣器堆積的鏡像 0 為取樣器資源 ID。
         bool constant_mirror{};
@@ -378,6 +408,8 @@ struct D3D12State {
     std::shared_ptr<ShareReleases> share_releases=std::make_shared<ShareReleases>();
     std::map<std::u16string,std::weak_ptr<Share>> named_shares; // 只在本程序內可見
     std::unordered_set<std::uint64_t> shareable; // 以 SHARED 旗標建立的 fence、堆積與 committed 資源
+    // SetEventOnMultipleFenceCompletion：remaining 為還要達成的 fence 數（ANY 為 1），歸零時設定事件一次。
+    struct FenceGroup {std::uint64_t event{};std::uint32_t remaining{};};
     struct Fence {
         std::uint32_t flags{}; // D3D12_FENCE_FLAGS（建立時給定）
         std::atomic<std::uint64_t> value{};
@@ -386,7 +418,10 @@ struct D3D12State {
         // 診斷（執行緒傾印）：程式要求過的最大 Signal 值與 GetCompletedValue 查詢次數；requested 大於 value 且久未前進＝有 Signal 沒完成。
         std::atomic<std::uint64_t> requested{},queries{};
         std::vector<std::pair<std::uint64_t,std::uint64_t>> events;GpuEventDelivery delivery;
+        std::vector<std::pair<std::uint64_t,std::shared_ptr<FenceGroup>>> groups;
         std::vector<std::pair<std::uint64_t,std::shared_ptr<std::atomic<bool>>>> waits;
+        // 有佇列在使用獨立上傳通道之後對它發出過 Signal：等它的其他佇列不能只靠提交順序（見 Queue.Wait）。
+        std::atomic<bool> upload_lane{};
     };
     struct Device {
         std::shared_ptr<NativeOpenGlContext> native;
@@ -459,10 +494,16 @@ struct D3D12State {
     // SetEventOnCompletion）在 GPU 完成後依序讀回、設定 fence 值並觸發事件。
     // 寫入 CPU 端目的地（READBACK 堆積）的時間戳：重播時先寫暫定值，佇列下一次 Signal 生效前補上 GPU 實際值。
     struct TimestampWrite {std::uint64_t address{};std::vector<std::shared_ptr<const GraphicsTimestampFuture>> futures;};
-    struct QueueState {std::shared_ptr<const std::atomic<bool>> done;std::vector<std::uint64_t> readbacks;std::vector<TimestampWrite> timestamp_writes;};
+    struct QueueState {
+        std::shared_ptr<const std::atomic<bool>> done;std::vector<std::uint64_t> readbacks;std::vector<TimestampWrite> timestamp_writes;
+        // 複製佇列的獨立上傳通道（見 ExecuteCommandLists 重播）：done 是否屬於通道、是否用過通道，以及本佇列等待中、
+        // GPU 尚未到達的其他佇列 fence 值（到達前不能使用通道）。
+        bool lane{},lane_used{};std::vector<std::pair<std::shared_ptr<Fence>,std::uint64_t>> lane_blocks;
+    };
     std::map<std::uint64_t,QueueState> queue_states;
     // 管線庫：名稱對應已儲存的 PSO（持有參照）；由序列化資料還原的名稱沒有現存 PSO（值為 0），載入時依呼叫端描述重新建立。
     std::map<std::uint64_t,std::map<std::u16string,std::uint64_t>> libraries;
+    std::mutex library_mutex; // worker 查詢與加入名稱時互斥（持共用映射鎖）；協調者在獨占映射鎖或全停下存取，不必再取。
     std::map<Kind,std::uint64_t> tables;
     std::uint64_t next_address{UINT64_C(0x0000100000000000)},next_descriptor{UINT64_C(0x0000700000000000)};
     std::shared_ptr<void> descriptor_arena;
@@ -509,8 +550,8 @@ struct D3D12State {
     // 寫入完成後（已離開分段鎖）標記鏡像待更新：項目位元組、區塊位元、any_dirty 依序以原子操作設定；已標記者直接返回。
     // 重播在全停下讀取（ExecuteCommandLists 與 worker 並行的兩次嘗試都讓遊戲以 exit_code=3 中止，已撤回）。
     static void mark_dirty(Heap& heap,std::uint64_t index){
-        if(heap.dirty.empty() || std::atomic_ref<std::uint8_t>(heap.dirty[index]).load(std::memory_order_seq_cst))return;
-        std::atomic_ref<std::uint8_t>(heap.dirty[index]).store(1,std::memory_order_seq_cst);
+        if(heap.dirty.empty() || (std::atomic_ref<std::uint8_t>(heap.dirty[index]).load(std::memory_order_seq_cst)&SlotStates::pending))return;
+        std::atomic_ref<std::uint8_t>(heap.dirty[index]).fetch_or(SlotStates::pending,std::memory_order_seq_cst);
         std::atomic_ref<std::uint64_t>(heap.dirty_chunks[index>>6]).fetch_or(std::uint64_t{1}<<(index&63U),std::memory_order_seq_cst);
         std::atomic_ref<std::uint64_t>(heap.dirty_summary[index>>12]).fetch_or(std::uint64_t{1}<<((index>>6)&63U),std::memory_order_seq_cst);
         std::atomic_ref<bool>(heap.any_dirty).store(true,std::memory_order_seq_cst);
@@ -526,7 +567,7 @@ struct D3D12State {
             const auto word=index>>6;const auto stop=std::min<std::uint64_t>(end,(word+1)<<6);std::uint64_t bits=0;
             for(auto i=index;i<stop;++i){
                 std::atomic_ref<std::uint8_t> flag(heap.dirty[i]);
-                if(!flag.load(std::memory_order_relaxed)){flag.store(1,std::memory_order_relaxed);bits|=std::uint64_t{1}<<(i&63U);}
+                if(!(flag.load(std::memory_order_relaxed)&SlotStates::pending)){flag.fetch_or(SlotStates::pending,std::memory_order_relaxed);bits|=std::uint64_t{1}<<(i&63U);}
             }
             if(bits){
                 std::atomic_ref<std::uint64_t>(heap.dirty_chunks[word]).fetch_or(bits,std::memory_order_seq_cst);
@@ -537,6 +578,15 @@ struct D3D12State {
         }
         if(any)std::atomic_ref<bool>(heap.any_dirty).store(true,std::memory_order_seq_cst);
     }
+    // 逐項走訪時把需要標記的連續槽位合成一段；離開時（含例外）標記最後一段。
+    struct DirtyRun {
+        Heap* heap{};std::uint64_t first{},count{};
+        explicit DirtyRun(Heap* target):heap(target){}
+        DirtyRun(const DirtyRun&)=delete;DirtyRun& operator=(const DirtyRun&)=delete;
+        void add(std::uint64_t index){if(count && first+count==index){++count;return;}flush();first=index;count=1;}
+        void flush(){if(count==1)mark_dirty(*heap,first);else if(count)mark_dirty_range(*heap,first,count);count=0;}
+        ~DirtyRun(){flush();}
+    };
     DescriptorSpin& descriptor_lock(const Heap* heap,std::uint64_t index){return descriptor_stripes[((reinterpret_cast<std::uintptr_t>(heap)>>4)^index)&255U];}
     static void descriptor_written(Heap& heap,std::uint64_t index) noexcept {
         if(heap.source_generations.empty())return;
@@ -559,8 +609,10 @@ struct D3D12Submitter {
         std::shared_ptr<D3D12State::Fence> fence;
         std::shared_ptr<const std::atomic<bool>> dependency;
         std::uint64_t queue{},ticket{};
+        double enqueued{}; // 時間線診斷：排入時刻。
         std::shared_ptr<D3D12State::SwapChain::InflightFrame> frame; // Present：編碼後掛上 GPU 完成旗標。
         std::shared_ptr<const D3D12State::TileUpdate> tiles; // ApplyTileMappings：排在同佇列先前工作之後套用的分塊對映。
+        bool copy_queue{}; // Queue.Wait：等待的一方是複製佇列。
     };
     std::mutex mutex;std::condition_variable wake,idle;std::deque<Job> jobs;
     std::uint64_t queued{},done{},finished{};std::set<std::uint64_t> completed;unsigned pending_waits{};bool stopping{};
@@ -582,7 +634,7 @@ struct D3D12Submitter {
     unsigned presents{};
     // Queue.Signal 從排入到發布 gpu_signals_ 都算待處理，涵蓋等待端已停駐而提交執行緒尚未登記通知的區間。
     std::atomic<std::size_t> pending_signals{};
-    std::shared_ptr<SharedWake> notify;pthread_t thread{};bool started{};
+    std::shared_ptr<SharedWake> notify;std::shared_ptr<GpuSignalWake> local_wake;pthread_t thread{};bool started{};
     // 診斷（X64ARM_TRACE_D3D12_SUBMIT）：提交執行緒處理工作與等圖形鎖的時間、各類工作數，以及客體端等在途 Present、
     // 等佇列上限與等佇列清空的時間（奈秒）；提交執行緒每 5 秒於 stderr 列出區間差。
     struct Stats {std::atomic<std::uint64_t> busy{},lock{},executes{},lists{},signals{},presents{},present_wait{},enqueue_wait{},drain_wait{},
@@ -590,7 +642,11 @@ struct D3D12Submitter {
         // 前端每次繪製的分段時間（奈秒累計）：VS 綁定、PS 綁定、其餘設定、狀態池複製（含等池格）、排入編碼執行緒；
         // replay 為整批命令重播（不含等提交工作）。
         std::atomic<std::uint64_t> draw_vs{},draw_ps{},draw_setup{},draw_fill{},draw_post{},draw_fill_wait{},replay{};
-        std::atomic<std::uint64_t> copy_skipped{},copy_written{};} stats;
+        std::atomic<std::uint64_t> copy_skipped{},copy_written{};
+        // 描述元表鏡像更新：次數、處理的項目數與時間（奈秒，含在各階段綁定時間內）。
+        std::atomic<std::uint64_t> mirror{},mirror_calls{},mirror_items{},mirror_direct{};
+        // 未能直寫、仍由重播處理的項目：常數、空、未發布（後端資源固定／不固定）、已發布但槽位有在途更新。
+        std::array<std::atomic<std::uint64_t>,5> mirror_kinds{};} stats;
     static bool tracing(){static const bool on=std::getenv("X64ARM_TRACE_D3D12_SUBMIT")!=nullptr;return on;}
     static std::uint64_t now_ns(){return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
     // 長幀診斷：X64ARM_TRACE_STALLS=<毫秒門檻>（未設定時關閉）時，單次客體等待或提交執行緒的單一工作超過門檻就輸出 slow_service 格式的一行。
@@ -620,6 +676,15 @@ constexpr std::uint64_t descriptor_empty=1,descriptor_constant=UINT64_C(1)<<63;
 using Descriptor=D3D12State::Descriptor;
 // CBV／空描述元的數值槽映射：2026-11-08《暗影》中畫質 720p 2 vCPU 與常駐入口同開，各兩輪 47.35 → 49.25 FPS、
 // 低於 30 FPS 的秒數 29 → 10，畫面核對一致，改為預設開啟。X64ARM_D3D12_DESCRIPTOR_WORDS=0 關閉。
+// 重播命令清單時，單一命令因參數不合法或後端不支援而失敗：只略過那一個命令，清單其餘部分照常執行（整份略過會讓後面的繪製與
+// 資源轉換全部消失）。每種命令第一次略過時列出原因；宿主端資源不足等其他例外不在此列。X64ARM_D3D12_STRICT_COMMANDS=1 回到整份略過（診斷用）。
+bool d3d12_skip_command(std::string_view op,const char* reason){
+    static const bool strict=[] {const auto* value=std::getenv("X64ARM_D3D12_STRICT_COMMANDS");return value && std::string_view(value)=="1";}();
+    if(strict)return false;
+    static std::mutex mutex;static std::set<std::string,std::less<>> seen;const std::lock_guard lock(mutex);
+    if(seen.emplace(op).second)std::fprintf(stderr,"[d3d12] 略過失敗的命令 %.*s：%s\n",static_cast<int>(op.size()),op.data(),reason);
+    return true;
+}
 bool d3d12_descriptor_words() noexcept {
     static const bool enabled=[] {
         const auto* value=std::getenv("X64ARM_D3D12_DESCRIPTOR_WORDS");
@@ -810,6 +875,39 @@ D3D12State::Descriptor d3d12_read_descriptor(D3D12State& bridge,D3D12State::Heap
     return value;
 }
 
+// 描述元複製到著色器可見堆積：翻譯結果已發布時，複製端直接寫入鏡像，與實體驅動把描述元寫進堆積記憶體相同，
+// 重播與編碼執行緒不必逐項處理（每幀整批複製數萬個描述元的程式，重播端原本約一半時間花在這裡）。
+// D3D12 規定 GPU 使用中的槽位不得改寫，所以寫入時不會有在途命令讀取它。X64ARM_D3D12_MIRROR_DIRECT=0 關閉。
+bool d3d12_mirror_direct() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D12_MIRROR_DIRECT");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
+struct D3D12MirrorValue {std::uint64_t texture{},meta{},address{},length{};bool valid{};};
+// 在描述元存入目的槽之前取值：之後槽位可能被其他執行緒改寫，不再借用來源的共用資料。
+D3D12MirrorValue d3d12_mirror_value(const D3D12State::Heap& heap,const D3D12State::Descriptor& value) noexcept {
+    if(!heap.direct || (value.type!=Descriptor::Type::Shader && value.type!=Descriptor::Type::Unordered))return {};
+    if(!value.resource){const auto empty=heap.direct->empty.load(std::memory_order_acquire);return {empty,0,0,0,empty!=0};}
+    const auto* const cache=value.data && value.data->mirror?&*value.data->mirror:nullptr;
+    if(!cache || !cache->published.load(std::memory_order_acquire) || !cache->alive->load(std::memory_order_acquire))return {};
+    return {cache->texture,cache->texture_meta,cache->buffer[0],cache->buffer[1]&UINT32_MAX,true};
+}
+// 描述元已存入槽位之後呼叫。旗標的讀取與開啟端「先設旗標、再把整個堆積標為待更新」以 seq_cst 排序：
+// 這裡讀到尚未開啟，開啟端之後一定會重新讀到這個槽位的新描述元。傳回假時由呼叫端標記待更新。
+bool d3d12_write_mirror(D3D12State::Heap& heap,std::uint64_t index,const D3D12MirrorValue& value) noexcept {
+    auto& direct=*heap.direct;
+    auto* const textures=direct.textures.load(std::memory_order_acquire);auto* const buffers=direct.buffers.load(std::memory_order_acquire);
+    if(!textures || !buffers || std::atomic_ref<std::uint8_t>(heap.dirty[index]).load(std::memory_order_seq_cst) ||
+       std::atomic_ref<bool>(heap.counter_mirror).load(std::memory_order_seq_cst))return false;
+    std::uint8_t* typed=nullptr;
+    if(std::atomic_ref<bool>(heap.typed_mirror).load(std::memory_order_seq_cst) && !(typed=direct.typed.load(std::memory_order_acquire)))return false;
+    std::atomic_ref word(heap.mirrored[index>>6]);const auto bit=std::uint64_t{1}<<(index&63U);
+    if(!(word.load(std::memory_order_relaxed)&bit))word.fetch_or(bit,std::memory_order_relaxed);
+    std::memcpy(textures+index*8,&value.texture,8);
+    const std::uint64_t buffer[2]{value.address,value.length};std::memcpy(buffers+index*16,buffer,16);
+    if(typed){const std::uint64_t entry[2]{value.texture,value.meta};std::memcpy(typed+index*16,entry,16);}
+    return true;
+}
+
 enum class DescriptorTransfer {None,Constant,Simple,Ranges};
 DescriptorTransfer d3d12_descriptor_transfer(std::string_view member) noexcept {
     if(member=="CreateConstantBufferView")return DescriptorTransfer::Constant;
@@ -887,7 +985,11 @@ void d3d12_transfer_descriptors(D3D12State& bridge,D3D12Submitter* submitter,Gue
             if(incoming.type==Descriptor::Type::Empty)word=descriptor_empty;
             else if(incoming.type==Descriptor::Type::Constant)word=d3d12_constant_word(incoming.address,incoming.size);
         }
-        return d3d12_store_descriptor(bridge,*dest_heap,dest_index,incoming,word,skip_same,stats);
+        const auto mirror=word?D3D12MirrorValue{}:d3d12_mirror_value(*dest_heap,incoming);
+        if(!d3d12_store_descriptor(bridge,*dest_heap,dest_index,incoming,word,skip_same,stats))return false;
+        if(!mirror.valid || !d3d12_write_mirror(*dest_heap,dest_index,mirror))return true;
+        if(stats)stats->stats.mirror_direct.fetch_add(1,std::memory_order_relaxed);
+        return false;
     };
     const auto contiguous=[&](D3D12State::Heap* src,std::uint64_t from,D3D12State::Heap* dst,std::uint64_t to,
                               std::uint64_t count,bool clear_missing){
@@ -897,15 +999,8 @@ void d3d12_transfer_descriptors(D3D12State& bridge,D3D12Submitter* submitter,Gue
             return;
         }
         const auto limit=std::min<std::uint64_t>(count,dst->count-to);
-        std::uint64_t j=0;
-        bool written=false;
-        try{
-            for(;j<limit;++j)written|=copy_entry(src,from+j,dst,to+j,clear_missing);
-        }catch(...){
-            if(written)D3D12State::mark_dirty_range(*dst,to,j);
-            throw;
-        }
-        if(written)D3D12State::mark_dirty_range(*dst,to,j);
+        D3D12State::DirtyRun dirty(dst);
+        for(std::uint64_t j=0;j<limit;++j)if(copy_entry(src,from+j,dst,to+j,clear_missing))dirty.add(to+j);
     };
     if(transfer==DescriptorTransfer::Simple){
         const auto [dst,to]=d3d12_heap_at(bridge,arg(2),false);
@@ -949,26 +1044,19 @@ void d3d12_transfer_descriptors(D3D12State& bridge,D3D12Submitter* submitter,Gue
         const auto count=dest_sizes.address?dest_sizes[i]:1U;
         const auto [dest_heap,dest_first]=locate(dest_starts[i],previous_dest);
         previous_dest=dest_heap;
-        bool written=false;
-        std::uint64_t j=0;
-        try{
-            for(;j<count;++j){
-                while(source_range<source_ranges && source_index>=source_count){
-                    if(++source_range<source_ranges){
-                        source_index=0;
-                        source_count=source_size(source_range);
-                        source=locate(source_starts[source_range],source.first);
-                    }
+        D3D12State::DirtyRun dirty(dest_heap);
+        for(std::uint64_t j=0;j<count;++j){
+            while(source_range<source_ranges && source_index>=source_count){
+                if(++source_range<source_ranges){
+                    source_index=0;
+                    source_count=source_size(source_range);
+                    source=locate(source_starts[source_range],source.first);
                 }
-                if(source_range>=source_ranges)break;
-                written|=copy_entry(source.first,source.second+source_index,dest_heap,dest_first+j,true);
-                ++source_index;
             }
-        }catch(...){
-            if(written)D3D12State::mark_dirty_range(*dest_heap,dest_first,j);
-            throw;
+            if(source_range>=source_ranges)break;
+            if(copy_entry(source.first,source.second+source_index,dest_heap,dest_first+j,true))dirty.add(dest_first+j);
+            ++source_index;
         }
-        if(written)D3D12State::mark_dirty_range(*dest_heap,dest_first,j);
         if(source_range>=source_ranges)return;
     }
 }
@@ -1121,6 +1209,11 @@ bool WindowsServices::d3d12_record(GuestMemory& memory,std::uint64_t list,D3D12R
 std::uint64_t WindowsServices::d3d12_device_of(std::uint64_t object) const{
     if(!d3d12_)return 0;if(d3d12_->devices.contains(object))return object;const auto found=d3d12_->objects.find(object);return found==d3d12_->objects.end()?0:found->second.device;
 }
+// 遊戲銷毀升頻情境（改解析度、畫質或關閉選項）時釋放後端的升頻器與歷史紋理。
+void WindowsServices::release_temporal_upscaler(std::uint64_t device,std::uint64_t history){
+    if(!d3d12_)return;const auto found=d3d12_->devices.find(device);
+    if(found!=d3d12_->devices.end() && found->second.native)found->second.native->graphics_temporal_upscale_release(history);
+}
 std::shared_ptr<NativeOpenGlContext> on12_backend(D3D12State* state,std::uint64_t device,std::uint32_t& level){
     if(!state || !state->devices.contains(device))return {};
     const auto& entry=state->devices.at(device);
@@ -1183,8 +1276,10 @@ std::vector<std::pair<std::uint64_t,std::uint64_t>> d3d12_mapped_ranges(const D3
 // Wait／Signal、fence 完成、緩衝複製、運算派送與 UAV 計數器綁定的順序。
 std::atomic<std::uint32_t>& d3d12_scene_frames() noexcept {static std::atomic<std::uint32_t> frames{};return frames;}
 bool d3d12_order_trace() noexcept {
+    // X64ARM_TRACE_D3D12_ORDER=1：不限幀數，全程記錄各佇列的提交、Wait 與 Signal。
+    static const bool always=[] {const auto* value=std::getenv("X64ARM_TRACE_D3D12_ORDER");return value && std::string_view(value)=="1";}();
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_TRACE_D3D12_READBACK");return value && std::string_view(value)=="2";}();
-    if(!enabled)return false;const auto n=d3d12_scene_frames().load(std::memory_order_relaxed);return n>=200 && n<320;
+    if(always)return true;if(!enabled)return false;const auto n=d3d12_scene_frames().load(std::memory_order_relaxed);return n>=200 && n<320;
 }
 // 診斷：X64ARM_TRACE_D3D12_PASS_STATS=<目錄> 在第 X64ARM_TRACE_D3D12_PASS_STATS_FRAME 次呈現（預設 600）之後的那一幀，
 // 每段 render target（RT0 為 960×540 以上的 2D 紋理）在第一次繪製前與換目標前各讀回一次，列出相異字數、管線與著色器鍵，
@@ -1248,6 +1343,11 @@ void d3d12_complete_fence(D3D12State::Fence& fence,RuntimeState& runtime,D3D12Su
     if(auto* trace=d3d12_fence_wait_trace();trace && std::any_of(fence.events.begin(),fence.events.end(),[&](const auto& item){return item.first<=value;})){
         static std::mutex mutex;const std::lock_guard trace_lock(mutex);std::fprintf(trace,"C %.6f %llx %llu\n",d3d12_trace_seconds(),static_cast<unsigned long long>(object),static_cast<unsigned long long>(value));std::fflush(trace);}
     std::erase_if(fence.events,[&](const auto& item){if(item.first>value)return false;fence.delivery.deliver(runtime.wait_objects,item.second);return true;});
+    std::erase_if(fence.groups,[&](const auto& item){
+        auto& group=*item.second;if(!group.remaining)return true; // ANY 已由其他 fence 達成
+        if(item.first>value)return false;
+        if(!--group.remaining)fence.delivery.deliver(runtime.wait_objects,group.event);
+        return true;});
 }
 }
 // fence 達到 value：設定完成值並觸發已達門檻的事件。
@@ -1267,6 +1367,7 @@ bool d3d12_fence_events_any(const D3D12State& state,const std::function<bool(std
     for(const auto& [object,fence]:state.fences){
         (void)object;if(!fence)continue;
         for(const auto& [value,event]:fence->events){(void)value;if(match(event))return true;}
+        for(const auto& [value,group]:fence->groups){(void)value;if(group->remaining && match(group->event))return true;}
     }
     return false;
 }
@@ -1314,6 +1415,15 @@ void WindowsServices::poll_gpu_signals(GuestMemory& memory,bool try_only,bool st
 }
 // 有待完成的 GPU 通知時沿用 X64ARM_GPU_SIGNAL_POLL_US（預設 250 µs）。非同步 Signal 尚在佇列時也要設定期限，
 // 否則其他 worker 持續運算期間，停駐的等待者可能只靠自己的逾時才被喚醒。
+// 診斷：X64ARM_METAL_ALTERNATE=gpu_poll:<幀數> 時同輪交替。
+static bool gpu_signal_alternating() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_ALTERNATE");return text && std::strstr(text,"gpu_");}();return value;}
+// X64ARM_GPU_SIGNAL_IDLE_POLL=0：閒置的協調者不設 GPU 通知期限，改由每個 Signal 推進共用喚醒（對照用）。
+// 關閉 X64ARM_D3D12_PENDING_FENCE_POLL 時，尚在佇列中的 Signal 沒有期限，同樣維持通知。
+bool WindowsServices::gpu_signal_idle_poll() noexcept {
+    static const bool enabled=[] {const auto off=[](const char* name){const auto* value=std::getenv(name);return value && std::string_view(value)=="0";};
+        return !off("X64ARM_GPU_SIGNAL_IDLE_POLL") && !off("X64ARM_D3D12_PENDING_FENCE_POLL");}();
+    return gpu_signal_alternating()?graphics_alternate("gpu_poll",enabled):enabled;
+}
 std::uint64_t WindowsServices::gpu_signal_wakeup_ns() const {
     static const std::uint64_t interval=[] {const auto* value=std::getenv("X64ARM_GPU_SIGNAL_POLL_US");
         return value?std::max<std::uint64_t>(50,std::strtoull(value,nullptr,10))*1000:250000;}();
@@ -1329,6 +1439,16 @@ bool d3d12_trace_latency(){static const bool value=std::getenv("X64ARM_TRACE_DXG
 // 預設關閉（待 FPS 對照）：未開啟時只限制提交執行緒尚未編碼的 Present、等待物件在排入時就釋放。
 // 2026-11-20 死亡擱淺：開啟後載入崩潰仍為 2／4，不是該崩潰的修正。
 bool d3d12_frame_latency_gpu(){static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D12_FRAME_LATENCY_GPU");return text && std::string_view(text)=="1";}();return value;}
+// 接受的最高特性等級：預設 12_1，與各項能力的回報一致。X64ARM_D3D12_FEATURE_LEVEL=<十六進位等級> 可放寬（由 cli/program_compatibility.hpp
+// 對「以 12_2 建立裝置失敗就不啟動、但不使用其中未支援能力」的程式設定，也可手動指定來觀察其他程式）；只影響等級本身，
+// 光線追蹤、VRS、sampler feedback 等選用能力仍照實回報。
+std::uint32_t d3d12_maximum_feature_level(){
+    static const std::uint32_t value=[] {
+        const auto* text=std::getenv("X64ARM_D3D12_FEATURE_LEVEL");
+        return std::max<std::uint32_t>(0xc100,text?static_cast<std::uint32_t>(std::strtoul(text,nullptr,16)):0U);
+    }();
+    return value;
+}
 bool d3d12_async_submit_enabled(){static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D12_ASYNC_SUBMIT");return !text || std::string_view(text)!="0";}();return value;}
 const WindowsServiceDescriptor d3d12_execute_method{"internal-d3d12","Queue.ExecuteCommandLists",4};
 const WindowsServiceDescriptor d3d12_signal_method{"internal-d3d12","Queue.Signal",3};
@@ -1429,10 +1549,26 @@ bool d3d12_region_tiles(const D3D12TileLayout& l,std::span<const std::uint8_t> c
 // D3D12 上傳與描述元鏡像直接寫入共享記憶體（X64ARM_D3D12_DIRECT_UPLOAD=0 恢復排在命令流中的 staging 複製）。
 bool d3d12_direct_uploads(){static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D12_DIRECT_UPLOAD");return !text || std::string_view(text)!="0";}();return value;}
 // 需要先前提交已重播完成的方法：呈現與交換鏈緩衝變動、裝置與佇列最後釋放。
+// 複製佇列的上傳走獨立通道（X64ARM_D3D12_UPLOAD_LANE=0 關閉，恢復與繪圖共用同一個佇列）。需要非同步提交；同步提交模式不使用。
+bool d3d12_upload_lane_enabled(){
+    static const bool enabled=[] {const auto on=[](const char* name){const auto* value=std::getenv(name);return value && std::string_view(value)=="1";};
+        const auto off=[](const char* name){const auto* value=std::getenv(name);return value && std::string_view(value)=="0";};
+        return !off("X64ARM_D3D12_UPLOAD_LANE") && !off("X64ARM_D3D12_ASYNC_SUBMIT") && !on("X64ARM_D3D12_SYNC_SUBMIT");}();
+    return enabled;
+}
 bool d3d12_wait_submitted(){
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D12_WAIT_SUBMITTED");return !value || std::string_view(value)!="0";}();
     return enabled;
 }
+// CreatePipelineState 子物件的內層結構大小、對齊與在 656 bytes 圖形描述中的位移（依 d3d12.h 的 x64 版面；special 表示需轉換的子物件）。
+constexpr std::uint16_t pipeline_stream_special=0xffff,pipeline_stream_invalid=0xfffe;
+struct PipelineSubobject {std::uint16_t size,align,offset;};
+constexpr std::array<PipelineSubobject,30> pipeline_stream_layout{{
+    {8,8,0},{16,8,8},{16,8,24},{16,8,40},{16,8,56},{16,8,72},{16,8,pipeline_stream_special},  // ROOT_SIGNATURE、VS、PS、DS、HS、GS、CS
+    {32,8,88},{328,4,120},{4,4,448},{44,4,452},{52,4,496},{16,8,552},          // STREAM_OUTPUT、BLEND、SAMPLE_MASK、RASTERIZER、DEPTH_STENCIL、INPUT_LAYOUT
+    {4,4,568},{4,4,572},{36,4,pipeline_stream_special},{4,4,612},{8,4,616},{4,4,624},          // IB_STRIP_CUT_VALUE、PRIMITIVE_TOPOLOGY、RENDER_TARGET_FORMATS、DEPTH_STENCIL_FORMAT、SAMPLE_DESC、NODE_MASK
+    {16,8,632},{4,4,648},{56,4,pipeline_stream_special},{24,8,pipeline_stream_special},{0,0,pipeline_stream_invalid},       // CACHED_PSO、FLAGS、DEPTH_STENCIL1、VIEW_INSTANCING、（23 未定義）
+    {16,8,pipeline_stream_special},{16,8,pipeline_stream_special},{60,4,pipeline_stream_special},{44,4,pipeline_stream_special},{40,4,pipeline_stream_special},{16,8,pipeline_stream_special}}}; // AS、MS、DEPTH_STENCIL2、RASTERIZER1、RASTERIZER2、SERIALIZED_ROOT_SIGNATURE
 bool d3d12_drains(std::string_view symbol){
     return symbol=="Swap.ResizeBuffers" || symbol=="Swap.ResizeBuffers1" ||
         symbol=="Swap.SetFullscreenState" || symbol=="Swap.Release" || symbol=="Device.Release" || symbol=="Queue.Release";
@@ -1451,6 +1587,7 @@ std::uint64_t d3d12_enqueue(D3D12Submitter& submitter,D3D12Submitter::Job job,bo
             D3D12Submitter::stall("guest_queue_limit",start);
         }
         ticket=job.ticket=submitter.queued+1;
+        if(gpu_timeline())job.enqueued=gpu_timeline_now();
         if(!job.queue)job.queue=job.arguments[0];
         submitter.jobs.push_back(std::move(job));
         ++submitter.queued;
@@ -1471,7 +1608,8 @@ void d3d12_wait_ticket(D3D12Submitter& submitter,std::uint64_t ticket){
 void WindowsServices::d3d12_start_submitter(GuestMemory& memory){
     // 診斷關閉非同步重播時，未來的 GPU 等待仍須非同步，呼叫端才能繼續提交生產工作。
     if(d3d12_submitter_)return;
-    auto submitter=std::make_shared<D3D12Submitter>();submitter->notify=mapping_wake();
+    auto submitter=std::make_shared<D3D12Submitter>();
+    submitter->notify=mapping_wake();if(runtime_.host_clock)submitter->local_wake=gpu_signal_wake_;
     struct Start {WindowsServices* self;GuestMemory* memory;D3D12Submitter* submitter;};
     auto start=std::make_unique<Start>(Start{this,&memory,submitter.get()});
     // 重播含大型區域狀態（繪製狀態、根參數、資源快取）並深入 Metal：給 16 MiB 堆疊。
@@ -1505,6 +1643,7 @@ void WindowsServices::d3d12_submit_loop(GuestMemory& memory,D3D12Submitter& subm
         detail::AutoreleaseScope release_pool;
         const bool signal=job.method==&d3d12_signal_method,present=job.method==&d3d12_present_method;
         const auto started=(trace || D3D12Submitter::stall_us())?D3D12Submitter::now_ns():0;const auto waited=graphics_wait_ns();
+        const auto replay_from=gpu_timeline()?gpu_timeline_now():0.0;
         if(trace){
             (signal?stats.signals:present?stats.presents:stats.executes).fetch_add(1,std::memory_order_relaxed);
             stats.lists.fetch_add(job.programs.size(),std::memory_order_relaxed);
@@ -1515,13 +1654,17 @@ void WindowsServices::d3d12_submit_loop(GuestMemory& memory,D3D12Submitter& subm
             if(delay_us && !signal && !present)std::this_thread::sleep_for(std::chrono::microseconds(delay_us));}
         // 圖形鎖由 invoke_d3d12 入口取得（不在此外層持有），重播才能在命令清單之間讓給等待者。
         d3d12_submit_context()=&job;
-        try{if(!job.dependency)(void)invoke_d3d12(idle,memory,*job.method);}
+        // 相依就緒的 Queue.Wait 通常不必再做事（提交順序已滿足）；牽涉獨立上傳通道時才重播，見 Queue.Wait。
+        const bool lane_wait=job.dependency && job.fence && (job.copy_queue || job.fence->upload_lane.load(std::memory_order_acquire));
+        try{if(!job.dependency || lane_wait)(void)invoke_d3d12(idle,memory,*job.method);}
         catch(const std::exception& error){
             if(d3d12_){const std::lock_guard lock(d3d12_->notes_mutex);d3d12_->worker_notes.push_back(std::string("d3d12_note=提交執行緒失敗：")+error.what());}
         }
         d3d12_submit_context()=nullptr;
         if(signal)submitter.pending_signals.fetch_sub(1,std::memory_order_release);
         D3D12Submitter::stall(signal?"submit_signal":present?"submit_present":"submit_execute",started);
+        if(gpu_timeline())std::fprintf(gpu_timeline(),"J %llx %.6f %.6f %.6f %s %zu %.3f\n",static_cast<unsigned long long>(job.queue),job.enqueued,replay_from,gpu_timeline_now(),
+            job.dependency?"wait":signal?"signal":present?"present":job.tiles?"tiles":"execute",job.programs.size(),static_cast<double>(graphics_wait_ns()-waited)*1e-6);
         job.programs.clear();
         // 客體 Reset 交出的快照在此釋放（鎖外解構），不佔客體執行緒的時間。
         if(d3d12_){
@@ -1591,6 +1734,11 @@ void WindowsServices::d3d12_submit_loop(GuestMemory& memory,D3D12Submitter& subm
                     const double vs=us(stats.draw_vs),ps=us(stats.draw_ps),setup=us(stats.draw_setup),fill=us(stats.draw_fill),post=us(stats.draw_post),wait=us(stats.draw_fill_wait);
                     std::fprintf(stderr,"d3d12_submit_draw 每次繪製µs：VS綁定=%.2f PS綁定=%.2f 其他=%.2f 池複製=%.2f 等池格=%.2f 排入=%.2f 不含等待合計=%.2f\n",vs,ps,setup,fill,wait,post,vs+ps+setup+fill+post);
                 }
+                std::fprintf(stderr,"d3d12_submit_mirror 直寫=%llu 更新=%llu次 項目=%llu 時間=%.1f%%\n",static_cast<unsigned long long>(stats.mirror_direct.exchange(0)),static_cast<unsigned long long>(stats.mirror_calls.exchange(0)),
+                    static_cast<unsigned long long>(stats.mirror_items.exchange(0)),static_cast<double>(stats.mirror.exchange(0))*100.0/static_cast<double>(finished-report_at));
+                std::fprintf(stderr,"d3d12_submit_mirror 其餘項目：常數=%llu 空=%llu 未發布=%llu 資源會更換=%llu 有在途更新=%llu\n",static_cast<unsigned long long>(stats.mirror_kinds[0].exchange(0)),
+                    static_cast<unsigned long long>(stats.mirror_kinds[1].exchange(0)),static_cast<unsigned long long>(stats.mirror_kinds[2].exchange(0)),
+                    static_cast<unsigned long long>(stats.mirror_kinds[3].exchange(0)),static_cast<unsigned long long>(stats.mirror_kinds[4].exchange(0)));
                 std::fprintf(stderr,"d3d12_submit_work GPU忙碌=%s 編碼同步=%llu次/%.1f%% 繪製=%llu 描述元表逐項=%llu 上傳範圍掃描=%llu UAV清除=%llu次/%.1fMB 緩衝紋理複製=%llu 綁定參數重做=%llu/%llu\n",gpu_text,
                     static_cast<unsigned long long>(sync_waits_delta),static_cast<double>(sync_ns_delta)*100.0/static_cast<double>(finished-report_at),
                     static_cast<unsigned long long>(stats.draws.exchange(0)),
@@ -1618,7 +1766,12 @@ void WindowsServices::d3d12_submit_loop(GuestMemory& memory,D3D12Submitter& subm
         }
         submitter.idle.notify_all();
         // 新登記的完成通知：喚醒閒置等待中的協調者，讓等 fence 事件的客體不必等到下一個計時器。
-        if(signal && submitter.notify)submitter.notify->notify();
+        // 只在協調者正閒置等待時推進共用喚醒（見 GpuSignalWake）；X64ARM_GPU_SIGNAL_IDLE_POLL=0 恢復每個 Signal 都推進。
+        if(signal && submitter.notify){
+            const bool waiting=!submitter.local_wake || submitter.local_wake->raise();
+            const bool quiet=gpu_signal_alternating()?graphics_alternate("gpu_quiet",gpu_signal_idle_poll()):gpu_signal_idle_poll();
+            if(waiting || !quiet)submitter.notify->notify();
+        }
     }
 }
 void WindowsServices::d3d12_drain(){
@@ -1656,6 +1809,77 @@ bool WindowsServices::d3d12_worker_reference(GuestState& state,GuestMemory& memo
 // query 相同（不建立物件、不碰後端）。FH6 遊玩中工作執行緒每秒約 120 次 DescriptorHeap.GetDevice，原本每次全停（每次約 330 µs，
 // 6 vCPU 下佔牆鐘近 4%）。指標為空、介面不符、輸出頁需私有化或物件不在表內時交回協調者，此時尚未改動任何狀態。
 // 交換鏈的 GetDevice 回傳的是建立它的命令佇列，由協調者本地路徑處理。
+bool WindowsServices::d3d12_worker_pipeline(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service,
+                                           std::shared_lock<detail::ParallelMappingLock>& mapping){
+    if(x86_ || !d3d12_)return false;
+    const WindowsCall arg(state,memory,service);
+    const auto self=arg(0);auto description=arg(1);auto symbol=service.symbol;
+    const auto found=d3d12_->objects.find(self);if(found==d3d12_->objects.end())return false;
+    auto device=self;
+    if(symbol.starts_with("PipelineLibrary.")){
+        const auto library=d3d12_->libraries.find(self);
+        if(library==d3d12_->libraries.end() || !arg(1) || !arg(2))return false;
+        const auto name=read_utf16(memory,GuestAddress{arg(1)},32768);
+        if(symbol=="PipelineLibrary.StorePipeline"){
+            // 與完整路徑相同：名稱不可重複，庫持有 PSO 參照。不合法的 PSO 由完整路徑回報。
+            const auto pipeline=d3d12_->objects.find(arg(2));
+            if(pipeline==d3d12_->objects.end() || pipeline->second.kind!=Kind::Pipeline ||
+               detail::guest_reference::count(memory,arg(2)+X64ARM_D3D12_OBJECT_REFERENCES)==UINT32_MAX)return false;
+            const std::lock_guard lock(d3d12_->library_mutex);
+            const auto [slot,added]=library->second.try_emplace(name,arg(2));
+            if(added)try{(void)d3d12_adjust_references(memory,arg(2),true);}catch(...){library->second.erase(slot);throw;}
+            arg.return_to(state,added?0U:0x80070057U);return true;
+        }
+        const auto out=arg(4);bool known=false;
+        {const std::lock_guard lock(d3d12_->library_mutex);known=library->second.contains(name);}
+        if(!known){
+            // 找不到名稱（程式接著自行建立管線）：清空輸出並回 E_INVALIDARG，與完整路徑相同。
+            if(out){if(memory.native_private_span(GuestAddress{out},8,2).empty())return false;memory.store(GuestAddress{out},64,0);}
+            arg.return_to(state,0x80070057U);return true;
+        }
+        device=found->second.device;description=arg(2);
+        symbol=symbol=="PipelineLibrary.LoadGraphicsPipeline"?"Device.CreateGraphicsPipelineState":
+            symbol=="PipelineLibrary.LoadComputePipeline"?"Device.CreateComputePipelineState":"Device.CreatePipelineState";
+    }
+    const auto owner=d3d12_->devices.find(device);if(owner==d3d12_->devices.end() || !owner->second.native || !description)return false;
+    const auto quad=[&](std::uint64_t at){return static_cast<std::uint64_t>(memory.load(GuestAddress{at},64));};
+    pipeline_shader_prepare::Items items;
+    const auto add=[&](std::uint32_t stage,std::uint64_t at){
+        const auto address=quad(at),size=quad(at+8);if(!address || !size)return true;
+        if(size>16U*1024U*1024U)return false;
+        pipeline_shader_prepare::Item item;item.stage=stage;item.address=address;item.code.resize(static_cast<std::size_t>(size));
+        memory.read(GuestAddress{address},item.code);items.push_back(std::move(item));return true;
+    };
+    if(symbol=="Device.CreateComputePipelineState"){if(!add(5,description+8))return false;}
+    else if(symbol=="Device.CreateGraphicsPipelineState"){
+        for(const auto& [stage,offset]:{std::pair{0U,8U},std::pair{1U,24U},std::pair{4U,40U},std::pair{3U,56U},std::pair{2U,72U}})if(!add(stage,description+offset))return false;
+    }else{
+        const auto size=quad(description),stream=quad(description+8);
+        if(!stream || !size || size>(UINT64_C(1)<<20))return false;
+        // 只取著色器子物件；內容驗證與錯誤回報留給建立流程。
+        for(std::uint64_t at=0;at+4<=size;){
+            const auto type=static_cast<std::uint32_t>(memory.load(GuestAddress{stream+at},32));
+            if(type>=pipeline_stream_layout.size() || pipeline_stream_layout[type].offset==pipeline_stream_invalid)return false;
+            const auto& sub=pipeline_stream_layout[type];const auto inner=(at+4+sub.align-1U)&~std::uint64_t{sub.align-1U};
+            if(inner+sub.size>size)return false;
+            // VS、PS、DS、HS、GS、CS 與 AS、MS。
+            const auto stage=type==1?0U:type==2?1U:type==3?4U:type==4?3U:type==5?2U:type==6?5U:type==24?8U:type==25?7U:UINT32_MAX;
+            if(stage!=UINT32_MAX && !add(stage,stream+inner))return false;
+            at=(inner+sub.size+7U)&~UINT64_C(7);
+        }
+    }
+    if(items.empty())return false;
+    const auto native=owner->second.native;const auto teb=state.gs_base;
+    // 以下不碰客體與服務狀態：放開映射鎖，取回期間不擋住其他執行緒的服務。
+    mapping.unlock();
+    const detail::AutoreleaseScope release_pool;
+    std::vector<NativeGraphics::GraphicsShaderRequest> requests;requests.reserve(items.size());
+    for(const auto& item:items)requests.push_back({item.stage,item.code});
+    auto shaders=native->graphics_shaders_prepared(requests);if(shaders.size()!=items.size())return false;
+    for(std::size_t i=0;i<items.size();++i)items[i].shader=std::move(shaders[i]);
+    pipeline_shader_prepare::put(this,teb,std::move(items));
+    return false;
+}
 bool WindowsServices::d3d12_worker_get_device(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     if(x86_ || !d3d12_)return false;
     const WindowsCall arg(state,memory,service);
@@ -1886,6 +2110,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
     const auto load=[&](std::uint64_t at,unsigned bits){return guest.load(GuestAddress{at},static_cast<std::uint8_t>(bits));};
     const auto store=[&](std::uint64_t at,unsigned bits,std::uint64_t value){guest.store(GuestAddress{at},static_cast<std::uint8_t>(bits),value);};
     const auto bytes=[&](std::uint64_t at,std::size_t size){std::vector<std::uint8_t> out(size);if(size)guest.read(GuestAddress{at},out);return out;};
+    // 停駐呼叫執行緒直到內部事件設定：沿用一般物件等待與內部 handle 回收，不阻塞協調者或其他 vCPU。
+    const auto park_on_event=[&](std::uint64_t handle){
+        threads_.retained_wait_handles.push_back(handle);
+        auto& thread=threads_.items.at(threads_.current);thread.wait={};thread.wait.kind=ThreadWaitKind::Objects;
+        thread.wait.handles={handle};thread.wait.deadline=UINT64_MAX;thread.wait.order=++object_wait_order_;thread.status=ThreadStatus::Waiting;
+        if(graphics_guard.owns_lock())graphics_guard.unlock();
+        schedule(state,memory);
+    };
     const auto note=[&](std::string text){if(d3d12_worker_context()){const std::lock_guard lock(bridge.notes_mutex);bridge.worker_notes.push_back(std::move(text));}else runtime_.module_events.push_back(std::move(text));};
     if(!d3d12_worker_context()){const std::lock_guard lock(bridge.notes_mutex);runtime_.module_events.merge(bridge.worker_notes);bridge.worker_notes.clear();}
     const auto report=[&](std::string_view name){if([&]{const std::lock_guard lock(bridge.notes_mutex);return bridge.reported.insert(std::string(name)).second;}()){note("d3d12_note=尚未支援 "+std::string(name));trace("[d3d12] 尚未支援 %.*s\n",static_cast<int>(name.size()),name.data());}};
@@ -1945,6 +2177,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             }
             const auto provider=kind==Kind::SwapChain?u"dxgi.dll":u"d3d12.dll";std::vector<std::uint64_t> created;
             const auto module=load_module(memory,provider,0,created,{},&state);
+            // 交換鏈、佇列與裝置的方法由所屬 DLL 提供入口，供覆蓋層一類的函式攔截使用；命令清單等高頻介面維持原入口。
+            if(kind==Kind::SwapChain)publish_method_entries(state,memory,"dxgi.dll",entries);
+            else if(kind==Kind::Queue || kind==Kind::Device)publish_method_entries(state,memory,"d3d12.dll",entries);
             entries.insert(entries.begin(),release_service); // 虛擬表前一格：客體 Release 常式的最後一次釋放入口。
             std::vector<std::uint8_t> data(entries.size()*8);
             for(std::size_t i=0;i<entries.size();++i)for(unsigned n=0;n<8;++n)data[i*8+n]=static_cast<std::uint8_t>(entries[i]>>(n*8));
@@ -2038,10 +2273,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
     if(symbol=="D3D12CreateDevice"){
         // 1_0_GENERIC（0x100）／1_0_CORE（0x1000）為計算專用層級，完整裝置亦滿足。
         const auto level=u32(1);
-        // 診斷（預設關閉）：X64ARM_D3D12_PROBE_FEATURE_LEVEL=<十六進位等級> 暫時放寬最高特性等級（著色器模型已預設 6.6），用來觀察要求 12_2 的程式
-        // 實際用到哪些能力。網格著色器依裝置能力回報，光線追蹤、VRS、sampler feedback 仍回報 tier 0。
-        static const std::uint32_t probe_level=[] {const auto* value=std::getenv("X64ARM_D3D12_PROBE_FEATURE_LEVEL");return value?static_cast<std::uint32_t>(std::strtoul(value,nullptr,16)):0U;}();
-        const std::uint32_t max_level=std::max<std::uint32_t>(0xc100,probe_level);
+        const std::uint32_t max_level=d3d12_maximum_feature_level();
         if(level!=0x100 && level!=0x1000 && (level<0xb000 || level>max_level)){
             if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS"))std::fprintf(stderr,"[d3d12] D3D12CreateDevice 要求的最低特性等級 0x%x 超出支援\n",level);
             return finish(level>max_level?unsupported:invalid);
@@ -2194,7 +2426,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                 const auto object=create(Kind::Resource,swap.device);next.push_back(object);
                 publish_description(object,r);bridge.resources[object]=std::move(r);
             }
-            if(gui_.windows.contains(swap.window))swap.native->drawable(native_gui_?native_gui_->graphics_view(swap.window):nullptr,width,height);
+            if(gui_.windows.contains(swap.window))swap.native->drawable(native_gui_?claim_graphics_view(swap.window):nullptr,width,height);
         }catch(...){
             release_swap_buffers(next);throw;
         }
@@ -3031,7 +3263,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
         if(member=="GetAdapterLuid"){if(arg(1))store(arg(1),64,display_identity::adapter_luid);return finish(arg(1));}
         if(member=="CheckFeatureSupport"){
             const auto feature=u32(1);const auto data=arg(2);const auto size=u32(3);if(!data)return finish(invalid);
-            static const bool trace_features=std::getenv("X64ARM_D3D12_PROBE_FEATURE_LEVEL")!=nullptr && std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS")!=nullptr;
+            static const bool trace_features=std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS")!=nullptr;
             if(trace_features)std::fprintf(stderr,"[d3d12] CheckFeatureSupport(%u, size %u)\n",feature,size);
             const auto zero=[&](std::uint32_t expected){if(size!=expected)return false;memory.fill(GuestAddress{data},0,expected);return true;};
             switch(feature){
@@ -3045,11 +3277,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                 // 由 vkd3d 轉成 Metal 的 sparse_sample／sparse_read／sparse_gather 與 min_lod_clamp，MIN／MAX 縮減取樣器由著色器模擬。
                 // +52 VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation：頂點／domain 著色器直接輸出
                 // SV_RenderTargetArrayIndex／SV_ViewportArrayIndex（SPIR-V ShaderViewportIndexLayerEXT → Metal render_target_array_index）。
-                if(!zero(60))return finish(invalid);store(data+12,32,native.graphics_tiled_supported()?2:0);store(data+16,32,tier3?3:2);store(data+36,32,40);store(data+52,32,1);store(data+56,32,1);return finish(ok);}
+                if(!zero(60))return finish(invalid);store(data+12,32,native.graphics_tiled_supported()?2:0);store(data+16,32,tier3?3:2);
+                // TypedUAVLoadAdditionalFormats（+24）：逐格式的結果見 FORMAT_SUPPORT 的 UAV_TYPED_LOAD。
+                // PSSpecifiedStencilRefSupported（+20）：SV_StencilRef 輸出對應 Metal 的 [[stencil]]。
+                store(data+20,32,native.graphics_stencil_ref_supported()?1:0);store(data+24,32,native.graphics_typed_uav_load_supported()?1:0);
+                store(data+28,32,native.graphics_rasterizer_ordered_supported()?1:0); // ROVsSupported：Metal 的 raster_order_group。
+                store(data+36,32,40);store(data+52,32,1);store(data+56,32,1);return finish(ok);}
             case 1:if(!zero(16))return finish(invalid);store(data+4,32,1);store(data+8,32,1);store(data+12,32,1);return finish(ok); // ARCHITECTURE：TBDR、UMA、cache coherent。
             case 2:{if(size!=24)return finish(invalid);const auto count=load(data,32),list=load(data+8,64);std::uint32_t best=0;
-                static const std::uint32_t probe_level=[] {const auto* value=std::getenv("X64ARM_D3D12_PROBE_FEATURE_LEVEL");return value?static_cast<std::uint32_t>(std::strtoul(value,nullptr,16)):0U;}();
-                for(std::uint64_t i=0;i<count;++i){const auto level=static_cast<std::uint32_t>(load(list+i*4,32));if(level<=std::max<std::uint32_t>(0xc100,probe_level))best=std::max(best,level);}store(data+16,32,best);return finish(best?ok:unsupported);}
+                for(std::uint64_t i=0;i<count;++i){const auto level=static_cast<std::uint32_t>(load(list+i*4,32));if(level<=d3d12_maximum_feature_level())best=std::max(best,level);}store(data+16,32,best);return finish(best?ok:unsupported);}
             case 3:{
                 // FORMAT_SUPPORT：與 D3D11 共用同一份格式能力（依後端實際能力，不支援的格式回報 0，不擲出例外）。
                 if(size!=12)return finish(invalid);const auto support=detail::d3d12_format_support(native,static_cast<std::uint32_t>(load(data,32)));
@@ -3124,11 +3360,62 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             default:report("CheckFeatureSupport("+std::to_string(feature)+")");return finish(invalid);
             }
         }
-        if(member=="CreateCommandQueue"){
+        if(member=="CreateCommandQueue" || member=="CreateCommandQueue1"){
+            // CreateCommandQueue1 多一個 CreatorID（工具用的建立者識別，不影響佇列行為），介面 ID 與輸出順延一格。
+            const unsigned shift=member=="CreateCommandQueue1"?1:0;const auto out=arg(3+shift);
             if(!arg(1))return finish(invalid);const auto type=static_cast<std::uint32_t>(load(arg(1),32));if(type>3 && type!=7)return finish(invalid);
-            if(!arg(3))return finish(false_ok);
-            const auto queue=create(Kind::Queue,self);bridge.queues[queue]=type;return finish(give(queue,arg(2),arg(3)));
+            if(!out)return finish(false_ok);
+            const auto queue=create(Kind::Queue,self);bridge.queues[queue]=type;return finish(give(queue,arg(2+shift),out));
         }
+        if(member=="SetEventOnMultipleFenceCompletion"){
+            // (fences, values, count, flags, event)：flags 0＝全部達成、1＝任一達成；事件為 NULL 時停駐呼叫執行緒直到達成。
+            const auto count=u32(3),flags=u32(4);if(!count || count>65536 || !arg(1) || !arg(2) || flags>1)return finish(invalid);
+            poll_gpu_signals(memory,d3d12_unlocked_call());
+            std::vector<std::pair<std::uint64_t,D3D12State::Fence*>> pending;
+            for(std::uint32_t i=0;i<count;++i){
+                const auto item=bridge.fences.find(load(arg(1)+std::uint64_t{i}*8,64));if(item==bridge.fences.end())return finish(invalid);
+                const auto value=load(arg(2)+std::uint64_t{i}*8,64);
+                if(item->second->value.load(std::memory_order_acquire)<value)pending.emplace_back(value,item->second.get());
+            }
+            const bool reached=flags?pending.size()<count:pending.empty();auto handle=arg(5);
+            if(handle){
+                const auto event=runtime_.wait_objects.find(handle);
+                if(event==runtime_.wait_objects.end() || event->second.kind!=WaitObject::Kind::Event)return finish(invalid);
+                if(!(event->second.access&2U))return finish(0x80070005U);
+                if(reached){event->second.set_signal(true);return finish(ok);}
+            }else{
+                if(reached)return finish(ok);
+                if(runtime_.wait_objects.size()>=process_handle_limit)return finish(no_memory);
+                handle=runtime_.allocate_wait_handle();WaitObject event;event.kind=WaitObject::Kind::Event;event.maximum=1;runtime_.wait_objects.emplace(handle,std::move(event));
+            }
+            const auto group=std::make_shared<D3D12State::FenceGroup>();group->event=handle;group->remaining=flags?1U:static_cast<std::uint32_t>(pending.size());
+            for(const auto& [value,fence]:pending)fence->groups.emplace_back(value,group);
+            if(arg(5))return finish(ok);
+            park_on_event(handle);return std::nullopt;
+        }
+        // 後端沒有背景著色器最佳化或剖析：任何模式都接受，沒有待完成的量測，事件立即設定。
+        if(member=="SetBackgroundProcessingMode"){
+            if(u32(1)>3 || u32(2)>3)return finish(invalid);
+            if(arg(3)){
+                const auto event=runtime_.wait_objects.find(arg(3));
+                if(event==runtime_.wait_objects.end() || event->second.kind!=WaitObject::Kind::Event)return finish(invalid);
+                event->second.set_signal(true);
+            }
+            if(arg(4))store(arg(4),32,0);
+            return finish(ok);
+        }
+        // GetCustomHeapProperties：(回傳指標, 節點遮罩, 類型)。統一記憶體且快取一致：只有 L0；DEFAULT 對 CPU 不可見，UPLOAD／READBACK 為回寫。
+        if(member=="GetCustomHeapProperties"){
+            const auto type=u32(3);const auto node=u32(2)?u32(2):1U;if(!arg(1))return finish(0);
+            store(arg(1),32,4);store(arg(1)+4,32,type==2 || type==3?3:1);store(arg(1)+8,32,1);store(arg(1)+12,32,node);store(arg(1)+16,32,node);return finish(arg(1));
+        }
+        // 裝置不提供中繼命令（列舉 0 項）：任何 CommandId 都是無效參數。
+        if(member=="EnumerateMetaCommands"){if(!arg(1))return finish(invalid);store(arg(1),32,0);return finish(ok);}
+        if(member=="EnumerateMetaCommandParameters")return finish(invalid);
+        if(member=="CreateMetaCommand"){if(arg(6))store(arg(6),64,0);return finish(invalid);}
+        // 光線追蹤不支援（OPTIONS5 的 tier 0）：序列化加速結構一律回 UNSUPPORTED_TYPE；預建資訊填 0，與原生在不支援時相同。
+        if(member=="CheckDriverMatchingIdentifier")return finish(1);
+        if(member=="GetRaytracingAccelerationStructurePrebuildInfo"){if(arg(2))for(unsigned i=0;i<3;++i)store(arg(2)+i*8ULL,64,0);return finish(0);}
         if(member=="CreateCommandAllocator"){if(!arg(3))return finish(false_ok);return finish(give(create(Kind::Allocator,self),arg(2),arg(3)));}
         if(member=="CreateCommandList" || member=="CreateCommandList1"){
             const bool closed=member=="CreateCommandList1";const auto out=arg(closed?5:6),riid=arg(closed?4:5);
@@ -3219,7 +3506,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             }
             if(!heap.visible && d3d12_descriptor_source_cache())heap.source_generations.resize(heap.count);
             if(heap.visible && (heap.type==0 || heap.type==1)){
-                heap.dirty.assign(heap.count,1);heap.dirty_chunks.assign((heap.count+63U)/64U,~std::uint64_t{0});
+                if(heap.type==0 && d3d12_mirror_direct())heap.direct=std::make_shared<D3D12State::MirrorBytes>();
+                heap.dirty.assign(heap.count,D3D12State::SlotStates::pending);heap.dirty_chunks.assign((heap.count+63U)/64U,~std::uint64_t{0});
                 if(heap.count%64U)heap.dirty_chunks.back()=(std::uint64_t{1}<<(heap.count%64U))-1U;
                 heap.dirty_summary.assign((heap.dirty_chunks.size()+63U)/64U,~std::uint64_t{0});
                 if(heap.dirty_chunks.size()%64U)heap.dirty_summary.back()=(std::uint64_t{1}<<(heap.dirty_chunks.size()%64U))-1U;
@@ -3291,13 +3579,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
         // 讓呼叫的客體執行緒等待（ShaderRetry），翻譯完成後整個建立呼叫重新執行並命中快取。原本在協調者完整路徑、持圖形鎖同步翻譯，
         // 新區域一次建立數百個 PSO 時所有 D3D12 服務與繪圖提交都停住（巫師三第一次進諾維格瑞 12～35 秒凍結）。
         // 等待條件與 D3D11 相同（常駐 AOT 多 vCPU、非呈現執行緒、非 worker／本地路徑）；{階段, 位址, 長度}。X64ARM_D3D12_SHADER_ASYNC=0 關閉。
+        // 呼叫執行緒已在 worker 上取回的著色器（見 pipeline_shader_prepare.hpp）：不必再預取，建立時核對內容後直接使用。
+        const bool creates_pipeline=member=="CreateGraphicsPipelineState" || member=="CreateComputePipelineState" || member=="CreatePipelineState";
+        const auto prepared=creates_pipeline && call?pipeline_shader_prepare::take(this,state.gs_base):pipeline_shader_prepare::Items{};
+        const auto native_shader=[&](std::uint32_t stage,const std::vector<std::uint8_t>& code){
+            auto shader=pipeline_shader_prepare::find(prepared,stage,code);return shader?shader:native.graphics_shader(stage,code);};
         const auto shaders_pending=[&](std::initializer_list<std::array<std::uint64_t,3>> stages)->bool{
             static const bool enabled=[]{const char* value=std::getenv("X64ARM_D3D12_SHADER_ASYNC");return !value || std::string_view(value)!="0";}();
             if(!enabled || submit_job || !call || d3d12_worker_context() || (!d3d12_local_call_flag() && resident_execution_depth_==0) || runtime_.processor_count<=1 ||
                threads_.items.size()<=1 || graphics_local() || graphics_coordinator_local() || threads_.current==present_thread_)return false;
             std::uint64_t pending=0;
             for(const auto& [stage,code,size]:stages){
-                if(!code || !size || size>16U*1024U*1024U)continue;
+                if(!code || !size || size>16U*1024U*1024U || pipeline_shader_prepare::covers(prepared,stage,code,size))continue;
                 // 預取只是提前翻譯：位元組碼讀不到時略過該階段，由後面的建立流程照原本的順序驗證與回報。
                 //（例：HS／DS 不成對的描述在驗證階段就回 E_INVALIDARG，不會讀取著色器；指標此時可能已指向釋放的記憶體。）
                 std::vector<std::uint8_t> blob;
@@ -3323,7 +3616,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
         // 離散取樣器超出後端每階段 16 個槽位（例：UE5 SM6 的材質取樣器加上 space 1000 的六個靜態取樣器）時，
         // 以根簽章對該階段可見的靜態取樣器在著色器內建成常數取樣器重新轉譯；靜態取樣器不可變，語義相同。其他失敗照常丟出。
         const auto stage_shader=[&](std::uint32_t stage,const std::vector<std::uint8_t>& code,std::uint64_t root)->std::shared_ptr<GraphicsShader>{
-            try{return native.graphics_shader(stage,code);}
+            try{return native_shader(stage,code);}
             catch(const std::invalid_argument& error){
                 if(std::string_view(error.what()).find("取樣器 超出槽位")==std::string_view::npos)throw;
                 const auto signature=bridge.roots.find(root);if(signature==bridge.roots.end())throw;
@@ -3386,13 +3679,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     shader->rasterized_stream=word(116);
                     stream_output::validate(*shader,dxbc::Reflection(bytecode));
                     pipeline.geometry=std::move(shader);
-                }else if(quad(72) && quad(80))pipeline.geometry=native.graphics_shader(2,bytes(quad(72),static_cast<std::size_t>(std::min<std::uint64_t>(quad(80),16U*1024U*1024U))));
+                }else if(quad(72) && quad(80))pipeline.geometry=native_shader(2,bytes(quad(72),static_cast<std::size_t>(std::min<std::uint64_t>(quad(80),16U*1024U*1024U))));
                 // 診斷（預設關閉）：X64ARM_D3D12_TESSELLATION_PSO_PROBE=1 時，HS／DS 轉譯失敗不讓 PSO 建立失敗，只記錄並留下沒有細分階段的管線，
                 // 用來觀察程式在該 PSO 之後還缺什麼。這不是細分支援：使用這條管線的繪製仍會在後端回報錯誤，不可作為預設或驗收依據。
                 static const bool tessellation_probe=[] {const auto* value=std::getenv("X64ARM_D3D12_TESSELLATION_PSO_PROBE");return value && std::string_view(value)=="1";}();
                 try{
-                    if(quad(56) && quad(64))pipeline.hull=native.graphics_shader(3,bytes(quad(56),static_cast<std::size_t>(std::min<std::uint64_t>(quad(64),16U*1024U*1024U))));
-                    if(quad(40) && quad(48))pipeline.domain=native.graphics_shader(4,bytes(quad(40),static_cast<std::size_t>(std::min<std::uint64_t>(quad(48),16U*1024U*1024U))));
+                    if(quad(56) && quad(64))pipeline.hull=native_shader(3,bytes(quad(56),static_cast<std::size_t>(std::min<std::uint64_t>(quad(64),16U*1024U*1024U))));
+                    if(quad(40) && quad(48))pipeline.domain=native_shader(4,bytes(quad(40),static_cast<std::size_t>(std::min<std::uint64_t>(quad(48),16U*1024U*1024U))));
                 }catch(const std::exception& error){
                     if(!tessellation_probe)throw;
                     pipeline.hull.reset();pipeline.domain.reset();
@@ -3456,15 +3749,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     std::fprintf(stderr,"[d3d12] CreatePipelineState 拒絕：%s value=%u size=%llu types=%s detail=%.400s\n",reason,value,static_cast<unsigned long long>(stream_size),parsed_types.c_str(),pipeline_error.c_str());
                 return finish(invalid);
             };
-            // 內層結構大小、對齊與在 656 bytes 圖形描述中的位移（依 d3d12.h 的 x64 版面；kSpecial 表示需轉換的子物件）。
-            constexpr std::uint16_t kSpecial=0xffff,kInvalid=0xfffe;
-            struct Subobject{std::uint16_t size,align,offset;};
-            static constexpr std::array<Subobject,30> layout{{
-                {8,8,0},{16,8,8},{16,8,24},{16,8,40},{16,8,56},{16,8,72},{16,8,kSpecial},  // ROOT_SIGNATURE、VS、PS、DS、HS、GS、CS
-                {32,8,88},{328,4,120},{4,4,448},{44,4,452},{52,4,496},{16,8,552},          // STREAM_OUTPUT、BLEND、SAMPLE_MASK、RASTERIZER、DEPTH_STENCIL、INPUT_LAYOUT
-                {4,4,568},{4,4,572},{36,4,kSpecial},{4,4,612},{8,4,616},{4,4,624},          // IB_STRIP_CUT_VALUE、PRIMITIVE_TOPOLOGY、RENDER_TARGET_FORMATS、DEPTH_STENCIL_FORMAT、SAMPLE_DESC、NODE_MASK
-                {16,8,632},{4,4,648},{56,4,kSpecial},{24,8,kSpecial},{0,0,kInvalid},       // CACHED_PSO、FLAGS、DEPTH_STENCIL1、VIEW_INSTANCING、（23 未定義）
-                {16,8,kSpecial},{16,8,kSpecial},{60,4,kSpecial},{44,4,kSpecial},{40,4,kSpecial},{16,8,kSpecial}}}; // AS、MS、DEPTH_STENCIL2、RASTERIZER1、RASTERIZER2、SERIALIZED_ROOT_SIGNATURE
+            constexpr auto kSpecial=pipeline_stream_special,kInvalid=pipeline_stream_invalid;const auto& layout=pipeline_stream_layout;
             std::vector<std::uint8_t> desc(656,0);
             const auto put32=[&](std::size_t at,std::uint32_t value){std::memcpy(desc.data()+at,&value,4);};
             // D3D12 預設：混合不啟用、寫入全部通道；取樣遮罩全開；實心、背面剔除、深度裁切；深度測試 LESS 並寫入；取樣 1×。
@@ -3602,17 +3887,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             d.depth=dimension==4?std::max(1U,depth_or_layers):1;d.layers=dimension==4?1:std::max(1U,depth_or_layers);d.levels=levels;d.format=format;d.samples=std::max(1U,samples);
             d.bind=((flags&8)?0U:8U)|((flags&1)?0x20U:0U)|((flags&2)?0x40U:0U)|((flags&4)?0x80U:0U);return d;
         };
+        // 後端建立失敗的回覆：GPU 記憶體額度用盡是應用程式可處理的 E_OUTOFMEMORY，其餘為不支援的描述。
+        const auto creation_failed=[&](const std::exception& error)->std::uint32_t{
+            trace("[d3d12] 建立資源失敗：%s\n",error.what());runtime_.module_events.push_back(std::string("d3d12_note=建立資源失敗：")+error.what());
+            return dynamic_cast<const std::bad_alloc*>(&error)?no_memory:invalid;
+        };
         // placed：所屬堆積（零複製時以堆積宿主記憶體的對應範圍建立 GPU 別名；GPU 專用堆積則在 heap_offset 建立共用記憶體的資源）。
         const auto make_resource=[&](std::uint32_t heap_type,std::uint32_t cpu_page,std::uint64_t desc_at,std::uint64_t cpu_base,std::uint64_t cpu_limit,std::uint64_t riid,std::uint64_t out,
-                                     const D3D12State::MemoryHeap* placed=nullptr,std::uint64_t heap_offset=0)->std::uint32_t{
+                                     const D3D12State::MemoryHeap* placed=nullptr,std::uint64_t heap_offset=0,std::uint32_t castable=0,std::uint64_t castable_at=0)->std::uint32_t{
             D3D12State::Resource r;r.heap_type=heap_type;r.cpu_page=heap_type==4?cpu_page:0;guest.read(GuestAddress{desc_at},r.desc);
             if(heap_type==4 && (!cpu_page || cpu_page>3))return invalid;
             const auto word=[&](unsigned at){std::uint32_t value;std::memcpy(&value,r.desc.data()+at,4);return value;};
             r.dimension=word(0);std::memcpy(&r.width,r.desc.data()+16,8);r.height=word(24);r.depth=word(28)&0xffffU;r.levels=word(28)>>16;r.format=word(32);r.samples=word(36);r.flags=word(48);
-            if(r.flags&resource_flag_use_tight_alignment){
-                if(out)store(out,64,0);
-                return invalid;
-            }
+            if(out)store(out,64,0); // 任何失敗都留下空指標。
+            if(r.flags&resource_flag_use_tight_alignment)return invalid;
             trace("[d3d12_resource] heap=%u page=%u dim=%u %llux%ux%u levels=%u fmt=%u samples=%u flags=0x%x placed=%d\n",r.heap_type,r.cpu_page,r.dimension,static_cast<unsigned long long>(r.width),r.height,r.depth,r.levels,r.format,r.samples,r.flags,placed!=nullptr);
             if(r.heap_type<1 || r.heap_type>4 || r.dimension<1 || r.dimension>4 || !r.width)return invalid;
             if(r.dimension==1){r.height=1;r.depth=1;r.levels=1;r.samples=1;if(r.width>(UINT64_C(1)<<31))return no_memory;}
@@ -3644,15 +3932,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                 const auto d=graphics_desc(1,r.width,1,1,1,0,1,r.flags);
                 // 診斷：X64ARM_D3D12_PLACED_BUFFERS=0／X64ARM_D3D12_PLACED_TEXTURES=0 只讓另一類走 heap 共用（二分繪製問題用）。
                 static const bool placed_buffers=[]{const char* value=std::getenv("X64ARM_D3D12_PLACED_BUFFERS");return !value || std::string_view(value)!="0";}();
-                if(placed && placed->gpu && placed_buffers)r.gpu=native.graphics_resource_placed(d,placed->gpu,heap_offset);
-                if(!r.gpu)r.gpu=native.graphics_resource(d);
+                try{if(placed && placed->gpu && placed_buffers)r.gpu=native.graphics_resource_placed(d,placed->gpu,heap_offset);if(!r.gpu)r.gpu=native.graphics_resource(d);}catch(const std::exception& error){return creation_failed(error);}
             }else{
                 // UMA 的 CUSTOM 堆積可放紋理（不透明版面）；UPLOAD／READBACK 堆積只能放 ROW_MAJOR 紋理，這裡不提供。
                 std::uint32_t layout;std::memcpy(&layout,r.desc.data()+44,4);
                 if((r.heap_type!=1 && r.heap_type!=4) || (r.heap_type==4 && r.cpu_page>1 && layout))return invalid;
-                const auto d=graphics_desc(r.dimension,r.width,r.height,r.depth,r.levels,r.format,r.samples,r.flags);
+                auto d=graphics_desc(r.dimension,r.width,r.height,r.depth,r.levels,r.format,r.samples,r.flags);
+                // 可轉型格式清單只列同一家族時不影響後端配置；列出不同通道配置的格式才需要保留重新解讀的能力。
+                if(castable && !castable_at)return invalid;
+                for(std::uint32_t i=0;i<castable && !d.recast;++i)d.recast=graphics_format_layout(static_cast<std::uint32_t>(load(castable_at+std::uint64_t{i}*4,32)))!=graphics_format_layout(r.format);
                 static const bool placed_textures=[]{const char* value=std::getenv("X64ARM_D3D12_PLACED_TEXTURES");return !value || std::string_view(value)!="0";}();
-                try{if(placed && placed->gpu && placed_textures)r.gpu=native.graphics_resource_placed(d,placed->gpu,heap_offset);if(!r.gpu)r.gpu=native.graphics_resource(d);}catch(const std::exception& error){trace("[d3d12] 建立資源失敗：%s\n",error.what());runtime_.module_events.push_back(std::string("d3d12_note=建立資源失敗：")+error.what());return invalid;}
+                try{if(placed && placed->gpu && placed_textures)r.gpu=native.graphics_resource_placed(d,placed->gpu,heap_offset);if(!r.gpu)r.gpu=native.graphics_resource(d);}catch(const std::exception& error){return creation_failed(error);}
             }
             if(r.dimension==1){r.address=bridge.next_address;bridge.next_address+=(r.width+0xffffU)&~UINT64_C(0xffff);}
             const auto object=create(Kind::Resource,self);publish_description(object,r);if(r.address)bridge.addresses[r.address]=object;
@@ -3670,7 +3960,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             // 1／2 版多 ProtectedSession；3 版改以 layout 與可轉型格式清單取代初始狀態。
             const unsigned extra=member=="CreateCommittedResource"?0:member=="CreateCommittedResource3"?3:1;
             if(!arg(1) || !arg(3))return finish(invalid);
-            const auto created=make_resource(static_cast<std::uint32_t>(load(arg(1),32)),static_cast<std::uint32_t>(load(arg(1)+4,32)),arg(3),0,0,arg(6+extra),arg(7+extra));
+            const auto created=make_resource(static_cast<std::uint32_t>(load(arg(1),32)),static_cast<std::uint32_t>(load(arg(1)+4,32)),arg(3),0,0,arg(6+extra),arg(7+extra),nullptr,0,extra==3?u32(7):0U,extra==3?arg(8):0);
             if((u32(2)&1U) && created==ok && arg(7+extra))bridge.shareable.insert(load(arg(7+extra),64)); // D3D12_HEAP_FLAG_SHARED
             return finish(created);
         }
@@ -3712,7 +4002,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             const unsigned extra=member=="CreatePlacedResource2"?2:0;
             const auto heap=bridge.memory_heaps.find(arg(1));if(heap==bridge.memory_heaps.end() || !arg(3))return finish(invalid);
             if(arg(2)>=heap->second.size)return finish(invalid);
-            return finish(make_resource(heap->second.type,heap->second.cpu_page,arg(3),heap->second.cpu?heap->second.cpu+arg(2):0,heap->second.size-arg(2),arg(6+extra),arg(7+extra),&heap->second,arg(2)));
+            return finish(make_resource(heap->second.type,heap->second.cpu_page,arg(3),heap->second.cpu?heap->second.cpu+arg(2):0,heap->second.size-arg(2),arg(6+extra),arg(7+extra),&heap->second,arg(2),extra?u32(6):0U,extra?arg(7):0));
         }
         if(member=="CreateReservedResource" || member=="CreateReservedResource1" || member=="CreateReservedResource2"){
             // CreateReservedResource(desc, state, clear, riid, out)；1 版多 ProtectedSession；2 版為 (desc, layout, clear, session, 可轉型格式數, 格式, riid, out)。
@@ -3739,7 +4029,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             try{
                 if(host_capable)r.gpu=zero_tile_buffer(bridge.devices.at(self));
                 if(!r.gpu)r.gpu=native.graphics_resource_reserved(d,r.width);
-            }catch(const std::exception& error){trace("[d3d12] 建立保留資源失敗：%s\n",error.what());}
+            }catch(const std::exception& error){return finish(creation_failed(error));}
             if(!r.gpu){trace("[d3d12] 保留資源建立失敗（後端回傳空值）%s\n","");return finish(invalid);}
             r.reserved=std::make_unique<D3D12State::TileStorage>();
             r.reserved->tiling=native.graphics_resource_tiling(r.gpu);
@@ -3841,7 +4131,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             std::uint64_t total=0,alignment=0;bool failed=false; // 整體對齊取各資源的最大值（全部是小型資源時為 4 KiB）；沒有資源時為 64 KiB。
             for(std::uint64_t i=0;i<arg(3);++i){const auto at=arg(4)+i*stride;const auto width=load(at+16,64),height=load(at+24,32),word28=load(at+28,32);
                 const auto dimension=static_cast<std::uint32_t>(load(at,32));const auto format=static_cast<std::uint32_t>(load(at+32,32)),samples=static_cast<std::uint32_t>(load(at+36,32)),flags=static_cast<std::uint32_t>(load(at+48,32));
-                if((flags&resource_flag_use_tight_alignment) || dimension<1 || dimension>4 || !width){failed=true;if(infos){store(infos+i*24,64,UINT64_MAX);store(infos+i*24+8,64,0);store(infos+i*24+16,64,UINT64_MAX);}continue;}
+                static const bool trace_allocation=std::getenv("X64ARM_TRACE_D3D12_TILING")!=nullptr;
+                const auto reject=[&]{
+                    failed=true;if(infos){store(infos+i*24,64,UINT64_MAX);store(infos+i*24+8,64,0);store(infos+i*24+16,64,UINT64_MAX);}
+                    if(trace_allocation)std::fprintf(stderr,"[d3d12_tiling] allocation 描述不合法 dim=%u %llux%llux%u levels=%u fmt=%u samples=%u flags=0x%x alignment=%llu\n",dimension,
+                        static_cast<unsigned long long>(width),static_cast<unsigned long long>(height),static_cast<unsigned>(word28&0xffffU),static_cast<unsigned>(word28>>16),format,samples,flags,
+                        static_cast<unsigned long long>(load(at+8,64)));
+                };
+                if((flags&resource_flag_use_tight_alignment) || dimension<1 || dimension>4 || !width){reject();continue;}
                 // 後端無法回報時，依列距（BC 以 4×4 區塊計）估計含 mip 鏈的大小（約為最上層的兩倍）。
                 const auto pitch=dimension==1?std::array<std::uint32_t,2>{1U,1U}:graphics_format_pitch(format,static_cast<std::uint32_t>(std::min<std::uint64_t>(width,UINT32_MAX)),static_cast<std::uint32_t>(std::max<std::uint64_t>(height,1)));
                 auto size=dimension==1?width:std::uint64_t{pitch[0]}*pitch[1]*std::max<std::uint64_t>(word28&0xffffU,1)*std::max<std::uint32_t>(samples,1)*2;
@@ -3855,16 +4152,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                 if(requested_alignment && requested_alignment!=align){
                     const auto reduced=samples>1?UINT64_C(0x10000):UINT64_C(0x1000);bool allowed=false;
                     if(dimension!=1 && requested_alignment==reduced && (samples>1 || !(flags&3U))){
-                        const auto unit=graphics_format_pitch(format,256,256);const auto unit_bytes=std::uint64_t{unit[0]}*unit[1]*std::max<std::uint32_t>(samples,1);
-                        if(unit_bytes){
-                            // 每塊磚的 texel 數（2 的次方）拆成近似正方形：寬取較大的一半。
-                            const auto texels=std::max<std::uint64_t>(1,reduced*65536/unit_bytes);unsigned power=0;while((UINT64_C(2)<<power)<=texels)++power;
-                            const auto tile_width=UINT64_C(1)<<((power+1)/2),tile_height=UINT64_C(1)<<(power/2);
-                            const auto tiles=((width+tile_width-1)/tile_width)*((std::max<std::uint64_t>(height,1)+tile_height-1)/tile_height)*(dimension==4?std::max<std::uint64_t>(word28&0xffffU,1):1);
+                        // 壓縮格式以 4×4 區塊為單位；每塊磚的區塊數（2 的次方）拆成近似等邊，3D 貼圖分到三個方向，寬、高依序取較大的一份
+                        //（與標準磚的 2D／3D 形狀同一規則）。3D 貼圖若逐片以 2D 磚計算，32×32×32 的 BC1 會被誤判為不合法。
+                        const auto block=graphics_format_pitch(format,4,4)[1]==1?UINT64_C(4):UINT64_C(1);
+                        const auto cell=std::uint64_t{graphics_format_pitch(format,static_cast<std::uint32_t>(block),static_cast<std::uint32_t>(block))[0]}*std::max<std::uint32_t>(samples,1);
+                        if(cell && cell<=reduced){
+                            const auto power=static_cast<unsigned>(std::bit_width(reduced/cell))-1U;
+                            const bool volume=dimension==4;
+                            const auto along=[&](std::uint64_t extent,unsigned bits){const auto side=block<<bits;return (std::max<std::uint64_t>(extent,1)+side-1)/side;};
+                            const auto tiles=volume?along(width,(power+2)/3)*along(height,(power+1)/3)*((std::max<std::uint64_t>(word28&0xffffU,1)+(UINT64_C(1)<<(power/3))-1)>>(power/3)):
+                                along(width,(power+1)/2)*along(height,power/2);
                             allowed=tiles<=16;
                         }
                     }else if(dimension!=1 && samples<=1 && requested_alignment==0x400000)allowed=true;
-                    if(!allowed){failed=true;if(infos){store(infos+i*24,64,UINT64_MAX);store(infos+i*24+8,64,0);store(infos+i*24+16,64,UINT64_MAX);}continue;}
+                    if(!allowed){reject();continue;}
                     small_alignment=requested_alignment<align;align=requested_alignment;
                 }
                 if(width<=UINT32_MAX){
@@ -3873,7 +4174,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     // 後端有回報就採用實際大小（與 placed 建立時的檢查相同）；上面的估計約為實際的 1.5～2 倍，會讓應用程式的貼圖池開得過大。
                     if(need.size)size=need.size;if(need.alignment && !small_alignment)align=std::max(align,need.alignment);
                 }
-                if(static const bool trace_allocation=std::getenv("X64ARM_TRACE_D3D12_TILING")!=nullptr;trace_allocation)
+                if(trace_allocation)
                     std::fprintf(stderr,"[d3d12_tiling] allocation dim=%u %llux%llux%u levels=%u fmt=%u samples=%u flags=0x%x requested_alignment=%llu alignment=%llu\n",dimension,static_cast<unsigned long long>(width),
                         static_cast<unsigned long long>(height),static_cast<unsigned>(word28&0xffffU),static_cast<unsigned>(word28>>16),format,samples,flags,static_cast<unsigned long long>(requested_alignment),static_cast<unsigned long long>(align));
                 size=(size+align-1)&~(align-1);
@@ -3883,7 +4184,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             if(failed)total=UINT64_MAX;if(!alignment)alignment=0x10000;
             if(arg(1)){store(arg(1),64,total);store(arg(1)+8,64,alignment);}return finish(arg(1));
         }
-        if(member=="GetCopyableFootprints"){
+        if(member=="GetCopyableFootprints" || member=="GetCopyableFootprints1"){
+            // RESOURCE_DESC1 前 56 位元組與 RESOURCE_DESC 相同。
             // (desc, first, count, base, layouts, rows, row_sizes, total)：列距 256、子資源偏移 512 對齊。
             if(!arg(1))return finish(0);
             const auto d=bytes(arg(1),56);const auto word=[&](unsigned at){std::uint32_t value;std::memcpy(&value,d.data()+at,4);return value;};
@@ -4064,15 +4366,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     static_cast<unsigned long long>(fence.submitted.load(std::memory_order_acquire)),static_cast<unsigned long long>(arg(2)));std::fflush(wait_trace);}
             if(!arg(2)){
                 if(value>=arg(1))return finish(ok);
-                // 沿用一般物件等待與內部 handle 回收；只停駐本執行緒，不阻塞協調者或其他 vCPU。
                 if(runtime_.wait_objects.size()>=process_handle_limit)return finish(no_memory);
                 const auto handle=runtime_.allocate_wait_handle();WaitObject event;event.kind=WaitObject::Kind::Event;event.maximum=1;
                 runtime_.wait_objects.emplace(handle,std::move(event));
-                fence.events.emplace_back(arg(1),handle);threads_.retained_wait_handles.push_back(handle);
-                auto& thread=threads_.items.at(threads_.current);thread.wait={};thread.wait.kind=ThreadWaitKind::Objects;
-                thread.wait.handles={handle};thread.wait.deadline=UINT64_MAX;thread.wait.order=++object_wait_order_;thread.status=ThreadStatus::Waiting;
-                if(graphics_guard.owns_lock())graphics_guard.unlock();
-                schedule(state,memory);return std::nullopt;
+                fence.events.emplace_back(arg(1),handle);park_on_event(handle);return std::nullopt;
             }
             const auto event=runtime_.wait_objects.find(arg(2));
             if(event==runtime_.wait_objects.end() || event->second.kind!=WaitObject::Kind::Event)return finish(invalid);
@@ -4150,6 +4447,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             if(list.type!=0 || bundle==bridge.lists.end() || bundle->second.type!=1 || bundle->second.open || bundle->second.invalid_recording || bridge.objects.at(arg(1)).device!=found->second.device){list.invalid_recording=true;return finish(0);}
         }
         if(list.type==1 && member=="SetPredication"){list.invalid_recording=true;return finish(0);}
+        // ID3D12GraphicsCommandList1::AtomicCopyBufferUINT(64)：(目的, 位移, 來源, 位移, 相依數, 相依資源, 範圍)。命令依序執行，
+        // 相依資源先前的寫入都已完成；內容等同 4／8 位元組的緩衝複製。
+        if(member=="AtomicCopyBufferUINT" || member=="AtomicCopyBufferUINT64"){
+            const std::uint64_t size=member=="AtomicCopyBufferUINT"?4:8;
+            if(list.type==1 || !bridge.resources.contains(arg(1)) || !bridge.resources.contains(arg(3)) || arg(2)%size || arg(4)%size){list.invalid_recording=true;return finish(0);}
+            if(bridge.resources.at(arg(1)).reads_back())list.readback_targets.push_back(arg(1));
+            D3D12State::Command copy;copy.op=std::string_view{"CopyBufferRegion"};copy.values={arg(1),arg(2),arg(3),arg(4),size};
+            list.commands.push_back(std::move(copy));return finish(0);
+        }
         if(member=="DispatchMesh"){
             const auto x=u32(1),y=u32(2),z=u32(3);
             if(device.mesh_support==NativeGraphics::MeshSupport::None || list.type>1 ||
@@ -4212,6 +4518,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             if(list.type==1 || groups>65536 || (groups && !arg(2))){list.invalid_recording=true;return finish(0);}
             const auto uav=[](std::uint32_t access){return access==0 || (access&0x10U)!=0;};
             // 貼圖項目另記下資源（values 索引 2 起），GLOBAL 記位元 2：追蹤中的清除據此得知何時必須生效（見 graphics_clear_tracked）。
+            // TEXTURE 的 Flags 位元 0＝DISCARD：舊內容不保留，barrier 之後再錄一筆 DiscardResource。
+            std::vector<std::uint64_t> discards;
             std::uint8_t kinds=0;D3D12State::Command command;command.op=std::string_view{"ResourceBarrier"};command.values={groups,arg(2)};
             for(std::uint32_t g=0;g<groups;++g){
                 const auto group=arg(2)+std::uint64_t{g}*16;
@@ -4223,10 +4531,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     const auto before=static_cast<std::uint32_t>(load(item+8,32)),after=static_cast<std::uint32_t>(load(item+12,32));
                     const bool same_layout=type!=1 || load(item+16,32)==load(item+20,32);
                     kinds|=same_layout && uav(before) && uav(after)?1:2;if(type==1)command.values.push_back(load(item+24,64));
+                    if(type==1 && (load(item+56,32)&1U) && !(after&0x10U))discards.push_back(load(item+24,64));
                 }
             }
             if(kinds)command.data={kinds};
-            list.commands.push_back(std::move(command));return finish(0);
+            list.commands.push_back(std::move(command));
+            for(const auto resource:discards){D3D12State::Command discard;discard.op=std::string_view{"DiscardResource"};discard.values={resource,0};list.commands.push_back(std::move(discard));}
+            return finish(0);
         }
         // ClearState(初始管線)：bundle 不可呼叫（Close 回失敗）；其餘在重播時把清單狀態重設為剛建立時的預設值。
         if(member=="ClearState" && list.type==1){list.invalid_recording=true;return finish(0);}
@@ -4240,6 +4551,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
         // 診斷（X64ARM_TRACE_D3D12_PASS_STATS）：BeginEvent／SetMarker(Metadata, pData, Size) 的事件資料在錄製時複製（最多 192 位元組），傾印那一幀重播時列出名稱。
         else if((member=="BeginEvent" || member=="SetMarker") && d3d12_pass_stats().dir && arg(2) && u32(3)){try{command.data=bytes(arg(2),std::min<std::size_t>(u32(3),192));}catch(const std::exception&){}}
         else if(member=="SetDescriptorHeaps")for(std::uint32_t i=0;i<u32(1);++i)command.values.push_back(load(arg(2)+i*8,64));
+        else if(member=="ResolveSubresourceRegion"){if(arg(7))command.data=bytes(arg(7),16);}
         else if(member=="CopyTextureRegion"){command.data=bytes(arg(1),48);const auto src=bytes(arg(5),48);command.data.insert(command.data.end(),src.begin(),src.end());if(arg(6)){const auto box=bytes(arg(6),24);command.data.insert(command.data.end(),box.begin(),box.end());}}
         else if(member=="CopyTiles"){
             // CopyTiles(分塊資源, 起點, 區域大小, 緩衝, 緩衝位移, 旗標)：起點與區域在錄製時複製（各 16 位元組）。
@@ -4492,6 +4804,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             if(submit_job && submit_job->tiles)apply_tile_update(*submit_job->tiles);
             return finish(0);
         }
+        if(member=="Wait" && submit_job){
+            // 重播到這個 Wait（被等的 Signal 已重播）。共用的 Metal 佇列依提交順序執行，只有獨立上傳通道的工作要另外排序：
+            // 複製佇列等的值 GPU 還沒到達時，先記下，到達前改走共用佇列；其他佇列等用過通道的 fence 時，之後的命令等通道完成。
+            const auto fence=submit_job->fence;if(!fence || fence->value.load(std::memory_order_acquire)>=arg(2))return finish(ok);
+            if(submit_job->copy_queue)bridge.queue_states[self].lane_blocks.emplace_back(fence,arg(2));
+            if(fence->upload_lane.load(std::memory_order_acquire))
+                if(const auto parent=bridge.devices.find(found->second.device);parent!=bridge.devices.end() && parent->second.native)parent->second.native->graphics_upload_order();
+            return finish(ok);
+        }
         if(member=="Wait"){
             const auto found_fence=bridge.fences.find(arg(1));
             if(found_fence==bridge.fences.end() || bridge.objects.at(arg(1)).device!=found->second.device)return finish(invalid);
@@ -4504,17 +4825,21 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             // 就滿足順序；不必等 GPU 完成。原本等到 GPU 完成才放行，每幀跨佇列 Wait 的程式無法讓編碼與 GPU 重疊
             // （電馭叛客 720p：GPU 16 ms＋編碼約 20 ms 變成串行 36 ms，約 27 FPS；11-17 沒有這項等待時約 50）。
             // 客體可見的完成值（GetCompletedValue／SetEventOnCompletion）仍以 GPU 完成為準。X64ARM_D3D12_WAIT_SUBMITTED=0 恢復等 GPU 完成。
-            if(d3d12_wait_submitted() && fence->submitted.load(std::memory_order_acquire)>=arg(2))return finish(ok);
+            // 例外是獨立上傳通道（複製佇列）：它不在共用佇列的提交順序內，等待要排進提交執行緒處理。
+            const auto queue_type=bridge.queues.find(self);const bool copy_queue=d3d12_upload_lane_enabled() && queue_type!=bridge.queues.end() && queue_type->second==3;
+            const auto in_order=[&]{return d3d12_wait_submitted() && fence->submitted.load(std::memory_order_acquire)>=arg(2);};
+            if(in_order() && !copy_queue && !fence->upload_lane.load(std::memory_order_acquire))return finish(ok);
             d3d12_start_submitter(memory);if(!d3d12_submitter_)return finish(no_memory);
             auto ready=std::make_shared<std::atomic<bool>>(false);
             {
                 const std::lock_guard wait_lock(d3d12_submitter_->mutex);
                 // 與提交執行緒的 Signal 重播在同一把鎖內核對，避免剛好錯過。
-                if(d3d12_wait_submitted() && fence->submitted.load(std::memory_order_acquire)>=arg(2))return finish(ok);
-                fence->waits.emplace_back(arg(2),ready);
+                if(!in_order())fence->waits.emplace_back(arg(2),ready);
+                else if(copy_queue || fence->upload_lane.load(std::memory_order_acquire))ready->store(true,std::memory_order_release);
+                else return finish(ok);
             }
             D3D12Submitter::Job job;job.arguments={self,arg(1),arg(2),0};job.method=&d3d12_wait_method;
-            job.fence=std::move(fence);job.dependency=std::move(ready);
+            job.fence=std::move(fence);job.dependency=std::move(ready);job.copy_queue=copy_queue;
             d3d12_enqueue(*d3d12_submitter_,std::move(job),false);return finish(ok);
         }
         if(member=="Signal"){
@@ -4530,6 +4855,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
             if(submit_job && d3d12_submitter_ && d3d12_wait_submitted()){
                 {
                     const std::lock_guard wait_lock(d3d12_submitter_->mutex);
+                    // 先標記通道再發布已提交值：看到 submitted 的等待端一定也看到標記。
+                    if(const auto lane=bridge.queue_states.find(self);lane!=bridge.queue_states.end() && lane->second.lane_used)fence->upload_lane.store(true,std::memory_order_release);
                     if(fence->submitted.load(std::memory_order_relaxed)<arg(2))fence->submitted.store(arg(2),std::memory_order_release);
                     for(const auto& item:fence->waits)if(item.first<=arg(2))item.second->store(true,std::memory_order_release);
                 }
@@ -4589,7 +4916,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                 }
                 programs.push_back(list.submitted);
             }
-            if(!submit_job && d3d12_order_trace())std::fprintf(stderr,"d3d12_order Execute呼叫 佇列=%llx 清單=%zu\n",static_cast<unsigned long long>(self),programs.size());
+            if(!submit_job && d3d12_order_trace())std::fprintf(stderr,"d3d12_order Execute呼叫 佇列=%llx 種類=%u 清單=%zu 命令=%zu\n",static_cast<unsigned long long>(self),programs.empty()?~0U:programs.front()->type,programs.size(),
+                std::accumulate(programs.begin(),programs.end(),std::size_t{},[](std::size_t sum,const auto& program){return sum+program->commands.size();}));
+            // 複製佇列的清單內容（同一診斷）：各命令的種類、資源類型與大小，用來判斷可否走獨立複製通道。
+            if(!submit_job && d3d12_order_trace() && !programs.empty() && programs.front()->type==3){
+                std::string text;
+                const auto describe_copy=[&](std::uint64_t object){const auto found=bridge.resources.find(object);if(found==bridge.resources.end())return std::string("?");const auto& r=found->second;
+                    return std::string(r.dimension==1?"B":"T")+(r.cpu?"c":"")+(r.gpu?"g":"")+(r.reserved?"r":"")+(r.host_shared?"h":"");};
+                for(const auto& program:programs)for(const auto& c:program->commands){
+                    text+=" ";text+=c.op;
+                    if(c.op=="CopyBufferRegion"sv && c.values.size()>=5)text+=":"+describe_copy(c.values[0])+"<"+describe_copy(c.values[2])+":"+std::to_string(c.values[4]);
+                    else if(c.op=="CopyResource"sv && c.values.size()>=2)text+=":"+describe_copy(c.values[0])+"<"+describe_copy(c.values[1]);
+                    else if(c.op=="CopyTextureRegion"sv && c.data.size()>=96){std::uint64_t dst=0,src=0;std::memcpy(&dst,c.data.data(),8);std::memcpy(&src,c.data.data()+48,8);text+=":"+describe_copy(dst)+"<"+describe_copy(src);}
+                    if(text.size()>400)break;
+                }
+                std::fprintf(stderr,"d3d12_order Copy清單 佇列=%llx%s\n",static_cast<unsigned long long>(self),text.c_str());
+            }
             // fence 等待追蹤：E＝客體呼叫 ExecuteCommandLists，X＝提交執行緒開始重播（佇列、清單數）。
             if(auto* wait_trace=d3d12_fence_wait_trace()){static std::mutex trace_mutex;const std::lock_guard trace_lock(trace_mutex);
                 std::fprintf(wait_trace,"%s %.6f %llx %zu %llu\n",submit_job?"X":"E",d3d12_trace_seconds(),static_cast<unsigned long long>(self),programs.size(),
@@ -4637,6 +4979,28 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     static_cast<unsigned long long>(race_totals[1]),static_cast<unsigned long long>(race_totals[2]),static_cast<unsigned long long>(race_totals[3]),static_cast<unsigned long long>(race_totals[4]),race_batches.size());
             }
             std::set<std::uint64_t> written;std::string failed_op;
+            // 複製佇列的獨立上傳通道：D3D12 的複製佇列與繪圖佇列同時執行，程式常逐批送出小量上傳並等它的 fence 才送下一批；
+            // 排進共用的 Metal 佇列時，每批都要等先前提交的整幀繪圖。只含「零複製上傳緩衝 → 一般 GPU 資源」的清單改由
+            // 後端的獨立佇列立即執行。遇到其他命令就離開通道：先前收集的複製照樣送出，其餘命令在共用佇列上排在它之後。
+            // 進入條件：本佇列先前在共用佇列上的工作與它等待的 fence 都已由 GPU 完成。
+            auto& lane_state=bridge.queue_states[self];std::vector<GraphicsUpload> lane_uploads;bool lane=false;
+            if(const auto type=bridge.queues.find(self);submit_job && d3d12_upload_lane_enabled() && type!=bridge.queues.end() && type->second==3){
+                std::erase_if(lane_state.lane_blocks,[](const auto& block){return block.first->value.load(std::memory_order_acquire)>=block.second;});
+                lane=lane_state.lane_blocks.empty() && (lane_state.lane || !lane_state.done || lane_state.done->load(std::memory_order_acquire));
+                if(!lane && lane_state.lane_used)native.graphics_upload_order();
+            }
+            const auto submit_lane=[&]{
+                if(lane_uploads.empty())return;
+                const auto uploads=std::move(lane_uploads);lane_uploads.clear();
+                lane_state.done=native.graphics_upload(uploads);lane_state.lane=lane_state.lane_used=true;
+            };
+            const auto leave_lane=[&]{if(!lane)return;lane=false;submit_lane();if(lane_state.lane_used)native.graphics_upload_order();};
+            // 目的不得有延後中的附件清除、保留磚或 CPU 後備；來源須是 GPU 可直接讀取的客體記憶體。
+            const auto lane_pair=[](const D3D12State::Resource& target,const D3D12State::Resource& source){
+                return source.dimension==1 && source.host_shared && source.gpu && !source.reserved && target.gpu && !target.cpu && !target.host_shared && !target.reserved && !(target.flags&3U);};
+            const auto lane_take=[&](GraphicsUpload upload){
+                if(!native.graphics_upload_accepts(upload)){leave_lane();return false;}
+                lane_uploads.push_back(std::move(upload));return true;};
             // 根常數暫存區：每段 256 位元組對齊（與 CBV 位移相同），每段只寫一次再綁定，直接寫入共享記憶體。原本每次繪製
             // 都為每個 32 位元常數參數新建一個 Metal 緩衝（核心配置＋清零）再上傳。暫存區跟著繪製被後端保留到 GPU 完成。
             constexpr std::uint32_t constant_arena_size=64U<<10;std::shared_ptr<GraphicsResource> constant_arena;std::uint32_t constant_arena_used=constant_arena_size;
@@ -4725,6 +5089,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                         if(std::erase(resources,resource.get()))native.graphics_clear_barrier(resource);}
                     ~TrackedClears(){try{settle();}catch(...){}}
                 } tracked_clears(native);
+                // DiscardResource（或帶 DISCARD 的貼圖 barrier）後內容未定義：在同一次提交內、資源再有其他用途之前，第一筆附加它的繪製
+                // 不必把舊內容載回圖塊記憶體。只處理單一子資源的貼圖；任何點名它的 barrier 與清除都會取消。
+                std::vector<const GraphicsResource*> discarded;
+                static const bool discard_loads=[] {const auto* text=std::getenv("X64ARM_D3D12_DISCARD_LOADS");return !text || std::string_view(text)!="0";}();
                 native.graphics_order_encoders();
                 for(const auto& program:programs){
                     // 提交執行緒在命令清單之間讓出圖形鎖給等待者（協調者本地的 D3D12 方法、Map 等），每次最多讓 0.2 ms：
@@ -4833,6 +5201,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     const auto refresh_mirror=[&](D3D12State::Heap& heap){
                         if(heap.dirty.empty() || (!std::atomic_ref<bool>(heap.any_dirty).load(std::memory_order_seq_cst) && heap.mirrors[0]))return;
                         std::atomic_ref<bool>(heap.any_dirty).store(false,std::memory_order_seq_cst);
+                        struct MirrorTime {D3D12Submitter* submitter;std::uint64_t from,items{};
+                            ~MirrorTime(){if(submitter){submitter->stats.mirror.fetch_add(D3D12Submitter::now_ns()-from,std::memory_order_relaxed);
+                                submitter->stats.mirror_calls.fetch_add(1,std::memory_order_relaxed);submitter->stats.mirror_items.fetch_add(items,std::memory_order_relaxed);}}
+                        } mirror_time{D3D12Submitter::tracing()?d3d12_submitter_.get():nullptr,0};if(mirror_time.submitter)mirror_time.from=D3D12Submitter::now_ns();
                         const unsigned mirror_count=heap.counter_mirror?3U:2U;unsigned fresh=0;
                         for(unsigned m=0;m<mirror_count;++m)if(!heap.mirrors[m]){
                             GraphicsResourceDesc d;d.dimension=1;d.width=heap.count*(m?16U:8U);d.bind=0x8c;heap.mirrors[m]=native.graphics_resource(d);fresh|=1U<<m;}
@@ -4841,7 +5213,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                         const bool sparse=device.pool && heap.type==0;
                         if(sparse && fresh){
                             if(heap.mirrored.empty())heap.mirrored.assign((heap.count+63U)/64U,0);
-                            native.graphics_post([fresh,mirrors=heap.mirrors](NativeGraphics& backend){
+                            native.graphics_post([fresh,mirrors=heap.mirrors,direct=heap.direct](NativeGraphics& backend){
                                 std::array<std::uint64_t,2> empty{};std::shared_ptr<void> keep;backend.graphics_descriptor(GraphicsView{},6,empty,keep);
                                 std::vector<std::uint64_t> pattern(8192);
                                 for(unsigned m=0;m<mirrors.size();++m)if(fresh&(1U<<m)){
@@ -4849,6 +5221,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                     const auto bytes=std::span(reinterpret_cast<const std::uint8_t*>(pattern.data()),pattern.size()*8);const auto width=mirrors[m]->desc.width;
                                     for(std::uint32_t at=0;at<width;){const auto size=std::min<std::uint32_t>(width-at,static_cast<std::uint32_t>(bytes.size()));
                                         GraphicsView view{mirrors[m]};view.first=at;view.count=size;backend.graphics_write_unused(view,bytes.first(size));at+=size;}
+                                    if(!direct || m==2)continue;
+                                    if(m==0)direct->empty.store(empty[0],std::memory_order_release);
+                                    (m==0?direct->textures:m==1?direct->buffers:direct->typed).store(backend.graphics_shared_bytes(mirrors[m]),std::memory_order_release);
                                 }
                             });
                         }
@@ -4862,9 +5237,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                         // 依命令順序改寫的項目：引擎換過底層緩衝者，以及先前的依序改寫尚未在 GPU 完成者（見 Heap::ordered）。
                         std::vector<std::uint32_t> ordered;
                         if(!heap.ordered.empty() || !heap.ordered_inflight.empty()){
-                            std::erase_if(heap.ordered_inflight,[](const auto& entry){return entry.second->load(std::memory_order_acquire);});
+                            std::vector<std::uint32_t> settled;
+                            std::erase_if(heap.ordered_inflight,[&](const auto& entry){if(!entry.second->load(std::memory_order_acquire))return false;settled.push_back(entry.first);return true;});
                             ordered.swap(heap.ordered);for(const auto& entry:heap.ordered_inflight)ordered.push_back(entry.first);
                             std::sort(ordered.begin(),ordered.end());ordered.erase(std::unique(ordered.begin(),ordered.end()),ordered.end());
+                            for(const auto index:settled)if(!std::binary_search(ordered.begin(),ordered.end(),index))
+                                std::atomic_ref<std::uint8_t>(heap.dirty[index]).fetch_and(static_cast<std::uint8_t>(~D3D12State::SlotStates::ordered),std::memory_order_seq_cst);
                         }
                         const auto in_order=[&](std::uint32_t index){return !ordered.empty() && std::binary_search(ordered.begin(),ordered.end(),index);};
                         const auto note_ordered=[&](const std::vector<std::uint32_t>& written){
@@ -4887,23 +5265,37 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                 const auto chunk=group*64+static_cast<std::size_t>(std::countr_zero(chunks));
                                 for(auto bits=std::atomic_ref<std::uint64_t>(heap.dirty_chunks[chunk]).exchange(0,std::memory_order_seq_cst);bits;bits&=bits-1){
                                     const auto i=static_cast<std::uint32_t>(chunk*64+static_cast<std::size_t>(std::countr_zero(bits)));
-                                    if(std::atomic_ref<std::uint8_t>(heap.dirty[i]).exchange(0,std::memory_order_seq_cst))pending.push_back(i);
+                                    // 清除待更新標記與登記在途更新是同一次原子操作，直寫端不會看到兩者之間的空檔。
+                                    using States=D3D12State::SlotStates;std::atomic_ref<std::uint8_t> state(heap.dirty[i]);
+                                    for(auto value=state.load(std::memory_order_seq_cst);value&States::pending;){
+                                        if(sparse && value>=States::crowded){native.graphics_sync();value=state.load(std::memory_order_seq_cst);if(value>=States::crowded)throw std::logic_error("描述元鏡像的在途更新數沒有歸還");}
+                                        const auto next=static_cast<std::uint8_t>((value&~States::pending)+(sparse?States::posted:0));
+                                        if(state.compare_exchange_weak(value,next,std::memory_order_seq_cst)){pending.push_back(i);break;}
+                                    }
                                 }
                             }
                         }
+                        mirror_time.items=pending.size();
                         if(device.pool){
                             // 前端只解析資源（需要 bridge 表格），描述元值計算與鏡像寫入依序交給編碼執行緒。
                             // kind：0＝SRV／UAV、1＝CBV（緩衝鏡像放位址＋大小）、2＝取樣器（取樣器堆積的鏡像 0）。
-                            struct Update {std::uint32_t index;bool uav;GraphicsView view;std::shared_ptr<D3D12State::MirrorCache> cache;std::uint8_t kind{};std::shared_ptr<GraphicsSampler> sampler;GraphicsView counter{};std::uint64_t seq{};bool ordered{};};
+                            struct Update {std::uint32_t index;bool uav;GraphicsView view;std::shared_ptr<D3D12State::MirrorCache> cache;std::uint8_t kind{};std::shared_ptr<GraphicsSampler> sampler;GraphicsView counter{};std::uint64_t seq{};bool ordered{};std::shared_ptr<const std::atomic<bool>> alive{};};
                             auto updates=std::make_shared<std::vector<Update>>();if(!sparse)updates->reserve(pending.size());
                             for(const auto i:pending){
                                 const auto entry=d3d12_read_descriptor(bridge,heap,i);
+                                if(mirror_time.submitter){
+                                    unsigned kind=entry.type==D3D12State::Descriptor::Type::Constant?0U:1U;
+                                    if(entry.resource && entry.data){const auto* const owner=resource_of(entry.resource);
+                                        kind=entry.data->mirror && entry.data->mirror->published.load(std::memory_order_relaxed)?4U:owner && owner->stable_view()?2U:3U;}
+                                    mirror_time.submitter->stats.mirror_kinds[kind].fetch_add(1,std::memory_order_relaxed);
+                                }
                                 if(sparse){
                                     // 沒開 CBV 鏡像時，CBV 的鏡像值與空描述元相同。
                                     const bool blank=entry.type==D3D12State::Descriptor::Type::Empty || (entry.type==D3D12State::Descriptor::Type::Constant && !heap.constant_mirror);
-                                    auto& word=heap.mirrored[i>>6];const auto bit=std::uint64_t{1}<<(i&63U);
-                                    if(blank && !(word&bit) && !in_order(i))continue;
-                                    if(blank)word&=~bit;else word|=bit;
+                                    std::atomic_ref word(heap.mirrored[i>>6]);const auto bit=std::uint64_t{1}<<(i&63U);
+                                    if(blank && !(word.load(std::memory_order_relaxed)&bit) && !in_order(i)){
+                                        std::atomic_ref<std::uint8_t>(heap.dirty[i]).fetch_sub(D3D12State::SlotStates::posted,std::memory_order_release);continue;}
+                                    if(blank)word.fetch_and(~bit,std::memory_order_relaxed);else word.fetch_or(bit,std::memory_order_relaxed);
                                 }
                                 if(heap.type==1){updates->push_back({i,false,{},{},2,entry.type==D3D12State::Descriptor::Type::Sampler?entry.sampler():nullptr});continue;}
                                 if(entry.type==D3D12State::Descriptor::Type::Constant){
@@ -4928,12 +5320,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                 if(d3d12_mirror_history_enabled()){d3d12_mirror_history(&heap,heap.count)[i]=static_cast<std::uint8_t>(
                                     (view.resource?0x10U:0U)|(static_cast<unsigned>(entry.type)&7U)|0x80U);d3d12_mirror_written(&heap,heap.count)[i]=seq;}
                                 updates->push_back({i,uav,std::move(view),entry.mirror(),0,{},counter_view(entry),seq});
+                                if(heap.direct && live && updates->back().cache && updates->back().view.resource && live->stable_view())updates->back().alive=live->life.share();
                             }
                             std::vector<std::uint32_t> written_ordered;
-                            if(!ordered.empty())for(auto& update:*updates)if(in_order(update.index)){update.ordered=true;written_ordered.push_back(update.index);}
+                            if(!ordered.empty())for(auto& update:*updates)if(in_order(update.index)){update.ordered=true;written_ordered.push_back(update.index);
+                                std::atomic_ref<std::uint8_t>(heap.dirty[update.index]).fetch_or(D3D12State::SlotStates::ordered,std::memory_order_seq_cst);}
                             if(!heap.posted_keep)heap.posted_keep=std::make_shared<D3D12State::ZeroPageArray<std::shared_ptr<void>>>(heap.count);
                             if(updates->empty())return;
-                            native.graphics_post([updates,keeps=heap.posted_keep,textures=heap.mirrors[0],buffers=heap.mirrors[1],counters=heap.counter_mirror?heap.mirrors[2]:nullptr,typed=heap.typed_mirror?heap.mirrors[3]:nullptr](NativeGraphics& backend){
+                            native.graphics_post([updates,keeps=heap.posted_keep,textures=heap.mirrors[0],buffers=heap.mirrors[1],counters=heap.counter_mirror?heap.mirrors[2]:nullptr,typed=heap.typed_mirror?heap.mirrors[3]:nullptr,states=sparse?heap.dirty:D3D12State::SlotStates{}](NativeGraphics& backend){
                                 static const bool use_cache=[] {const auto* text=std::getenv("X64ARM_D3D12_MIRROR_CACHE");return !text || std::string_view(text)!="0";}();
                                 // 連續索引的描述元合併成一次鏡像寫入（每次寫入都要查資源與 Metal 緩衝位址）；順序與內容不變。
                                 // 電馭判客 Benchmark +4.3%；X64ARM_D3D12_MIRROR_RUNS=0 恢復逐項寫入，對照用。
@@ -4971,8 +5365,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                             if(static const bool trace_null=std::getenv("X64ARM_TRACE_D3D12_MIRROR_NULL")!=nullptr;trace_null && update.view.resource && update.view.resource->desc.dimension==1)
                                                 std::fprintf(stderr,"[d3d12_mirror_null] 後端拒絕緩衝描述元 index=%u width=%u first=%u count=%u\n",update.index,update.view.resource->desc.width,update.view.first,update.view.count);
                                         }
-                                        if(cache){cache->resource=update.view.resource->serial;cache->uav=update.uav;cache->texture=texture[0];cache->texture_meta=texture[1];cache->buffer=buffer;cache->keep=keep;cache->valid=true;}
+                                        if(cache && !cache->published.load(std::memory_order_relaxed)){cache->resource=update.view.resource->serial;cache->uav=update.uav;cache->texture=texture[0];cache->texture_meta=texture[1];cache->buffer=buffer;cache->keep=keep;cache->valid=true;}
                                     }
+                                    if(cache && update.alive && cache->valid && !cache->published.load(std::memory_order_relaxed) && cache->resource==update.view.resource->serial){
+                                        cache->alive=update.alive;cache->published.store(true,std::memory_order_release);}
                                     }catch(const std::exception& error){
                                         if(!failure)failure=std::current_exception();
                                         if(static const bool trace_errors=std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS")!=nullptr || d3d12_mirror_history_enabled();trace_errors){
@@ -5040,6 +5436,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                     if(counters)targets.push_back({counters,scatter_data[2],16});if(typed)targets.push_back({typed,scatter_data[3],16});
                                     backend.graphics_write_scattered(scatter_index,targets);
                                 }
+                                // 全部寫入鏡像之後才歸還在途數：直寫端以此確認較舊的更新都已落地。
+                                if(!states.empty())for(const auto& update:*updates)std::atomic_ref<std::uint8_t>(states[update.index]).fetch_sub(D3D12State::SlotStates::posted,std::memory_order_release);
                                 if(failure)std::rethrow_exception(failure);
                             });
                             note_ordered(written_ordered);
@@ -5109,10 +5507,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                     // 計數器鏡像第一次開啟時整個堆積標為待更新（計數器隨 UAV 描述元寫入而標記）。
                     // 型別化緩衝表第一次開啟時整個堆積標為待更新。
                     const auto enable_typed_mirror=[&](D3D12State::Heap& heap){
-                        if(heap.type!=0 || heap.typed_mirror)return;heap.typed_mirror=true;D3D12State::mark_dirty_range(heap,0,heap.count);
+                        if(heap.type!=0 || heap.typed_mirror)return;std::atomic_ref<bool>(heap.typed_mirror).store(true,std::memory_order_seq_cst);D3D12State::mark_dirty_range(heap,0,heap.count);
                     };
                     const auto enable_counter_mirror=[&](D3D12State::Heap& heap){
-                        if(heap.type!=0 || heap.counter_mirror)return;heap.counter_mirror=true;D3D12State::mark_dirty_range(heap,0,heap.count);
+                        if(heap.type!=0 || heap.counter_mirror)return;std::atomic_ref<bool>(heap.counter_mirror).store(true,std::memory_order_seq_cst);D3D12State::mark_dirty_range(heap,0,heap.count);
                     };
                     // CBV 鏡像第一次開啟時整個堆積標為待更新（之後由寫入端逐項標記）。
                     const auto enable_constant_mirror=[&](D3D12State::Heap& heap){
@@ -5399,7 +5797,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                             std::vector<std::array<std::int32_t,4>> list(rects.size()/16);std::memcpy(list.data(),rects.data(),list.size()*16);
                             native.graphics_clear_rects(view,values,flags|graphics_clear_tracked,list);
                         }
-                        tracked_clears.add(view.resource.get());
+                        tracked_clears.add(view.resource.get());std::erase(discarded,view.resource.get());
                     };
                     // 間接命令在執行時讀取，前面的 GPU 寫入／複製因此可產生命令與計數。
                     // 錄製的命令直接依序讀取；bundle 與間接命令展開的命令放 pending，排在目前位置之前執行（不整份複製命令清單）。
@@ -5455,6 +5853,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                         const auto& c=*current;if(trace_d3d12 || trace_graphics_errors)failed_op=std::string(c.op);
                         const auto& v=c.values;const bool graphics=c.op.find("Graphics")!=std::string::npos;auto& roots=graphics?graphics_roots:compute_roots;
                         const auto ends=[&](std::string_view suffix){return c.op.ends_with(suffix);};
+                        try{
+                        if(lane){
+                            // 轉換屏障在只有複製的通道內不需動作；別名屏障與其他命令改走共用佇列。
+                            if(c.op=="ResourceBarrier"sv && (c.data.empty() || !(c.data[0]&4)))continue;
+                            if(c.op!="CopyBufferRegion"sv && c.op!="CopyTextureRegion"sv && c.op!="CopyResource"sv && c.op!="SetMarker"sv && c.op!="BeginEvent"sv && c.op!="EndEvent"sv && c.op!="SetName"sv)leave_lane();
+                        }
                         if(!c.op.starts_with("Draw") && !c.op.starts_with("DispatchMesh") && !c.op.starts_with("IASet") && !c.op.starts_with("RSSet") && !c.op.starts_with("OMSet") &&
                             !c.op.starts_with("SetGraphicsRoot") && !c.op.starts_with("SetComputeRoot") && c.op!="SetPipelineState"sv)++bind_epoch;
                         if(trace_frame_draws){
@@ -5468,7 +5872,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                         }
                         if(predicate_skip && (c.op=="DrawInstanced"sv || c.op=="DrawIndexedInstanced"sv || c.op=="Dispatch"sv || c.op=="DispatchMesh"sv ||
                             c.op=="CopyTextureRegion"sv || c.op=="CopyBufferRegion"sv || c.op=="CopyResource"sv || c.op=="CopyTiles"sv ||
-                            c.op=="ResolveSubresource"sv || c.op=="ClearDepthStencilView"sv || c.op=="ClearRenderTargetView"sv ||
+                            c.op=="ResolveSubresource"sv || c.op=="ResolveSubresourceRegion"sv || c.op=="ClearDepthStencilView"sv || c.op=="ClearRenderTargetView"sv ||
                             c.op=="ClearUnorderedAccessViewUint"sv || c.op=="ClearUnorderedAccessViewFloat"sv || c.op=="ExecuteIndirect"sv))continue;
                         if(c.op=="CopyTiles"sv){
                             // 分塊資源與緩衝之間逐磚複製：每個磚在緩衝內占 64 KiB。緩衝分塊資源展開成連續範圍的 CopyBufferRegion；
@@ -5719,6 +6123,34 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                 out.level=index%levels;out.slice=index/levels;out.format=static_cast<std::uint32_t>(v[4]);return out;};
                             native.graphics_resolve(view(v[0],v[1]),view(v[2],v[3]),static_cast<std::uint32_t>(v[4]));written.insert(v[0]);
                         }
+                        else if(c.op=="ResolveSubresourceRegion"sv){
+                            // (目的, 目的子資源, X, Y, 來源, 來源子資源, 來源矩形, 格式, 模式)。單一取樣來源等同複製；多重取樣色彩以平均解析，
+                            // 只取部分範圍時先解析到暫時貼圖再複製該範圍。深度與最小／最大值解析沒有對應的後端路徑。
+                            const auto view=[&](std::uint64_t object,std::uint64_t subresource){
+                                GraphicsView out;out.resource=gpu_resource(object);if(!out.resource)throw std::invalid_argument("ResolveSubresourceRegion 資源無效");
+                                const auto levels=std::max<std::uint32_t>(out.resource->desc.levels,1);const auto index=static_cast<std::uint32_t>(subresource);
+                                out.level=index%levels;out.slice=index/levels;out.format=static_cast<std::uint32_t>(v[7]);return out;};
+                            const auto target=view(v[0],v[1]),source=view(v[4],v[5]);const auto& from=source.resource->desc;const auto& to=target.resource->desc;
+                            const auto width=std::max(1U,from.width>>source.level),height=std::max(1U,from.height>>source.level);
+                            const auto to_width=std::max(1U,to.width>>target.level),to_height=std::max(1U,to.height>>target.level);
+                            const auto x=static_cast<std::uint32_t>(v[2]),y=static_cast<std::uint32_t>(v[3]);
+                            std::array<std::int32_t,4> rect{0,0,static_cast<std::int32_t>(width),static_cast<std::int32_t>(height)};
+                            if(c.data.size()>=16)std::memcpy(rect.data(),c.data.data(),16);
+                            if(rect[0]<0 || rect[1]<0 || rect[0]>=rect[2] || rect[1]>=rect[3] || static_cast<std::uint32_t>(rect[2])>width || static_cast<std::uint32_t>(rect[3])>height ||
+                               x>to_width || y>to_height || static_cast<std::uint32_t>(rect[2]-rect[0])>to_width-x || static_cast<std::uint32_t>(rect[3]-rect[1])>to_height-y){
+                                report("List.ResolveSubresourceRegion：範圍無效");continue;}
+                            const std::array<std::uint32_t,6> box{static_cast<std::uint32_t>(rect[0]),static_cast<std::uint32_t>(rect[1]),0,static_cast<std::uint32_t>(rect[2]),static_cast<std::uint32_t>(rect[3]),1};
+                            if(from.samples<=1)native.graphics_copy(target,source,{x,y,0},box);
+                            else if(v[8]!=3){report("List.ResolveSubresourceRegion：模式 "+std::to_string(v[8]));continue;}
+                            else if(!x && !y && !box[0] && !box[1] && box[3]==width && box[4]==height && to_width==width && to_height==height)
+                                native.graphics_resolve(target,source,static_cast<std::uint32_t>(v[7]));
+                            else{
+                                GraphicsResourceDesc d;d.dimension=3;d.width=width;d.height=height;d.format=static_cast<std::uint32_t>(v[7]);d.bind=0x28U;
+                                GraphicsView whole;whole.resource=native.graphics_resource(d);whole.format=d.format;
+                                native.graphics_resolve(whole,source,d.format);native.graphics_copy(target,whole,{x,y,0},box);
+                            }
+                            written.insert(v[0]);
+                        }
                         else if(c.op=="ClearRenderTargetView"sv){std::array<float,4> color;std::memcpy(color.data(),c.data.data(),16);clear_view(c.views[0],color,0,std::span(c.data).subspan(16));}
                         else if(c.op=="ClearDepthStencilView"sv){
                             float depth;std::memcpy(&depth,c.data.data(),4);const std::array<float,4> values{depth,static_cast<float>(v[3]&0xffU),0,0};
@@ -5743,13 +6175,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                             const auto& signature=signature_of(graphics_roots);auto& d=draw;
                             // 管線沒有用到的階段清空；用到的階段由 bind 決定沿用或重做。
                             const std::array<bool,6> used_stages{true,static_cast<bool>(p->second.pixel),static_cast<bool>(p->second.geometry),static_cast<bool>(p->second.hull),static_cast<bool>(p->second.domain),mesh_dispatch && p->second.amplification};
-                            for(unsigned i=0;i<draw_extents.size();++i)if(!used_stages[i]){clear_stage(d.stages[i],draw_extents[i]);draw_bindings[i]={};}
+                            for(unsigned i=0;i<draw_extents.size();++i)if(!used_stages[i]){if(d.stages.part(i))clear_stage(d.stages.edit(i),draw_extents[i]);draw_bindings[i]={};}
                             if(p->second.geometry && !p->second.geometry->stream_output.empty())++bind_epoch; // 串流輸出會改變保留緩衝的別名
                             // D3D12_SHADER_VISIBILITY：VS＝1、AMPLIFICATION＝6、MESH＝7。mesh 管線的 MS 放在 stages[0]、AS 放在 stages[5]。
                             if(mesh_dispatch){
-                                bind(d.stages[0],p->second.mesh,graphics_roots,signature,7,p->second,0);
-                                if(p->second.amplification){bind(d.stages[5],p->second.amplification,graphics_roots,signature,6,p->second,5);}
-                            }else{bind(d.stages[0],p->second.shader,graphics_roots,signature,1,p->second,0);}
+                                bind(d.stages.edit(0),p->second.mesh,graphics_roots,signature,7,p->second,0);
+                                if(p->second.amplification){bind(d.stages.edit(5),p->second.amplification,graphics_roots,signature,6,p->second,5);}
+                            }else{bind(d.stages.edit(0),p->second.shader,graphics_roots,signature,1,p->second,0);}
                             d.mesh=mesh_dispatch;d.mesh_groups={};
                             // 診斷：X64ARM_TRACE_D3D12_MESH_INPUTS=1 每 20 秒對 12 次 mesh 繪製列出 MS 階段各 SRV 繫結（格式、first、count、stride、資源大小）
                             // 與資源開頭 32 位元組、first 處 32 位元組（以 4 位元組元素換算），以及 cb0 第 24～25 列。讀回會同步 GPU，只供查資料用。
@@ -5792,11 +6224,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                 }
                             }
                             const auto t1=timing?D3D12Submitter::now_ns():0;
-                            if(p->second.pixel){bind(d.stages[1],p->second.pixel,graphics_roots,signature,5,p->second,1);}
+                            if(p->second.pixel){bind(d.stages.edit(1),p->second.pixel,graphics_roots,signature,5,p->second,1);}
                             // D3D12_SHADER_VISIBILITY：GS＝4、HS＝2、DS＝3。
-                            if(p->second.geometry){bind(d.stages[2],p->second.geometry,graphics_roots,signature,4,p->second,2);}
-                            if(p->second.hull){bind(d.stages[3],p->second.hull,graphics_roots,signature,2,p->second,3);}
-                            if(p->second.domain){bind(d.stages[4],p->second.domain,graphics_roots,signature,3,p->second,4);}
+                            if(p->second.geometry){bind(d.stages.edit(2),p->second.geometry,graphics_roots,signature,4,p->second,2);}
+                            if(p->second.hull){bind(d.stages.edit(3),p->second.hull,graphics_roots,signature,2,p->second,3);}
+                            if(p->second.domain){bind(d.stages.edit(4),p->second.domain,graphics_roots,signature,3,p->second,4);}
                             const auto t2=timing?D3D12Submitter::now_ns():0;
                             if(draw_pipeline!=pipeline){d.layout=p->second.layout;d.blend=p->second.blend;d.depth_state=p->second.depth;d.raster=p->second.raster;d.sample_mask=p->second.sample_mask;d.pipeline_serial=p->second.serial;draw_pipeline=pipeline;}
                             d.indirect.reset();d.indirect_offset=0;d.indirect_count=1;d.indirect_stride=0;d.count=0;d.instances=1;d.start=0;d.base_vertex=0;d.start_instance=0;d.visibility.reset();d.visibility_offset=0;
@@ -5884,8 +6316,17 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                  for(const auto byte:d.raster){std::snprintf(cell,sizeof cell,"%02x",static_cast<unsigned>(byte));raster_hex+=cell;}
                                  std::fprintf(stderr,"[d3d12_mesh_inputs]  state ps=%d mesh_info=%u,%u depth_state=%s raster=%s\n",p->second.pixel?1:0,
                                     d.stages[0].shader?0U:0U,0U,depth_hex.c_str(),raster_hex.c_str());}
-                            }else if(device.pool){auto& slot=device.pool->fill(native,d);if(timing)t4=D3D12Submitter::now_ns();native.graphics_draw_retained(slot.draw);slot.ticket=native.graphics_ticket();}
-                            else native.graphics_draw(d);
+                            }else{
+                                const auto discard_view=[&](GraphicsView& view,bool set){
+                                    if(!view.resource)return;
+                                    if(!set)view.flags&=~graphics_view_discarded;
+                                    else if(std::erase(discarded,view.resource.get()))view.flags|=graphics_view_discarded;};
+                                const bool loads=!discarded.empty();
+                                if(loads){for(auto& view:d.targets)discard_view(view,true);discard_view(d.depth,true);}
+                                if(device.pool){auto& slot=device.pool->fill(native,d);if(timing)t4=D3D12Submitter::now_ns();native.graphics_draw_retained(slot.draw);slot.ticket=native.graphics_ticket();}
+                                else native.graphics_draw(d);
+                                if(loads){for(auto& view:d.targets)discard_view(view,false);discard_view(d.depth,false);}
+                            }
                             // 診斷：逐 pass 傾印的那一幀，每次繪製列出狀態（seq 是所屬段落「after」的序號）：目標數、深度目標、數量、
                             // 視埠、剪裁與混色／深度模板／光柵狀態的原始位元組，用來分辨沒有寫出像素的繪製是被哪個狀態擋下。
                             if(pass_active){
@@ -6126,6 +6567,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                             const bool whole=c.op=="CopyResource"sv;const auto dst=v[0],src=whole?v[1]:v[2];
                             auto& d=bridge.resources.at(dst);auto& s=bridge.resources.at(src);
                             const auto dst_offset=whole?0:v[1],src_offset=whole?0:v[3],size=whole?std::min(d.width,s.width):v[4];
+                            if(lane && !(d.dimension==1 && lane_pair(d,s)))leave_lane();
                             // 診斷（X64ARM_TRACE_D3D12_READBACK=4）：64 KiB 以上的緩衝複製，列出 CPU 端可見內容的非零字數與雜湊（每 16 個字取 1 個）：
                             // 來源在 CPU（上傳）時統計來源，目的在 CPU（讀回）時統計目的目前內容（前一次讀回的結果）。
                             if(static const bool content=[] {const auto* value=std::getenv("X64ARM_TRACE_D3D12_READBACK");return value && std::string_view(value)=="4";}();
@@ -6198,10 +6640,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                             // 不讓 GPU 稍後才讀客體記憶體；用來判定「GPU 執行時來源已被客體改寫」是否為畫面缺漏的成因。
                             if(static const bool snapshot=[] {const auto* value=std::getenv("X64ARM_D3D12_COPY_UPLOAD_SNAPSHOT");return value && std::string_view(value)=="1";}();
                                snapshot && s.cpu && s.host_shared && !d.cpu && !d.reserved && d.gpu && size && dst_offset+size<=UINT32_MAX){
+                                leave_lane();
                                 const auto data=bytes(s.cpu+src_offset,static_cast<std::size_t>(size));
                                 native.graphics_write_region(GraphicsView{d.gpu},data,static_cast<std::uint32_t>(data.size()),static_cast<std::uint32_t>(data.size()),
                                     {static_cast<std::uint32_t>(dst_offset),0,0,static_cast<std::uint32_t>(dst_offset+data.size()),1,1});
                                 continue;
+                            }
+                            if(lane){
+                                if(!size)continue;
+                                GraphicsUpload upload;upload.target=d.gpu;upload.source=s.gpu;upload.source_offset=src_offset;upload.target_offset=dst_offset;upload.size=size;
+                                if(lane_take(std::move(upload)))continue;
                             }
                             if(gpu_destination && size && dst_offset+size<=UINT32_MAX && src_offset+size<=UINT32_MAX){
                                 const auto source=gpu_resource(src,src_offset,size);
@@ -6223,6 +6671,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                             const auto [dst,dst_type,dst_sub]=location(0);const auto [src,src_type,src_sub]=location(48);
                             const auto footprint=[&](std::size_t at){std::uint64_t offset;std::memcpy(&offset,c.data.data()+at+16,8);std::array<std::uint32_t,5> f;std::memcpy(f.data(),c.data.data()+at+24,20);return std::pair{offset,f};};
                             auto& d=bridge.resources.at(dst);auto& s=bridge.resources.at(src);
+                            if(lane && !(d.dimension!=1 && dst_type==0 && src_type==1 && lane_pair(d,s)))leave_lane();
                             if(d.dimension==1)tile_write_prepare(d,dst,0,d.width);
                             const auto x=static_cast<std::uint32_t>(v[1]),y=static_cast<std::uint32_t>(v[2]),z=static_cast<std::uint32_t>(v[3]);
                             const auto source_box=[&](std::array<std::uint32_t,3> extent,std::uint32_t format){
@@ -6290,8 +6739,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                 if(s.host_shared && s.gpu && d.gpu && region[1]<=UINT32_MAX){
                                     GraphicsView view{d.gpu};view.level=level;view.slice=layer;view.flags=dst_part.flags;
                                     if(D3D12Submitter::tracing() && d3d12_submitter_)d3d12_submitter_->stats.texture_copies.fetch_add(1,std::memory_order_relaxed);
+                                    if(lane){
+                                        GraphicsUpload upload;upload.target=d.gpu;upload.source=s.gpu;upload.level=level;upload.slice=layer;
+                                        upload.source_offset=region[0];upload.row=f[4];upload.image=static_cast<std::uint32_t>(region[1]);upload.box=destination;
+                                        if(lane_take(std::move(upload)))continue;
+                                    }
                                     if(native.graphics_copy_buffer_texture(view,GraphicsView{s.gpu},region[0],f[4],static_cast<std::uint32_t>(region[1]),destination,true))continue;
                                 }
+                                leave_lane();
                                 std::vector<std::uint8_t> data(std::size_t{pitch[0]}*pitch[1]*size[2]);
                                 // 來源在 GPU（DEFAULT 堆積）時讀回足跡範圍；CPU 後備則逐列直接讀入，不另配置每列暫存。
                                 std::vector<std::uint8_t> staged;
@@ -6372,8 +6827,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                                 }
                             }else throw std::invalid_argument("CopyTextureRegion 位置型別無效");
                         }
-                        // DiscardResource 只允許內容變為未定義，保留原內容同樣符合語義（與 D3D11 的捨棄相同）。
+                        else if(c.op=="DiscardResource"sv && discard_loads && v.size()>1 && !v[1]){
+                            if(const auto target=bridge.resources.find(v[0]);target!=bridge.resources.end() && target->second.gpu){
+                                const auto& desc=target->second.gpu->desc;
+                                if(desc.dimension==3 && desc.levels<=1 && desc.layers<=1 && (desc.bind&0x60U) && discarded.size()<64 &&
+                                   std::find(discarded.begin(),discarded.end(),target->second.gpu.get())==discarded.end())discarded.push_back(target->second.gpu.get());
+                            }
+                        }
                         else if(c.op=="ResourceBarrier"sv){if(!c.data.empty()){
+                            for(std::size_t i=2;i<v.size() && !discarded.empty();++i)
+                                if(const auto target=bridge.resources.find(v[i]);target!=bridge.resources.end())std::erase(discarded,target->second.gpu.get());
                             if(!tracked_clears.resources.empty()){
                                 if(c.data[0]&4)tracked_clears.settle();
                                 else for(std::size_t i=2;i<v.size() && !tracked_clears.resources.empty();++i){
@@ -6412,18 +6875,22 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                             }
                         }
                         else report("List."+std::string(c.op));
+                        }catch(const std::invalid_argument& error){if(!d3d12_skip_command(c.op,error.what()))throw;note("d3d12_note=略過命令 "+std::string(c.op)+"："+error.what());}
+                        catch(const std::out_of_range& error){if(!d3d12_skip_command(c.op,error.what()))throw;note("d3d12_note=略過命令 "+std::string(c.op)+"："+error.what());}
                     }
                     if(pass_active && pass_draws){pass_dump(pass_target,"after");pass_draws=0;pass_target={};}
                 }
                 // 預設非同步：提交後不等 GPU（CPU 準備下一批與 GPU 執行重疊）；讀回延到此佇列下一個 Signal 完成時。
                 // X64ARM_D3D12_SYNC_SUBMIT=1 回到每次提交都等 GPU 完成的同步模式。
                 static const bool sync_submit=[] {const auto* value=std::getenv("X64ARM_D3D12_SYNC_SUBMIT");return value && std::string_view(value)=="1";}();
-                if(sync_submit){
+                // 全程都在通道內：完成旗標就是這批上傳的；沒有任何複製時沿用佇列先前的狀態。
+                if(lane)submit_lane();
+                else if(sync_submit){
                     native.graphics_flush(true);
                     for(const auto object:written)if(bridge.resources.at(object).reads_back())read_back(object);
                 }else{
                     if(static const bool trace_readback=std::getenv("X64ARM_TRACE_D3D12_READBACK")!=nullptr;trace_readback)frame_written.insert(written.begin(),written.end());
-                    auto& queue_state=bridge.queue_states[self];queue_state.done=native.graphics_fence();
+                    auto& queue_state=bridge.queue_states[self];queue_state.done=native.graphics_fence();queue_state.lane=false;
                     if(upload_race && !race_samples.empty())race_batches.push_back({queue_state.done,std::move(race_samples),race_sequence,d3d12_scene_frames().load(std::memory_order_relaxed),false});
                     for(const auto object:written)if(auto& r=bridge.resources.at(object);r.reads_back()){
                         if(r.host_shared){const std::lock_guard lock(bridge.resource_lock(object));r.gpu_writes=queue_state.done;}else queue_state.readbacks.push_back(object);}
@@ -6434,6 +6901,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d12(GuestState& state,Gue
                 if(static std::atomic<unsigned> printed{0};trace_graphics_errors && !trace_d3d12 && printed.fetch_add(1,std::memory_order_relaxed)<32)
                     std::fprintf(stderr,"[d3d12] ExecuteCommandLists 失敗（%s）：%s\n",failed_op.c_str(),error.what());
                 note(std::string("d3d12_note=ExecuteCommandLists 失敗：")+error.what());
+                // 失敗之前收集的複製仍要執行，與共用佇列上已編入的命令相同。
+                if(lane)try{submit_lane();}catch(const std::exception& failure){note(std::string("d3d12_note=上傳通道提交失敗：")+failure.what());}
             }
             return finish(0);
         }

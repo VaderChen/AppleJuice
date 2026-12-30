@@ -162,9 +162,14 @@ inline bool completed(void* service,std::uint64_t thread,std::string_view kind,c
     }
     return false;
 }
+// 續行所屬的服務種類；不存在時為空。呼叫端用來判斷返回後的收尾是否只碰這條執行緒。
+inline std::string_view pending_kind(void* service,std::uint64_t thread,std::uint64_t id){
+    std::lock_guard lock(contexts_mutex);const auto it=contexts.find(id);
+    return it==contexts.end() || it->second->service!=service || it->second->thread!=thread?std::string_view{}:it->second->kind;
+}
 template<class T,class Factory>
 T invoke(void* service,std::uint64_t thread,GuestState& state,GuestMemory& memory,
-         std::string_view kind,Begin begin,Factory factory){
+         std::string_view kind,Begin begin,Factory factory,bool* suspended=nullptr){
     std::shared_ptr<TypedContext<T>> context;
     {
         std::lock_guard lock(contexts_mutex);
@@ -190,7 +195,11 @@ T invoke(void* service,std::uint64_t thread,GuestState& state,GuestMemory& memor
         catch(...){erase(context->id);throw;}
     }
     state=context->state;
-    if(!context->done())throw Suspended{};
+    if(!context->done()){
+        // 最外層派送可用旗標得知已啟動回呼：例外要逐層回溯，每次約 30～50 微秒，比多數被轉呼叫的服務本身還久。
+        if(suspended){*suspended=true;return T{};}
+        throw Suspended{};
+    }
     erase(context->id);return context->task.take();
 }
 

@@ -284,24 +284,21 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
     std::uint64_t vertices=std::uint64_t{d.start}+d.count;
     id<MTLBuffer> indices=nil;
     if(d.indexed){auto& resource=metal_resource(d.indices);
-        // 要在 CPU 掃索引範圍：只有索引緩衝可能有未完成的 GPU 寫入時才等全部 GPU 工作，否則每個幾何繪製都會把 GPU 排空。
-        // CPU 寫入已在呼叫端完成；待完成的上傳與複製由 gpu_written 記錄，UAV／串流輸出目標一律等待。X64ARM_METAL_GS_INDEX_NOWAIT=0 恢復每次等待。
+        // 要在 CPU 掃索引範圍：CPU 寫入已在呼叫端完成；上傳與複製只等與這段索引重疊、尚未完成的那一次提交；
+        // UAV／串流輸出目標的寫入範圍不明，一律等全部 GPU 工作。X64ARM_METAL_GS_INDEX_NOWAIT=0 恢復每次等待。
         static const bool index_nowait=[] {const auto* value=std::getenv("X64ARM_METAL_GS_INDEX_NOWAIT");return !value || std::string_view(value)!="0";}();
-        if(!index_nowait || resource.gpu_written || (resource.desc.bind&0x90) || !resource.buffer.contents){flush(true);resource.gpu_written=false;}
+        const auto index_bytes=d.index_format==57?2U:4U;const auto index_begin=d.index_offset+std::uint64_t{d.start}*index_bytes;
+        if(!index_nowait || (resource.desc.bind&0x90) || !resource.buffer.contents)flush(true,"geometry_index_uav");
+        else wait_buffer_writes(resource,index_begin,index_begin+std::uint64_t{d.count}*index_bytes,"geometry_index");
         indices=resource.buffer;const auto bytes=d.index_format==57?2U:4U;
         if(std::uint64_t{d.index_offset}+(std::uint64_t{d.start}+d.count)*bytes>resource.desc.width)throw std::invalid_argument("幾何索引範圍越界");vertices=0;
         auto data=static_cast<const std::uint8_t*>(indices.contents)+d.index_offset+std::uint64_t{d.start}*bytes;
         if(d.count){const auto range=graphics_index_range(std::span<const std::uint8_t>(data,std::size_t(d.count)*bytes),bytes);if(std::int64_t{range.minimum}+d.base_vertex<0)throw std::invalid_argument("幾何索引 base vertex 越界");vertices=static_cast<std::uint64_t>(std::int64_t{range.maximum}+d.base_vertex)+1;}
-        graphics_pending_.push_back(d.indices);
     }
     if(vertices>UINT32_MAX || (capture_vs && vertices>UINT64_C(512)*1024*1024/(std::uint64_t{d.instances}*vs.output_varyings.size()*16)) || std::uint64_t{primitives}*d.instances>UINT32_MAX/output_capacity)throw std::bad_alloc{};
     const auto output_vertices=std::uint64_t{primitives}*d.instances*output_capacity;
     const auto input_bytes=vertices*d.instances*vs.output_varyings.size()*16,output_bytes=output_vertices*gs.output_varyings.size()*16;
     if(vertices>UINT32_MAX || output_vertices>UINT32_MAX || input_bytes>512*1024*1024 || output_bytes>512*1024*1024)throw std::bad_alloc{};
-    const auto count_bytes=std::uint64_t{primitives}*d.instances*4;auto lease=reserve_gpu_memory(input_bytes+output_bytes+count_bytes);
-    const auto scratch=[&](std::uint64_t bytes,bool shared)->id<MTLBuffer> {auto holder=graphics_scratch_buffer(bytes,shared);if(!holder)return nil;graphics_pending_.push_back(holder);return holder->buffer;};
-    auto inputs=scratch(input_bytes,false);auto outputs=scratch(output_bytes,!gs.stream_output.empty());auto counts=scratch(count_bytes,true);
-    if(!inputs || !outputs || !counts)throw std::bad_alloc{};pending_leases_.push_back(std::move(lease));
     // 展開（VS 擷取與 GS kernel）只寫自用的暫存緩衝。它讀的緩衝與貼圖沒有在主命令緩衝內被 GPU 寫過時，編進側邊命令緩衝
     //（在主緩衝之前提交，條件與細分相同），不結束主緩衝開著的 render encoder：連續多次幾何繪製（例如逐層寫入體積貼圖）
     // 可留在同一個 pass，不必每次繪製都把整組附件存回再載入。串流輸出要依序接續，留在主緩衝。X64ARM_METAL_GEOMETRY_SIDE=0 關閉。
@@ -312,14 +309,28 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
     const auto samples_textures=[&](const GraphicsStage& stage){return std::any_of(stage.resources.begin(),stage.resources.end(),[](const auto& view){return bool(view.resource);});};
     const auto inputs_written=[&]()->unsigned{
         for(const unsigned stage:{0U,2U})if(const auto reason=stage_inputs_written(d.stages[stage],*d.stages[stage].shader))return 10*(stage+1)+reason;
-        for(const auto& vertex:d.vertices)if(written_in_main(vertex.resource))return 40;
-        return d.indexed && written_in_main(d.indices)?41U:0U;
+        // 頂點只看會讀到的範圍：頂點序號小於 vertices、實例序號小於起始加個數，元素位移上限為 2048。索引範圍在上面掃描前已等到寫入完成。
+        const auto records=std::max(vertices,std::uint64_t{d.start_instance}+d.instances);
+        for(const auto& vertex:d.vertices)if(range_written_in_main(vertex.resource,vertex.offset,vertex.offset+records*vertex.stride+4096))return 40;
+        return 0U;
     };
-    const auto written=inputs_written();
     // 主緩衝還沒建立時沒有先前的寫入，各項檢查自然不成立：展開一樣放側邊緩衝，隨下一個主緩衝一起提交。
-    const unsigned refusal=!side_enabled?1U:!gs.stream_output.empty()?2U:main_gpu_writes_?3U:written?written:
+    const auto refused=[&]()->unsigned{const auto written=inputs_written();return !side_enabled?1U:!gs.stream_output.empty()?2U:main_gpu_writes_?3U:written?written:
         (main_texture_writes_ && (samples_textures(d.stages[0]) || samples_textures(d.stages[2])))?5U:
-        (dump_shaders || (metal_gpu_profile() && !metal_gpu_profile_async()))?6U:0U;
+        (dump_shaders || (metal_gpu_profile() && !metal_gpu_profile_async()))?6U:0U;};
+    auto refusal=refused();
+    // 只因主緩衝內有先前的寫入才不能放側邊：同一個主緩衝內第二次遇到時先提交它（不等待），之後的展開就能放側邊、留在同一個 pass。
+    // 否則連續的幾何繪製每次都要中斷 pass、把整組附件存回再載入。單獨一次的不提交。必須在登記本次繪製的保活物件之前做。
+    // 描述元表不逐項核對（各階段的原因 3），與主緩衝內容無關，提交也不會改變結果。X64ARM_METAL_GEOMETRY_SPLIT=0 關閉。
+    static const bool split=[] {const auto* value=std::getenv("X64ARM_METAL_GEOMETRY_SPLIT");return !value || std::string_view(value)!="0";}();
+    if(split && commands_ && (refusal==3 || refusal==5 || (refusal>=10 && refusal%10!=3))){
+        if(std::exchange(geometry_refused_at_,submissions_+1)==submissions_+1){flush(false,"geometry_split");refusal=refused();}
+    }
+    if(d.indexed)graphics_pending_.push_back(d.indices);
+    const auto count_bytes=std::uint64_t{primitives}*d.instances*4;auto lease=reserve_gpu_memory(input_bytes+output_bytes+count_bytes);
+    const auto scratch=[&](std::uint64_t bytes,bool shared)->id<MTLBuffer> {auto holder=graphics_scratch_buffer(bytes,shared);if(!holder)return nil;graphics_pending_.push_back(holder);return holder->buffer;};
+    auto inputs=scratch(input_bytes,false);auto outputs=scratch(output_bytes,!gs.stream_output.empty());auto counts=scratch(count_bytes,true);
+    if(!inputs || !outputs || !counts)throw std::bad_alloc{};pending_leases_.push_back(std::move(lease));
     const bool side=!refusal;
     if(auto* trace=metal_pass_trace()){
         unsigned marked=0,total=0;for(const unsigned stage:{0U,2U})for(const auto& constant:d.stages[stage].constants)if(constant){++total;if(metal_resource(constant).gpu_write_mark==submissions_+1)++marked;}
@@ -344,14 +355,15 @@ MetalGeometryDraw MetalGl::graphics_geometry(const GraphicsDraw& d,MTLVertexDesc
     else [capture drawPrimitives:MTLPrimitiveTypePoint vertexStart:d.start vertexCount:d.count instanceCount:d.instances baseInstance:d.start_instance];if(capture_scope)capture_scope->end();
     }
     id<MTLComputeCommandEncoder> compute=nil;std::optional<MetalEncoderScope> compute_scope;
-    if(side){if(!side_compute_){side_compute_=[side_buffer(side_commands_) computeCommandEncoder];if(!side_compute_)throw std::runtime_error("Metal command encoder 建立失敗");metal_chain_wait(side_compute_);}compute=side_compute_;}
+    // 側邊的展開彼此獨立：各寫自己的暫存緩衝，讀的資源在主緩衝內沒有寫入，著色器也沒有 UAV（有就不放側邊），因此可以同時執行。
+    if(side){if(!side_compute_){side_compute_=[side_buffer(side_commands_) computeCommandEncoderWithDispatchType:MetalAlternate::instance().on("geometry_serial",false)?MTLDispatchTypeSerial:MTLDispatchTypeConcurrent];if(!side_compute_)throw std::runtime_error("Metal command encoder 建立失敗");metal_chain_wait(side_compute_);}compute=side_compute_;}
     else{compute=[commands_ computeCommandEncoder];compute_scope.emplace(compute);}
     [compute setComputePipelineState:p->expand];graphics_bind(nil,compute,d.stages[2],false);
     const std::array<std::uint32_t,8> args{static_cast<std::uint32_t>(vertices),primitives,d.instances,d.start,d.index_offset,d.indexed?(d.index_format==57?2U:4U):0U,static_cast<std::uint32_t>(d.base_vertex),d.topology};
     [compute setBuffer:inputs offset:0 atIndex:p->input_buffer];[compute setBuffer:indices?indices:inputs offset:0 atIndex:p->index_buffer];[compute setBuffer:outputs offset:0 atIndex:p->output_buffer];[compute setBuffer:counts offset:0 atIndex:p->counts_buffer];[compute setBytes:args.data() length:sizeof(args) atIndex:p->params_buffer];
     [compute dispatchThreads:MTLSizeMake(std::uint64_t{primitives}*d.instances,1,1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64,p->expand.maxTotalThreadsPerThreadgroup),1,1)];if(compute_scope)compute_scope->end();
     if(!gs.stream_output.empty() && !graphics_stream_output(d,gs,outputs,primitives*d.instances,output_capacity,output_width)){
-        flush(true);metal_stream_output(d,gs,static_cast<const std::uint8_t*>(outputs.contents),static_cast<const std::uint32_t*>(counts.contents),primitives*d.instances,output_capacity,output_width);
+        flush(true,"stream_output");metal_stream_output(d,gs,static_cast<const std::uint8_t*>(outputs.contents),static_cast<const std::uint32_t*>(counts.contents),primitives*d.instances,output_capacity,output_width);
     }
     return {p->draw,outputs,static_cast<unsigned>(output_vertices),output_width==1?MTLPrimitiveTypePoint:output_width==2?MTLPrimitiveTypeLine:MTLPrimitiveTypeTriangle,side};
 }}

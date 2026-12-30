@@ -50,7 +50,7 @@ Blob adapters(const NetworkConfiguration& config,bool x86){
     for(const auto& item:config.interfaces){
         if(item.type==24)continue; // GetAdaptersInfo 排除 loopback，只提供 IPv4 資料。
         const auto at=w.allocate(x86?640:704);if(previous)w.pointer(*previous,at);previous=at;
-        text(w.result.bytes,at+(x86?8:12),260,item.name);
+        text(w.result.bytes,at+(x86?8:12),260,network_adapter_name(item.name));
         text(w.result.bytes,at+(x86?268:272),132,item.description.empty()?item.name:item.description);
         const auto physical=x86?404U:408U;
         put(w.result.bytes,at+physical-4,std::min<std::size_t>(8,item.physical.size()),4);
@@ -92,7 +92,7 @@ Blob fixed_info(const NetworkConfiguration& config,bool x86){
 }
 std::vector<std::uint8_t> interface_row(const NetworkInterface& item){
     std::vector<std::uint8_t> bytes(860);
-    const auto name=utf16_bytes(utf8_to_utf16(item.name).substr(0,255));std::copy(name.begin(),name.end(),bytes.begin());
+    const auto name=utf16_bytes(utf8_to_utf16("\\DEVICE\\TCPIP_"+network_adapter_name(item.name)));std::copy(name.begin(),name.end(),bytes.begin());
     put(bytes,512,item.index,4);put(bytes,516,item.type,4);put(bytes,520,item.mtu,4);
     put(bytes,524,std::min<std::uint64_t>(UINT32_MAX,item.speed),4);
     put(bytes,528,std::min<std::size_t>(8,item.physical.size()),4);

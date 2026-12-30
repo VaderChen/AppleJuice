@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <span>
@@ -180,6 +181,8 @@ public:
     std::uint32_t delete_volume_mount(std::string path);
     OpenHostFile open_directory_observer(std::string path);
     DirectorySnapshot list(std::string path);
+    // 列舉非根目錄時檔案系統先傳回的「.」與「..」（中繼資料為目錄本身與上層目錄）；磁碟、磁碟區與共用根目錄沒有這兩項。
+    std::vector<DirectoryEntry> dot_entries(std::string path);
     DirectorySnapshot streams(std::string path);
     DirectorySnapshot streams(const HostFile&);
     // 只為 include(name) 為真的項目查詢中繼資料；結果等同完整列舉後依名稱過濾，部分結果不寫入快取。
@@ -263,6 +266,21 @@ private:
     std::map<std::string,std::filesystem::path> readonly_files_;
     std::map<std::string,std::filesystem::path> readonly_mounts_;
     bool readonly_descendants(std::string_view key) const;
+    // 唯讀掛載與主程式目錄的來源解析器依宿主目錄重複使用：建立一份要開啟、固定並正規化根目錄，約占一次查找的四成。
+    // 只用於 resolve／resolve_mapped；宿主目錄換成另一個 inode 時重建。同一份正在使用時（巢狀查找或其他執行緒）另建一份。
+    struct SourceFiles {
+        struct Item;
+        std::map<std::string,std::shared_ptr<Item>> items;
+        std::mutex mutex;
+        SourceFiles()=default;
+        SourceFiles(const SourceFiles&) {} // 解析器的複本不共用來源。
+        SourceFiles& operator=(const SourceFiles&) {const std::lock_guard guard(mutex);items.clear();return *this;}
+    };
+    class SourceLease;
+    mutable SourceFiles source_files_;
+    SourceLease source_files(const std::filesystem::path& host) const;
+    // 主程式目錄本來就是磁碟映射的同一個目錄，且 key 沒有被唯讀掛載接管：主路徑已在這裡找過，不必再找一次。
+    bool application_source_mapped(const std::string& key,const std::string& prefix,const std::filesystem::path& host) const;
     std::map<std::string,std::filesystem::path> application_sources_;
     bool writable_{};
     bool dos_path_normalization_{};

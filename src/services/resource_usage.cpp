@@ -22,6 +22,7 @@
 #ifdef __APPLE__
 #include "x64arm/resource_cache.hpp"
 #include <libproc.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #endif
 
@@ -167,6 +168,13 @@ struct ResourceUsageReporter::Impl {
         json<<",\"gpuTimingAvailable\":"<<(available?"true":"false")<<",\"memoryBytes\":";
         if (process.memory_available) json<<process.memory_bytes; else json<<"null";
 #ifdef __APPLE__
+        {   // 系統對實體占用的分項：總量減去這幾項，就是裝置映射與頁表等其他部分。
+            task_vm_info_data_t info{};mach_msg_type_number_t words=TASK_VM_INFO_COUNT;
+            if(::task_info(mach_task_self(),TASK_VM_INFO,reinterpret_cast<task_info_t>(&info),&words)==KERN_SUCCESS && words>=TASK_VM_INFO_REV3_COUNT)
+                json<<",\"memoryLedger\":{\"footprint\":"<<info.phys_footprint<<",\"anonymous\":"<<info.internal<<",\"compressed\":"<<info.compressed
+                    <<",\"graphics\":"<<info.ledger_tag_graphics_footprint<<",\"graphicsCompressed\":"<<info.ledger_tag_graphics_footprint_compressed
+                    <<",\"nonvolatile\":"<<info.ledger_purgeable_nonvolatile<<",\"reusable\":"<<info.reusable<<'}';
+        }
         {   // 同一份每 3 秒覆寫的快照；固定欄位，不另建逐筆快取歷史。
             const auto resource=generated_resource_cache_stats();
             json<<",\"generatedResourceCache\":{\"stores\":"<<resource.stores<<",\"entries\":"<<resource.entries

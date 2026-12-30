@@ -16,7 +16,7 @@ if(name=="MakeVideoOutput"){
     require(!window || gui_.windows.contains(window),0x80070578U);
     MfVideoOutputLayout layout{};
     memory.read(GuestAddress{arg(2)},{reinterpret_cast<std::uint8_t*>(&layout),sizeof(layout)});
-    target->video_output->show(native_gui_ && window ? native_gui_->graphics_view(window) : nullptr,layout);
+    target->video_output->show(native_gui_ && window ? claim_graphics_view(window) : nullptr,layout);
 }else if(name=="ResetVideoOutput"){
     const auto target=object(arg(0),mf::VideoOutputState);
     if(d(2))target->video_output->clear();else target->video_output->remove(d(1));

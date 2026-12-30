@@ -63,7 +63,7 @@ python3 scripts/build_launcher.py --jobs 4
 
 [はじめに](../../docs/getting-started.md) · [Launcher の操作](../../docs/launcher.md) · [ビルドとパッケージ化](../../docs/build-and-release.md) · [実行と互換性](../../docs/realworld-support.md) · [GPU メモリ](../../docs/gpu-memory.md) · [Geekbench の実行方法](../../docs/geekbench7-single-core.md) · [ドキュメント一覧](../../docs/README.md)
 
-詳細な使用ドキュメントは現在、繁体中国語で提供しています。x64 OpenCL は macOS OpenCL.framework、Vulkan は Vulkan loader／MoltenVK を使用します。要件と制限は [OpenCL／Vulkan](../../docs/opencl-vulkan-support.md) を参照してください。
+詳細な使用ドキュメントは現在、繁体中国語で提供しています。x64 OpenCL は macOS OpenCL.framework、x64 Vulkan はアプリに同梱の MoltenVK を使用するため、別途インストールは不要です。要件と制限は [OpenCL／Vulkan](../../docs/opencl-vulkan-support.md) を参照してください。
 
 ### CPU とマルチコア
 
@@ -110,7 +110,7 @@ AppleJuice は開発中です。Windows 全体、すべてのアプリケーシ�
 
 - **2 倍拡大表示**：メイン画面のスイッチから、macOS ネイティブの MetalFX 空間アップスケーラーで出力を 2 倍に拡大します。ゲーム側の対応は不要です。
 - **フレーム補間**：本プロジェクトが別途 macOS ネイティブの VideoToolbox を使い、完成した前後の画像から中間画像を生成します。ゲームから深度やモーションベクトルを受け取る必要はありません。macOS 26 以降と対応デバイスが必要で、入力は最大 1920×1080 です。ゲーム自体の更新頻度は増えません。
-- **ゲーム内 XeSS**：ゲームが XeSS を提供する場合は MetalFX テンポラルアップスケーリングへ変換できます。この経路では Launcher のフレーム補間と 2 倍拡大を自動的に停止し、ゲームのアップスケーラーの出力を表示します。
+- **ゲーム内 XeSS と FSR**：ゲームが XeSS または FSR のアップスケーリングを提供する場合は、MetalFX テンポラルアップスケーリングで処理します。ゲームの設定で XeSS または FSR を選ぶと使用でき、ほかの設定には影響しません。この経路では Launcher のフレーム補間と 2 倍拡大を自動的に停止し、ゲームのアップスケーラーの出力を表示します。
 
 ### マルチチャンネル HRTF ヘッドフォン再生
 

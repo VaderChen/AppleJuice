@@ -1680,7 +1680,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_opengl(GuestState& state,Gu
         if(c.pixel_format!=opengl_.pixel_formats.at(arg(0))){last_error_=wgl_incompatible_device_contexts;return finish(0);}
         const auto& w=gui_.windows.at(window);
         const auto width=std::max(1U,w.width),height=std::max(1U,w.height);
-        try{c.native->drawable(native_gui_?native_gui_->graphics_view(window):nullptr,width,height);}
+        try{c.native->drawable(native_gui_?claim_graphics_view(window):nullptr,width,height);}
         catch(const std::bad_alloc&){last_error_=8;return finish(0);}
         c.native->bind();const auto interval=window_interval(window);
         if(c.interval!=interval && !c.native->swap_interval(interval)){last_error_=31;return finish(0);}
@@ -1719,7 +1719,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_opengl(GuestState& state,Gu
         if(c.beginning){error(c,invalid_operation);last_error_=87;return finish(0);}
         const auto present=[&](){
             const auto& window=gui_.windows.at(c.window);
-            try{c.native->drawable(native_gui_?native_gui_->graphics_view(c.window):nullptr,std::max(1U,window.width),std::max(1U,window.height));}
+            try{c.native->drawable(native_gui_?claim_graphics_view(c.window):nullptr,std::max(1U,window.width),std::max(1U,window.height));}
             catch(const std::bad_alloc&){last_error_=8;return false;}
             const auto interval=window_interval(c.window);
             if(c.interval!=interval && !c.native->swap_interval(interval)){last_error_=31;return false;}

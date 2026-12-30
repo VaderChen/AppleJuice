@@ -51,7 +51,7 @@ id<MTLDepthStencilState> cached_depth_state(const MetalDepthSpec& spec){
     auto state=[device_ newDepthStencilStateWithDescriptor:spec.make()];if(!state)throw std::bad_alloc{};++depth_state_builds_;
     depth_states_.put(state_cache_key(key),state);return state;
 }
-std::shared_ptr<MetalSampler> cached_sampler(MTLSamplerDescriptor* descriptor){
+std::shared_ptr<MetalSampler> cached_sampler(MTLSamplerDescriptor* descriptor,std::span<const std::uint8_t> bytes={}){
     const bool cached=immutable_state_cache_enabled() && !descriptor.label;
     std::array<std::uint64_t,16> key{};
     if(cached){
@@ -64,6 +64,7 @@ std::shared_ptr<MetalSampler> cached_sampler(MTLSamplerDescriptor* descriptor){
         if(const auto found=sampler_states_.get(state_cache_key(key))){++sampler_state_hits_;return *found;}
     }
     auto state=std::make_shared<MetalSampler>();state->sampler=[device_ newSamplerStateWithDescriptor:descriptor];if(!state->sampler)throw std::invalid_argument("Metal 取樣器不合法");++sampler_state_builds_;
+    if(bytes.size()==state->state.size()){std::ranges::copy(bytes,state->state.begin());state->described=true;}
     if(cached)sampler_states_.put(state_cache_key(key),state,sizeof(MetalSampler));return state;
 }
 id<MTLSamplerState> cached_sampler_state(MTLSamplerDescriptor* descriptor){return cached_sampler(descriptor)->sampler;}

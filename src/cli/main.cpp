@@ -897,6 +897,11 @@ int main(int argc, char** argv) {
                 }
                 std::clog<<"program_compatibility gpu_vendor="<<std::getenv("X64ARM_GPU_VENDOR_ID")<<'\n';
             }
+            if(program && program->d3d12_feature_level){
+                const auto* requested=std::getenv("X64ARM_D3D12_FEATURE_LEVEL");
+                if(!requested || !*requested){char text[16];std::snprintf(text,sizeof(text),"%x",program->d3d12_feature_level);::setenv("X64ARM_D3D12_FEATURE_LEVEL",text,1);}
+                std::clog<<"program_compatibility d3d12_feature_level="<<std::getenv("X64ARM_D3D12_FEATURE_LEVEL")<<'\n';
+            }
             if(program && !program->guest_environment.empty()){
                 // 個別程式的初始環境變數（services/guest_environment_request.hpp）：明確設定的排在後面、同名時優先；子程序沿用同一份。
                 const auto* requested=std::getenv("X64ARM_GUEST_ENVIRONMENT");
@@ -1077,7 +1082,7 @@ int main(int argc, char** argv) {
                 }
                 program.services.import_crt_startup(program.state,program.memory);
             }
-            if(startup_suspended)program.services.after_instructions(program.state,program.memory,0);
+            if(startup_suspended){program.services.prepare_suspended_start(program.state);program.services.after_instructions(program.state,program.memory,0);}
             // CreateProcess 只需程序與初始執行緒已建立，不等子程序初始化；父程序在就緒後還要等子程序
             // 處理恢復執行緒的遠端請求。原生 GUI 後端（約 0.1 秒）因此改在暫停等待結束之後、
             // PE 載入完成與客體執行之前建立：暫停期間不執行客體碼也不會有視窗，父程序不再為它阻塞。

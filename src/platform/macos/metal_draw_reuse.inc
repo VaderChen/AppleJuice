@@ -134,7 +134,7 @@ void MetalGl::finish_draw_timing(const std::array<std::uint64_t,6>& marks){
     for(std::size_t i=0;i<marks.size();++i)draw_time_ns_[i]+=(i+1<marks.size()?marks[i+1]:end)-marks[i];
     ++draw_time_count_;
 }
-std::array<std::uint32_t,11> MetalGl::OpenTarget::fields(const GraphicsView& v){return {v.format,v.level,v.levels,v.slice,v.slices,v.first,v.count,v.flags,v.dimension,v.stride,v.swizzle};}
+std::array<std::uint32_t,11> MetalGl::OpenTarget::fields(const GraphicsView& v){return {v.format,v.level,v.levels,v.slice,v.slices,v.first,v.count,v.flags&~graphics_view_discarded,v.dimension,v.stride,v.swizzle};}
 // 記錄的資源由本批次保留到 encoder 結束，指標相同即同一物件；底層紋理被更換時不符。
 bool MetalGl::OpenTarget::matches(const GraphicsView& v)const{
     if(resource!=v.resource.get())return false;

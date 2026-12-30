@@ -19,6 +19,6 @@ Choose **Run once** in the Launcher and select **SteamSetup.exe** in the macOS f
 
 **A game opens a window and stops.** Check its exact edition, architecture and rating in the [tested list](https://vaderchen.github.io/AppleJuice/tested/?lang=en). Confirm its working directory and required game files. Include the last relevant redacted log lines when reporting a failure.
 
-**Why is frame interpolation unavailable?** It requires a supported device on macOS 26 or later, with input up to 1920 × 1080. In-game XeSS mapped to temporal MetalFX takes precedence over Launcher interpolation and 2× upscaling.
+**Why is frame interpolation unavailable?** It requires a supported device on macOS 26 or later, with input up to 1920 × 1080. In-game XeSS or FSR upscaling mapped to temporal MetalFX takes precedence over Launcher interpolation and 2× upscaling.
 
 **How do I upgrade or uninstall?** Quit games and the Launcher. To upgrade, replace the app in Applications with the verified new version. To uninstall, move the app to Trash. Your mapped games and saves may live elsewhere. The default Launcher data folder is `~/Library/Application Support/Win64Launcher`. Back up any files you wish to keep before removing data separately.

@@ -55,16 +55,16 @@
                 if(!u32(3)){adapt(3,original_arg(4));symbol="CheckMultisampleQualityLevels";}
             }else if(symbol=="CopySubresourceRegion1" || symbol=="UpdateSubresource1"){
                 // D3D11_COPY_NO_OVERWRITE／DISCARD 是驅動提示；共用路徑本來就保留其餘內容。
-                const bool copy=symbol=="CopySubresourceRegion1";if(u32(copy?9:7)&~3U)throw std::invalid_argument("無效的複製旗標");
+                const bool copy=symbol=="CopySubresourceRegion1";if(u32(copy?9:7)&~3U)throw D3D11CallRejected("無效的複製旗標");
                 if(!copy)partial_constant_update=true;
                 symbol=copy?"CopySubresourceRegion":"UpdateSubresource";
             }else if(symbol.size()==21 && symbol.ends_with("SetConstantBuffers1")){
                 // FirstConstant／NumConstants 以 16 個常數為單位對齊（256 位元組），每個範圍最多 4096 個常數。
                 const std::uint32_t start=u32(1),count=u32(2);const auto first=arg(4),number=arg(5);
-                if(!first!=!number)throw std::invalid_argument("FirstConstant 與 NumConstants 必須同時提供");
+                if(!first!=!number)throw D3D11CallRejected("FirstConstant 與 NumConstants 必須同時提供");
                 std::vector<std::uint32_t> firsts(count),numbers(count);
                 if(first && count<=14){for(unsigned i=0;i<count;++i){firsts[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{first+i*4},32));numbers[i]=static_cast<std::uint32_t>(memory.load(GuestAddress{number+i*4},32));
-                    if((firsts[i]&15U) || (numbers[i]&15U) || numbers[i]>4096)throw std::invalid_argument("常數緩衝範圍未對齊或超過 4096 個常數");}}
+                    if((firsts[i]&15U) || (numbers[i]&15U) || numbers[i]>4096)throw D3D11CallRejected("常數緩衝範圍未對齊或超過 4096 個常數");}}
                 const auto context_address=original_arg(0);const auto stage=stage_index(symbol);
                 finish_adapter=[&,context_address,stage,start,count,firsts,numbers]{
                     auto context=typed(context_address,Kind::Context);

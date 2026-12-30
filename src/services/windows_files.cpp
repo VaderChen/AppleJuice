@@ -125,9 +125,18 @@ std::pair<std::uint32_t,DirectorySearch> find_directory(ReadOnlyFiles& files,std
     // 搜尋的目錄本身不存在時 Windows 回 ERROR_PATH_NOT_FOUND（目錄存在但沒有符合的項目才是 ERROR_FILE_NOT_FOUND）。
     if(directory.error)return {directory.error==2?3U:directory.error,{}};
     DirectorySearch search;
+    const bool own=find_matches(expression,u".",case_sensitive),upper=find_matches(expression,u"..",case_sensitive);
+    if(own || upper)for(auto& entry:files.dot_entries(parent))if(entry.name=="."?own:upper)search.entries.push_back(std::move(entry));
     for(const auto& entry:directory.entries)
         if((!directories_only || (entry.metadata.attributes&0x10)) && find_matches(expression,utf8_to_utf16(entry.name),case_sensitive))search.entries.push_back(entry);
     const auto error=search.entries.empty()?2U:0U;return {error,std::move(search)};
+}
+// 目錄控制代碼的列舉（NtQueryDirectoryFile、GetFileInformationByHandleEx）：完整快照，開頭是「.」與「..」。
+DirectorySnapshot handle_directory(ReadOnlyFiles& files,const std::string& path) {
+    auto listing=files.list(path);if(listing.error)return listing;
+    auto dots=files.dot_entries(path);
+    listing.entries.insert(listing.entries.begin(),std::make_move_iterator(dots.begin()),std::make_move_iterator(dots.end()));
+    return listing;
 }
 enum class CrtFindAction {First,Next,Close};
 struct CrtFindEntry {
@@ -872,7 +881,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
                 // 無游標模式不保留另一份快照；重新掃描則刷新既有列舉狀態。
                 std::vector<DirectoryEntry> temporary_entries;
                 if(!status && (stateless || restart || !file.directory->loaded)){
-                    auto entries=filesystem_.list(file.path);status=nt_error(entries.error);
+                    auto entries=handle_directory(filesystem_,file.path);status=nt_error(entries.error);
                     if(!status){
                         if(stateless)temporary_entries=std::move(entries.entries);
                         else {file.directory->entries=std::move(entries.entries);file.directory->loaded=true;}
@@ -1283,7 +1292,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
             else {
                 const bool restart=kind==11 || kind==15,both=kind==10 || kind==11;
                 if (restart || !file.directory->loaded) {
-                    auto entries=filesystem_.list(file.path);
+                    auto entries=handle_directory(filesystem_,file.path);
                     if (entries.error) {fail(entries.error);arg.return_to(state,result);return std::nullopt;}
                     file.directory->entries=std::move(entries.entries);file.directory->loaded=true;
                 }
@@ -1292,7 +1301,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_file(GuestState& state,Gues
                 std::size_t previous=0;
                 const auto put=[&](std::size_t at,std::uint64_t value,unsigned width) {for (unsigned i=0;i<width;++i) bytes.at(at+i)=static_cast<std::uint8_t>(value>>(i*8));};
                 while (cursor<file.directory->entries.size()) {
-                    const auto& entry=file.directory->entries[cursor];auto name=utf16_bytes(utf8_to_utf16(entry.name));name.resize(name.size()-2);const auto extent=(fixed+name.size()+7)&~std::size_t{7};
+                    const auto& entry=file.directory->entries[cursor];
+                    // 與 NtQueryDirectoryFile 共用同一個開啟物件：第一次查詢指定的名稱樣式對之後的列舉一律有效。
+                    if(file.directory->pattern && !find_matches(*file.directory->pattern,utf8_to_utf16(entry.name),false)){++cursor;continue;}
+                    auto name=utf16_bytes(utf8_to_utf16(entry.name));name.resize(name.size()-2);const auto extent=(fixed+name.size()+7)&~std::size_t{7};
                     if (extent>capacity-bytes.size()) break;
                     const auto offset=bytes.size();bytes.resize(offset+extent);
                     if (offset) put(previous,offset-previous,4);previous=offset;const auto& info=entry.metadata;

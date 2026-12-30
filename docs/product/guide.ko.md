@@ -63,7 +63,7 @@ python3 scripts/build_launcher.py --jobs 4
 
 [시작하기](../../docs/getting-started.md) · [Launcher 사용법](../../docs/launcher.md) · [빌드와 패키징](../../docs/build-and-release.md) · [실행과 호환성](../../docs/realworld-support.md) · [GPU 메모리](../../docs/gpu-memory.md) · [Geekbench 실행 방법](../../docs/geekbench7-single-core.md) · [문서 목록](../../docs/README.md)
 
-상세 사용 문서는 현재 번체 중국어로 제공됩니다. x64 OpenCL과 Vulkan은 각각 macOS OpenCL.framework 및 Vulkan loader/MoltenVK를 사용합니다. 요구 사항과 제한은 [OpenCL/Vulkan](../../docs/opencl-vulkan-support.md)을 참고하세요.
+상세 사용 문서는 현재 번체 중국어로 제공됩니다. x64 OpenCL은 macOS OpenCL.framework를 사용하고, x64 Vulkan은 앱에 포함된 MoltenVK를 사용하므로 별도로 설치할 필요가 없습니다. 요구 사항과 제한은 [OpenCL/Vulkan](../../docs/opencl-vulkan-support.md)을 참고하세요.
 
 ### CPU와 멀티코어
 
@@ -110,7 +110,7 @@ AppleJuice가 화면 표시 및 오디오 출력 단계에서 기본 제공하�
 
 - **2배 확대 표시**: 메인 화면 스위치로 macOS 네이티브 MetalFX 공간 업스케일러를 사용해 게임 출력을 2배로 확대합니다. 게임 자체의 업스케일링 지원은 필요하지 않습니다.
 - **프레임 보간**: 본 프로젝트가 별도로 macOS 네이티브 VideoToolbox를 이용해 완성된 두 프레임 사이에 중간 화면을 생성합니다. 게임의 깊이 정보나 모션 벡터가 필요하지 않습니다. macOS 26 이상과 지원 장치가 필요하며 입력은 최대 1920×1080입니다. 게임 자체의 업데이트 빈도는 높아지지 않습니다.
-- **게임 내 XeSS**: 게임이 XeSS를 제공하면 MetalFX 시간적 업스케일링으로 연결할 수 있습니다. 이 경로가 켜지면 Launcher의 프레임 보간과 2배 확대를 자동으로 끄고 게임 업스케일러 출력을 표시합니다.
+- **게임 내 XeSS 및 FSR**: 게임이 XeSS 또는 FSR 업스케일링을 제공하면 MetalFX 시간적 업스케일링으로 처리합니다. 게임 설정에서 XeSS 또는 FSR을 선택하면 사용되며, 다른 설정에는 영향을 주지 않습니다. 이 경로가 켜지면 Launcher의 프레임 보간과 2배 확대를 자동으로 끄고 게임 업스케일러 출력을 표시합니다.
 
 ### 다채널 HRTF 헤드폰 시뮬레이션
 

@@ -165,8 +165,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_overlapped_result(GuestStat
         }
         if(socket)poll_network_io(memory);
         else if(notification!=address_notifications_.end())poll_address_notifications(memory);
-        else {if(files_.at(arg(0)).metadata.attributes&0x10U)poll_directory_notifications();poll_file_io(memory);}
+        else if(!local_plain_service_){if(files_.at(arg(0)).metadata.attributes&0x10U)poll_directory_notifications();poll_file_io(memory);}
         const auto status=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(1)},bits));
+        // 協調者本地只取回已完成的結果；還在進行的要求可能要登記等待，交回完整路徑。
+        if(local_plain_service_ && status==0x103U)throw LocalServiceRefused{};
         if(status==0x103) {
             const auto timeout=extended?static_cast<std::uint32_t>(arg(3)):static_cast<std::uint32_t>(arg(3))?UINT32_MAX:0U;
             if(!timeout || (resumed && thread.wait.signaled))return done(0,996);
@@ -1367,10 +1369,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
                    symbol == "ReadFileEx" || symbol == "WriteFileEx" || symbol == "TransactNamedPipe" ||
                    symbol == "FlushFileBuffers" || symbol == "WaitCommEvent") {
             const auto previous = std::find_if(pending_file_io_.begin(), pending_file_io_.end(), [&](const auto &io) {
-                return (!io.overlapped || ((file->second.serial || file->second.hid) && io.blocking)) &&
+                return (!io.overlapped || io.blocking) && io.kind != PendingFileIo::Kind::Lock &&
                        io.thread == threads_.current && io.handle == arg(0);
             });
             if (previous != pending_file_io_.end()) {
+                // 同步 I/O 阻塞後恢復的執行緒：結果與等待狀態由完整路徑交付。
+                if (local_plain_service_)
+                    throw LocalServiceRefused{};
                 if (!previous->done)
                     throw HostCallFault("管道尚未完成卻恢復執行緒");
                 const auto completed = previous->result;
@@ -1500,6 +1505,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
                     if (io.hid)
                         io.blocking =
                             !io.overlapped || (file->second.mode & 0x30) || io.kind == PendingFileIo::Kind::Flush;
+                    // NtReadFile／NtWriteFile 一律帶內部的 OVERLAPPED；以同步模式開啟的管道仍要等到完成才返回，不可回 STATUS_PENDING。
+                    if (io.native_iosb && file->second.pipe && (file->second.mode & 0x30))
+                        io.blocking = true;
                     if (file->second.serial) {
                         std::vector<std::uint8_t> data(io.kind == PendingFileIo::Kind::Read ? io.output_size
                                                                                             : io.input_size);
@@ -1559,6 +1567,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_file_io(GuestState &state, 
                         else
                             fail(997);
                     } else {
+                        // 協調者本地只收立即可完成的同步管道讀寫；其他端點搶先取走資料或占滿佇列才會到這裡，這時尚未傳輸任何位元組，
+                        // 撤回要求後由完整路徑重做並登記等待。
+                        if (local_plain_service_ && !current->pipe_write.end) {
+                            pending_file_io_.erase(current);
+                            set_file_io_signaled(io.handle, true);
+                            throw LocalServiceRefused{};
+                        }
                         auto &thread = threads_.items.at(threads_.current);
                         thread.status = ThreadStatus::Waiting;
                         thread.wait = {};

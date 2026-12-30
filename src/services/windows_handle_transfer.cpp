@@ -1,3 +1,4 @@
+#include "session_reclaim.hpp"
 #include "x64arm/unicode.hpp"
 #include "system_object_identity.hpp"
 #include "unix_socket_endpoint.hpp"
@@ -204,7 +205,7 @@ std::string endpoint(const std::string& directory,std::uint32_t pid){return dire
 // connect 只在建立時做一次，之後每則訊息不再經過 connect／disconnect 與全系統權杖。對方端點檔帶 owner 執行位元（0700）
 // 表示接受逐對 socket；舊版引擎（0600）照舊以路徑定址往來。X64ARM_TRANSFER_PEER_SOCKETS=0 停用（對照與診斷）。
 struct PeerSocket {
-    int descriptor{-1};std::string bound;
+    int descriptor{-1};std::uint32_t target{};std::string bound;
     PeerSocket()=default;PeerSocket(const PeerSocket&)=delete;PeerSocket& operator=(const PeerSocket&)=delete;
     ~PeerSocket(){if(descriptor>=0)::close(descriptor);if(!bound.empty())(void)::unlink(bound.c_str());}
 };
@@ -246,7 +247,7 @@ std::shared_ptr<PeerSocket> open_peer_socket(const std::string& directory,std::u
     peer->descriptor=::socket(AF_UNIX,SOCK_DGRAM,0);if(peer->descriptor<0)return nullptr;
     (void)::fcntl(peer->descriptor,F_SETFD,FD_CLOEXEC);(void)::fcntl(peer->descriptor,F_SETFL,O_NONBLOCK);
     if(detail::bind_unix_endpoint(peer->descriptor,local,SOCK_DGRAM))return nullptr;
-    peer->bound=bound;if(::chmod(bound.c_str(),0600))return nullptr;
+    peer->bound=bound;peer->target=target;if(::chmod(bound.c_str(),0600))return nullptr;
     for(;;){if(!::connect(peer->descriptor,reinterpret_cast<const sockaddr*>(&remote),sizeof(remote)))return peer;if(errno!=EINTR)return nullptr;}
 }
 // 取得（必要時建立）到 path 的逐對 socket；replace 為已失效的連線時先丟棄它再重建一次。
@@ -270,6 +271,8 @@ std::shared_ptr<PeerSocket> acquire_peer_socket(const std::string& path,const st
     if(const auto found=table.peers.find(path);found!=table.peers.end())return found->second;
     static const bool trace=std::getenv("X64ARM_TRACE_PEER_SOCKETS")!=nullptr;
     if(trace)std::fprintf(stderr,"[peer_socket] pid=%u open %s connections=%zu\n",self,peer->bound.c_str(),table.peers.size()+1);
+    // 對方已結束的連線不會再被使用：建立新連線時一併關閉並移除綁定檔。長時間執行的程序（Steam）否則每個遊戲都多留一個描述元。
+    std::erase_if(table.peers,[](const auto& entry){return entry.second->target && ::kill(static_cast<pid_t>(entry.second->target),0) && errno==ESRCH;});
     table.peers.emplace(path,peer);return peer;
 }
 // 收到的 datagram 寄件者：對方的程序端點（路徑定址）或對方綁給本程序的逐對 socket（見上）。
@@ -440,6 +443,8 @@ void WindowsServices::configure_handle_transfer(){
     handle_transfers_=std::move(transfer);
     configure_process_identity();
     configure_debug_memory();
+    // 先前被強制結束的程序可能留下紀錄與具名物件；啟動完成後在背景檢查一次。
+    detail::schedule_session_reclaim(mapping_session(),std::chrono::seconds(5),false);
 #endif
 }
 bool WindowsServices::remote_process_available(std::uint32_t pid) const {

@@ -165,6 +165,11 @@ void WindowsServices::imm_notify_composition(std::uint64_t handle,std::uint32_t 
     const auto target=imm_context_window(handle);if(!target)return;
     const auto push=[&](std::uint32_t message,std::uint32_t bits){GuiMessage msg{target,0,bits,message};msg.ime=context->second.data;msg.ime_context=handle;msg.thread=context->second.thread;enqueue_gui_message(std::move(msg));};
     if(start)push(0x10d,0);push(0x10f,flags);if(end)push(0x10e,0);
+    imm_mark_native_composition(handle);
+}
+void WindowsServices::imm_mark_native_composition(std::uint64_t handle){
+    const auto context=gui_.input_contexts.find(handle);if(context==gui_.input_contexts.end())return;
+    const auto target=imm_context_window(handle);if(!target)return;
     if(native_gui_){const auto& form=context->second.composition;const auto coord=[&](unsigned at){std::uint32_t value=0;for(unsigned i=0;i<4;++i)value|=std::uint32_t{form[at+i]}<<(i*8);return std::bit_cast<std::int32_t>(value);};
         (void)native_gui_->ime_mark(target,context->second.data,{coord(4),coord(8)});}
 }
@@ -482,6 +487,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,Guest
                         if(index==9){if(wide && (length&1)){valid=false;return;}std::vector<std::uint8_t> bytes(length);memory.read(GuestAddress{arg(input)},bytes);
                             if(wide){text.resize(length/2);for(std::size_t i=0;i<text.size();++i)text[i]=static_cast<char16_t>(bytes[i*2]|(bytes[i*2+1]<<8));}
                             else text=utf8_to_utf16(std::string(bytes.begin(),bytes.end()));
+                            // SDL 等程式以 TEXT("") 連同結尾符號（2 位元組）清除組字；結尾符號不是內容。
+                            while(!text.empty() && !text.back())text.pop_back();
                             if(text.size()>32767){valid=false;return;}attributes.assign(text.size(),3);clauses=imm_clauses(text);
                         }else if(!changed.composing){valid=false;return;}
                         else if(index==0x12){std::vector<std::uint8_t> bytes(length);memory.read(GuestAddress{arg(input)},bytes);
@@ -498,6 +505,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,Guest
                     };
                     try{set(2,false);set(4,true);}catch(const std::invalid_argument&){valid=false;}
                     if(!valid){if(index==9 || index==0x12 || index==0x24)fail(87);}
+                    else if(index==9 && changed.text.empty()){
+                        // 組字改成空字串即結束組字；原本就沒有組字時不送訊息。
+                        const bool end=context.data.composing;context.data={};
+                        if(end)imm_notify_composition(arg(0),0,false,true);else imm_mark_native_composition(arg(0));
+                        result=1;
+                    }
                     else {const bool start=!context.data.composing;changed.composing=true;changed.has_result=changed.native_edit=false;changed.result.clear();changed.result_reading.clear();changed.cursor=static_cast<std::uint32_t>(changed.text.size());changed.delta=0;if(index==9)changed.original=changed.text;
                         context.data=std::move(changed);imm_notify_composition(arg(0),index==9?0x1bfU:index,start,false);
                         result=1;
@@ -538,8 +551,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_imm(GuestState& state,Guest
                     }
                     else if(index==2)fail(87);
                     else if(index==1 || index==3 || index==4){const bool end=context.data.composing;
-                        if(index==1){context.data.result=context.data.text;context.data.result_reading=context.data.reading;context.data.result_clauses=context.data.clauses;context.data.result_reading_clauses=context.data.reading_clauses;context.data.has_result=end;context.data.composing=context.data.native_edit=false;context.data.text.clear();context.data.reading.clear();context.data.candidate_lists.clear();imm_notify_composition(arg(0),0x1e00,false,end);}
-                        else if(index==4){context.data={};imm_notify_composition(arg(0),0,false,end);}
+                        if(index==1){context.data.result=context.data.text;context.data.result_reading=context.data.reading;context.data.result_clauses=context.data.clauses;context.data.result_reading_clauses=context.data.reading_clauses;context.data.has_result=end;context.data.composing=context.data.native_edit=false;context.data.text.clear();context.data.reading.clear();context.data.candidate_lists.clear();if(end)imm_notify_composition(arg(0),0x1e00,false,true);else imm_mark_native_composition(arg(0));}
+                        else if(index==4){context.data={};if(end)imm_notify_composition(arg(0),0,false,true);else imm_mark_native_composition(arg(0));}
                         else {if(!end)fail(87);else {context.data.text=context.data.original;context.data.attributes.assign(context.data.text.size(),3);context.data.clauses=imm_clauses(context.data.text);context.data.cursor=static_cast<std::uint32_t>(context.data.text.size());context.data.delta=0;context.data.candidate_lists.clear();imm_notify_composition(arg(0),0x1b8);}}
                         if(index!=3 || end)result=1;
                     }else fail(87);

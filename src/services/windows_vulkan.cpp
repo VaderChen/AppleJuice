@@ -422,7 +422,8 @@ bool load(VulkanState& vulkan) {
     vulkan.attempted=true;
     std::vector<std::string> candidates;
     if(const char* configured=std::getenv("X64ARM_VULKAN_LIBRARY"))candidates.emplace_back(configured);
-    for(const char* path:{"libvulkan.1.dylib","/opt/homebrew/lib/libvulkan.1.dylib","/usr/local/lib/libvulkan.1.dylib","libMoltenVK.dylib","/opt/homebrew/lib/libMoltenVK.dylib","/usr/local/lib/libMoltenVK.dylib"})candidates.emplace_back(path);
+    // 先用隨 App 附上的 MoltenVK，版本固定且不需另外安裝；沒有隨附時才找系統的 loader 或 MoltenVK。
+    for(const char* path:{"@executable_path/../Frameworks/libMoltenVK.dylib","libvulkan.1.dylib","/opt/homebrew/lib/libvulkan.1.dylib","/usr/local/lib/libvulkan.1.dylib","libMoltenVK.dylib","/opt/homebrew/lib/libMoltenVK.dylib","/usr/local/lib/libMoltenVK.dylib"})candidates.emplace_back(path);
     for(const auto& path:candidates){
         vulkan.library=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);if(!vulkan.library)continue;
         vulkan.loader=reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(vulkan.library,"vkGetInstanceProcAddr"));if(vulkan.loader)break;
@@ -1232,7 +1233,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
     host.resolve=[this](std::string_view name){return resolve("vulkan-1.dll",name).value;};
     host.window=[this](std::uint64_t handle){
         VulkanWindow window;const auto found=gui_.windows.find(handle);
-        if(found!=gui_.windows.end() && native_gui_){window.view=native_gui_->graphics_view(handle);window.width=found->second.width;window.height=found->second.height;}
+        if(found!=gui_.windows.end() && native_gui_){window.view=claim_graphics_view(handle);window.width=found->second.width;window.height=found->second.height;}
         return window;
     };
     host.map=[this,&memory](void* data,std::size_t size)->std::uint64_t{

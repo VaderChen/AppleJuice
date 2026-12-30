@@ -154,6 +154,11 @@ x64arm_hlslcc_patch(toMetalInstruction.cpp
             return;
         }
     }]=])
+x64arm_hlslcc_patch(toMetalInstruction.cpp
+  [=[        // Structured buf if we have both x & y swizzles. Raw buf has only x -> no .value[]
+        if (destAddr->GetNumSwizzleElements(OPERAND_4_COMPONENT_MASK_X | OPERAND_4_COMPONENT_MASK_Y) == 2)]=]
+  [=[        // Structured buf if we have both x & y swizzles. Raw buf has only x -> no .value[]
+        if (x64Structured)]=])
 # 原子操作：比較交換越界時舊值為 0；其他操作越界時不執行，舊值為 0。
 x64arm_hlslcc_patch(toMetalInstruction.cpp
   [=[    if (compare)
@@ -162,7 +167,16 @@ x64arm_hlslcc_patch(toMetalInstruction.cpp
         ++psContext->indent;
         psContext->AddIndentation();
         bcatcstr(glsl, "uint compare_value = ");]=]
-  [=[    std::string x64Guard;
+  [=[    // 位元組緩衝與結構化緩衝以宣告為準：位址取自重複分量（例如 r1.wwww）時，分量數與結構化的兩個分量相同。
+    bool x64Structured = destAddr->GetNumSwizzleElements(OPERAND_4_COMPONENT_MASK_X | OPERAND_4_COMPONENT_MASK_Y) == 2;
+    if (psBinding && psBinding->eType == RTYPE_UAV_RWBYTEADDRESS)
+        x64Structured = false;
+    else if (dest->eType == OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY)
+        for (const auto& x64Phase : psContext->psShader->asPhases)
+            for (const auto& x64Decl : x64Phase.psDecl)
+                if (x64Decl.eOpcode == OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW && x64Decl.asOperands[0].ui32RegisterNumber == dest->ui32RegisterNumber)
+                    x64Structured = false;
+    std::string x64Guard;
     if (dest->eType == OPERAND_TYPE_UNORDERED_ACCESS_VIEW)
     {
         const std::string x64View = "x64arm_buffer_views[" + std::to_string(dest->ui32RegisterNumber + 128) + "]";
@@ -170,7 +184,7 @@ x64arm_hlslcc_patch(toMetalInstruction.cpp
         const std::string x64First = "uint(" + std::string(TranslateOperand(destAddr, x64AddrFlag, OPERAND_4_COMPONENT_MASK_X)) + ")";
         if (psBinding && psBinding->eType == RTYPE_UAV_RWTYPED)
             x64Guard = x64First + " < " + x64View + ".y";
-        else if (destAddr->GetNumSwizzleElements(OPERAND_4_COMPONENT_MASK_X | OPERAND_4_COMPONENT_MASK_Y) == 2)
+        else if (x64Structured)
             x64Guard = x64First + " < " + x64View + ".y && (uint(" + std::string(TranslateOperand(destAddr, x64AddrFlag, OPERAND_4_COMPONENT_MASK_Y)) + ") >> 2u) < " + x64View + ".z / 4u";
         else
             x64Guard = "(" + x64First + " >> 2u) < " + x64View + ".y";

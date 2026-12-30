@@ -10,10 +10,12 @@
 #include "x64arm/system_performance.hpp"
 #include "x64arm/unicode.hpp"
 #include "file_read_prefetch.hpp"
+#include "monotonic_clock.hpp"
 #include "service_callback_task.hpp"
 #include <algorithm>
 #include <atomic>
 
+namespace x64arm::detail {void keep_request_thread(GuestThread& thread,std::uint64_t now);}
 namespace x64arm {
 namespace {
 bool valid_api_query_name(std::string_view name){

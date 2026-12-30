@@ -343,6 +343,10 @@ std::shared_ptr<RasterSurface> WindowsServices::raster_for_target(GuestMemory& m
                 }
             }
         }}
+    if(writing && window!=gui_.windows.end()){
+        if(!window->second.erasing)window->second.background_raster=false;
+        else if(created)window->second.background_raster=true;
+    }
     if(writing && shared){
         auto independent=make_hardware_raster(width,height);GuiDc copy_dc;const std::array<std::int32_t,4> rect{0,0,static_cast<std::int32_t>(width),static_cast<std::int32_t>(height)};independent->blit(*surface,rect,rect,copy_dc,UINT32_MAX);surface=std::move(independent);shared=false;
     }

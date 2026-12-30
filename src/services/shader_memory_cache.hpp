@@ -21,6 +21,8 @@ bool shader_memory_cache_enabled() noexcept;
 ShaderCacheKey shader_cache_key(std::uint32_t stage,std::span<const std::uint8_t> bytecode,
                                 std::span<const std::byte> variant={}) noexcept;
 std::optional<std::vector<std::uint8_t>> shader_memory_cache_find(const ShaderCacheKey& key);
+// 只查索引，不解壓；記錄只追加，回傳真之後不會消失。
+bool shader_memory_cache_contains(const ShaderCacheKey& key) noexcept;
 void shader_memory_cache_store(const ShaderCacheKey& key,std::span<const std::uint8_t> payload) noexcept;
 // 共享記錄內的一段文字。記錄發布後不可變、映射保留到程序結束，持有位置就能重讀，程序內不必再留一份副本。
 struct SharedShaderText {

@@ -34,7 +34,16 @@ struct GraphicsResourceDesc {
     std::uint32_t dimension{1},width{},height{1},depth{1},levels{1},layers{1},format{},samples{1},bind{},stride{},misc{};
     std::uint32_t sample_quality{};
     std::uint32_t initialized{}; // 呼叫端建立後會立即寫入的前段位元組數：緩衝的這一段不必先清零。
+    bool recast{}; // 呼叫端宣告會以不同通道配置的格式建立檢視（D3D12 可轉型格式清單）。
 };
+// DXGI 格式的通道配置（通道數、順序與各通道位元寬），以該家族的 TYPELESS 格式編號代表；沒有家族的格式回傳自己。
+constexpr std::uint32_t graphics_format_layout(std::uint32_t format) noexcept {
+    if(format>=1 && format<=4)return 1;if(format>=5 && format<=8)return 5;if(format>=9 && format<=14)return 9;if(format>=15 && format<=18)return 15;
+    if(format>=19 && format<=22)return 19;if((format>=23 && format<=25) || format==89)return 23;if(format>=27 && format<=32)return 27;if(format>=33 && format<=38)return 33;
+    if(format>=39 && format<=43)return 39;if(format>=44 && format<=47)return 44;if(format>=48 && format<=52)return 48;if(format>=53 && format<=59)return 53;
+    if(format>=60 && format<=64)return 60;if(format>=70 && format<=84)return 70+(format-70)/3*3;if(format==87 || format==88 || (format>=90 && format<=93))return 90;
+    if(format>=94 && format<=99)return 94+(format-94)/3*3;return format;
+}
 // D3D12 heap 的 GPU 記憶體：placed 資源從同一段記憶體依偏移建立，彼此可以別名（重疊）。
 struct GraphicsHeap:GraphicsObject {std::uint64_t size{};bool zeroed{true};};
 // 資源在 heap 內需要的大小與對齊（0 表示後端無法提供）。
@@ -52,6 +61,7 @@ struct GraphicsResource:GraphicsObject {
     bool gpu_read_only{};
     std::uint64_t stream_cursor{},stream_vertices{};
     // 每個後端資源唯一的序號：依資源身分快取的衍生值（描述元鏡像）以此核對，物件釋放後同一位址被重用也不會誤認。
+    float min_lod{}; // graphics_resource_min_lod 設定的最小 LOD（相對於資源的第 0 層）；只由執行繪圖命令的執行緒讀寫。
     bool host_tiles{}; // 由 graphics_tile_buffer 建立：對映變動時會換成另一個緩衝。
     const std::uint64_t serial{next_serial()};
     static std::uint64_t next_serial() noexcept {static std::atomic<std::uint64_t> value{};return value.fetch_add(1,std::memory_order_relaxed)+1;}
@@ -152,11 +162,18 @@ struct GraphicsView {
 inline constexpr std::uint32_t graphics_view_stride_unknown=UINT32_MAX;
 // 時間性升頻（XeSS 等升頻 API）：抖動取樣的低解析度色彩、深度與動態向量合成高解析度輸出。
 // 動態向量以輸入像素為單位、指向上一幀；motion_scale 先換算成這個單位。exposure 可為空（1×1 曝光紋理）。
+// 系統是否支援輸出解析度與帶抖動的動態向量（macOS 27 起）。
+bool graphics_temporal_upscale_available(); // 系統具備時間性升頻。
+bool graphics_temporal_upscale_motion_options();
 struct GraphicsTemporalUpscale {
-    GraphicsView color,depth,motion,exposure,output;
+    GraphicsView color,depth,motion,exposure,reactive,output; // reactive：0 沿用歷史、1 只用目前這一幀；可為空。
     std::uint32_t input_width{},input_height{},output_width{},output_height{};
     float jitter_x{},jitter_y{},motion_scale_x{1},motion_scale_y{1},pre_exposure{1};
     bool reset{},depth_reversed{},auto_exposure{};
+    // display_motion：動態向量為輸出解析度、單位是輸出像素；jittered_motion：動態向量含前一幀減目前這一幀的抖動。
+    bool display_motion{},jittered_motion{};
+    // 各紋理的使用範圍起點；非零時經暫存紋理搬移。輸出只寫入起點起算的輸出尺寸。
+    struct Origin {std::uint32_t x{},y{};} color_origin,motion_origin,depth_origin,reactive_origin,output_origin;
     std::uint64_t history{}; // 呼叫端的歷史編號（每個升頻情境一個）：同一個編號沿用上一幀的歷史。
 };
 // D3D12 描述元表：heap 為描述元堆積的 GPU 鏡像（貼圖每項 8 位元組 MTLResourceID；緩衝每項位址＋長度共 16 位元組），
@@ -228,13 +245,53 @@ struct GraphicsStage {
     // 其間的 dispatch 可重疊；D3D11 與其他呼叫端為 false，每個 dispatch 依序看見前一個的寫入。
     bool explicit_uav_order{};
 };
+// 一次繪製的六個著色階段（VS、PS、GS、HS、DS、CS）。相鄰繪製的階段綁定大多沒有變動：同一份階段狀態可由多筆繪製快照共用，
+// 不必逐一複製數十個資源引用。讀取用 []，沒有設定的階段讀到預設值；寫入一律用 edit()，有其他快照共用時先分出一份，
+// 已交給後端的快照不會被改到。
+class GraphicsStages {
+public:
+    using Part=std::shared_ptr<GraphicsStage>;
+    static constexpr std::size_t count=6;
+    [[nodiscard]] static constexpr std::size_t size() noexcept {return count;}
+    [[nodiscard]] const GraphicsStage& operator[](std::size_t stage) const noexcept {const auto& part=parts_[stage];return part?*part:empty();}
+    [[nodiscard]] GraphicsStage& edit(std::size_t stage){
+        auto& part=parts_[stage];
+        if(!part)part=std::make_shared<GraphicsStage>();
+        else if(part.use_count()!=1)part=std::make_shared<GraphicsStage>(*part);
+        // 只剩自己持有：與其他執行緒釋放最後一個引用配對，確保它們的讀取都已結束。
+        else std::atomic_thread_fence(std::memory_order_acquire);
+        return *part;
+    }
+    [[nodiscard]] const Part& part(std::size_t stage) const noexcept {return parts_[stage];}
+    void share(std::size_t stage,const Part& part){if(parts_[stage]!=part)parts_[stage]=part;}
+    void reset(std::size_t stage) noexcept {parts_[stage].reset();}
+    class Iterator {
+    public:
+        using iterator_category=std::forward_iterator_tag;using value_type=GraphicsStage;using difference_type=std::ptrdiff_t;
+        using pointer=const GraphicsStage*;using reference=const GraphicsStage&;
+        Iterator()=default;
+        Iterator(const GraphicsStages* stages,std::size_t stage) noexcept:stages_(stages),stage_(stage){}
+        reference operator*() const noexcept {return (*stages_)[stage_];}
+        pointer operator->() const noexcept {return &(*stages_)[stage_];}
+        Iterator& operator++() noexcept {++stage_;return *this;}
+        Iterator operator++(int) noexcept {auto old=*this;++stage_;return old;}
+        bool operator==(const Iterator&) const noexcept=default;
+    private:
+        const GraphicsStages* stages_{};std::size_t stage_{};
+    };
+    [[nodiscard]] Iterator begin() const noexcept {return {this,0};}
+    [[nodiscard]] Iterator end() const noexcept {return {this,count};}
+private:
+    static const GraphicsStage& empty() noexcept {static const GraphicsStage value;return value;}
+    std::array<Part,count> parts_;
+};
 struct GraphicsElement {std::string semantic;std::uint32_t index{},format{},slot{},offset{},classification{},step{};};
 struct GraphicsVertexBuffer {std::shared_ptr<GraphicsResource> resource;std::uint32_t stride{},offset{};};
 struct GraphicsDraw {
     std::array<std::shared_ptr<GraphicsResource>,4> stream_targets;
     std::shared_ptr<GraphicsStreamStatistics> stream_statistics;
     std::shared_ptr<GraphicsPipelineStatistics> pipeline_statistics;
-    std::array<GraphicsStage,6> stages; // VS、PS、GS、HS、DS、CS；mesh 繪製時 stages[0] 為 MS、stages[5] 為 AS（可省略）。
+    GraphicsStages stages; // VS、PS、GS、HS、DS、CS；mesh 繪製時 stages[0] 為 MS、stages[5] 為 AS（可省略）。
     // D3D12 DispatchMesh：mesh_groups 是群組數（有 AS 時為 object 群組，否則為 mesh 群組）。
     bool mesh{};std::array<std::uint32_t,3> mesh_groups{};
     std::vector<GraphicsElement> layout;
@@ -288,6 +345,14 @@ struct FixedGraphicsDraw {
 // graphics_clear 的 flags 附加位元（位元 0 深度、1 模板之外）：呼叫端保證資源在改作附件以外的用途前，先以 graphics_clear_barrier
 // 通知（D3D12 的資源狀態轉換）。後端可把清除延後到資源真正當附件時，不因其間不相關的工作提早補做。
 inline constexpr std::uint32_t graphics_clear_tracked=0x100;
+// 一筆「CPU 可見緩衝 → GPU 資源」的複製（見 graphics_upload）。目的是貼圖時用 level／slice／box（texel 範圍）、來源位移、列距與層距；
+// 目的是緩衝時用兩端位移與 size。
+struct GraphicsUpload {
+    std::shared_ptr<GraphicsResource> target,source;
+    std::uint64_t source_offset{},target_offset{},size{};
+    std::uint32_t level{},slice{},row{},image{};
+    std::array<std::uint32_t,6> box{};
+};
 class NativeGraphics {
 public:
     virtual ~NativeGraphics()=default;
@@ -319,6 +384,12 @@ public:
     // 緩衝長度另以 64 位元傳入（desc.width 只有 32 位元）。後端不支援時 graphics_tiled_supported 為假、建立回傳空值。
     // graphics_update_tile_mappings 與其他命令依提交順序生效；heap 為空值時只能解除對映。
     virtual bool graphics_tiled_supported(){return false;}
+    // 著色器能否在同一次派送中對同一張型別化貼圖／緩衝讀取並寫入（R32 以外的格式）。
+    virtual bool graphics_typed_uav_load_supported(){return false;}
+    // 重疊片段對同一資源的存取能否互斥並依提交順序執行。
+    virtual bool graphics_rasterizer_ordered_supported(){return false;}
+    // 像素著色器可輸出模板參考值（SV_StencilRef）。
+    virtual bool graphics_stencil_ref_supported(){return false;}
     // SM 6.6 類型化資源（R32G32_UINT／uint64_t）與原始緩衝區上的 64 位元無號 min／max 原子；後端 GPU 支援時為真。
     virtual bool graphics_atomic64_supported(){return false;}
     virtual std::shared_ptr<GraphicsResource> graphics_resource_reserved(const GraphicsResourceDesc&,std::uint64_t){return nullptr;}
@@ -353,6 +424,10 @@ public:
     virtual std::uint64_t graphics_shader_prefetch(std::uint32_t,std::span<const std::uint8_t>,
                                                    const std::shared_ptr<SharedWake>& = {},bool library=false){(void)library;return 0;}
     virtual bool graphics_shader_ticket_ready(std::uint64_t){return true;}
+    // 在呼叫執行緒直接取回先前已轉譯過的著色器（各份可並行處理）。任何一份還沒轉譯、背景仍在處理或曾經失敗時回傳空清單，
+    // 呼叫端改走 graphics_shader_prefetch。不碰編碼狀態，可由任何執行緒呼叫，呼叫端不必持鎖。
+    struct GraphicsShaderRequest {std::uint32_t stage{};std::span<const std::uint8_t> bytes;};
+    virtual std::vector<std::shared_ptr<GraphicsShader>> graphics_shaders_prepared(std::span<const GraphicsShaderRequest>){return {};}
     // 排入管線預熱（可省略的最佳化，不影響結果與錯誤回報）；step 在編碼端加入新項目（可為空）並推進一步。
     virtual void graphics_warm_pipeline(GraphicsPipelineWarm){}
     virtual void graphics_warm_step(GraphicsPipelineWarm*){}
@@ -378,6 +453,8 @@ public:
             GraphicsView at{target.destination};at.first=indices[i]*target.stride;at.count=target.stride;
             graphics_write(at,target.data.subspan(i*target.stride,target.stride),target.stride,target.stride);}
     }
+    // CPU 可直接寫入的緩衝內容起點；沒有（私有儲存、貼圖或後端不支援）時為空。寫入端自行保證 GPU 未使用該範圍。
+    virtual std::uint8_t* graphics_shared_bytes(const std::shared_ptr<GraphicsResource>&){return nullptr;}
     virtual void graphics_write_unused(const GraphicsView& view,std::span<const std::uint8_t> data){graphics_write(view,data,static_cast<std::uint32_t>(data.size()),static_cast<std::uint32_t>(data.size()));}
     virtual void graphics_write_region(const GraphicsView&,std::span<const std::uint8_t>,std::uint32_t,std::uint32_t,std::array<std::uint32_t,6>){throw std::runtime_error("後端缺少區域資源寫入");}
     virtual std::vector<std::uint8_t> graphics_read(const GraphicsView&){throw std::runtime_error("後端缺少資源讀回");}
@@ -415,6 +492,8 @@ public:
     //（binary 時非零寫 1）。在命令流中於 GPU 完成，不讓 CPU 等待；buffer 為空的查詢寫 0。後端不支援時回傳 false。
     virtual bool graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery>,const std::shared_ptr<GraphicsResource>&,std::uint64_t,bool){return false;}
     virtual void graphics_mips(const GraphicsView&){throw std::runtime_error("後端缺少 mipmap 操作");}
+    // 資源可取樣的最小 LOD（D3D11 SetResourceMinLOD），依命令順序生效。
+    virtual void graphics_resource_min_lod(const std::shared_ptr<GraphicsResource>&,float){throw std::runtime_error("後端缺少資源最小 LOD");}
     // 呼叫期間由呼叫端持有跨程序鎖；返回前 GPU 已完成寫入。
     virtual void graphics_export_frame(const GraphicsView&,void*,std::size_t,std::uint32_t,std::shared_ptr<void> = {}){throw std::runtime_error("後端缺少共用影格匯出");}
     virtual void graphics_present(const GraphicsView&){throw std::runtime_error("後端缺少呈現操作");}
@@ -429,6 +508,15 @@ public:
     // 不提交：回傳「目前尚未提交的命令批次」完成旗標；呼叫端（D3D11 GetData 無 DONOTFLUSH 時）再決定何時 flush。
     virtual std::shared_ptr<const std::atomic<bool>> graphics_fence_pending(){return graphics_fence();}
     virtual void graphics_flush(bool){throw std::runtime_error("後端缺少提交操作");}
+    // 獨立上傳通道：與本後端其他命令各自排隊的複製引擎（D3D12 複製佇列）。整批提交後立即執行，回傳這批的完成旗標；通道內依提交順序。
+    // 與其他命令的先後由呼叫端負責：來源與目的不得仍被先前尚未完成的命令使用，之後的命令要用到結果時先呼叫 graphics_upload_order
+    //（或已看到完成旗標）。graphics_upload_accepts 只看資源本身，對通道中每一筆都要成立。
+    virtual bool graphics_upload_accepts(const GraphicsUpload&){return false;}
+    virtual std::shared_ptr<const std::atomic<bool>> graphics_upload(std::span<const GraphicsUpload>){throw std::runtime_error("後端缺少獨立上傳通道");}
+    // 此後排入的命令等通道目前為止提交的上傳都完成才在 GPU 執行，不讓 CPU 等待。
+    virtual void graphics_upload_order(){}
+    // 送出並等到用到這個資源的工作完成；不使用它的後續工作不必等。
+    virtual void graphics_wait_resource(const std::shared_ptr<GraphicsResource>&){graphics_flush(true);}
     // D3D12 UAV barrier：之後的 draw／dispatch 須看見之前的 UAV 寫入。預設不需動作（後端不合併 UAV draw 時已依序）。
     virtual void graphics_uav_barrier(){}
     // D3D12 轉換／別名 barrier：之後的 dispatch 須看見之前的寫入（render pass 之間的順序由後端資源追蹤處理）。預設不需動作。
@@ -454,6 +542,10 @@ public:
     // 非同步後端：最後一個排入命令的序號，以及等到某序號（含之前）全部完成；同步後端恆為 0、不等待。
     virtual std::uint64_t graphics_ticket()const{return 0;}
     virtual void graphics_sync_until(std::uint64_t){graphics_sync();}
+    // 某序號（含之前）是否已完成；以及等到完成（回傳 true），或後端執行緒正停在管線編譯、短時間內不會前進（回傳 false）。
+    // 兩者都不拋出後端延後的例外，由下一次 graphics_sync_until 取回。
+    virtual bool graphics_reached(std::uint64_t)const noexcept{return true;}
+    virtual bool graphics_wait(std::uint64_t,bool /*park*/=true){return true;}
     // 間接分派參數可由後端直接讀取，或由命令清單讀回並展開為直接分派。
     enum class MeshSupport { None, Direct, Indirect };
     virtual MeshSupport graphics_mesh_support()const noexcept{return MeshSupport::None;}

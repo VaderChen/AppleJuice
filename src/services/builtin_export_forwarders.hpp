@@ -76,6 +76,13 @@ inline constexpr ForwardedExportName coremessaging_names[]{{"CreateDispatcherQue
 inline constexpr ForwardedExports coremessaging_forwarders[]{
     {"coremessaging.dll","applejuice-winrt-system.dll",coremessaging_names}
 };
+// d3d11.dll 把 DXGI 裝置／表面包成 WinRT 物件的入口，由 WinRT 系統客體提供。
+inline constexpr ForwardedExportName d3d11_winrt_names[]{
+    {"CreateDirect3D11DeviceFromDXGIDevice",3},{"CreateDirect3D11SurfaceFromDXGISurface",3}
+};
+inline constexpr ForwardedExports d3d11_winrt_forwarders[]{
+    {"d3d11.dll","applejuice-winrt-system.dll",d3d11_winrt_names}
+};
 
 // VC14 主 DLL 原有的 char16_t／char32_t + char 相容名稱，與 codecvt 輔助 DLL 共用同一份可寫 id。
 inline constexpr ForwardedExportName codecvt_char_ids[]{
@@ -639,7 +646,7 @@ inline constexpr ForwardedExportName ole1_server_names[]{
 static_assert(std::ranges::is_sorted(ole1_server_names,{},&ForwardedExportName::name));
 inline constexpr ForwardedExports ole1_server_forwarders[]{{"olesvr32.dll","olecli32.dll",ole1_server_names}};
 
-inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{ole1_server_forwarders,ndr_forwarders,quartz_forwarders,cabinet_version_forwarders,winhttp_com_forwarders,d2d_device_forwarders,dcomp_device_forwarders,mf_readwrite_forwarders,mf_forwarders,mf_encoder_server_forwarders,winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,coremessaging_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
+inline constexpr std::span<const ForwardedExports> builtin_forwarder_tables[]{ole1_server_forwarders,ndr_forwarders,quartz_forwarders,cabinet_version_forwarders,winhttp_com_forwarders,d2d_device_forwarders,dcomp_device_forwarders,mf_readwrite_forwarders,mf_forwarders,mf_encoder_server_forwarders,winrt_metadata_forwarders,odbc_cursor::forwarders,cm_range_forwarders,ddraw_clipper_forwarders,executive_forwarders,mapi_packed_forwarders,driver_string_forwarders,kernel_cng_forwarders,icmp_query_forwarders,net_management_forwarders,shell_forwarders,d3dx10_forwarders,crt_forwarders,wmi_trace_forwarders,urlmon_property_forwarders,managed_facet_forwarders,codecvt_id_forwarders,unicows_forwarders,updspapi_forwarders,mscat32_forwarders,cryptdll_forwarders,comctl_string_forwarders,rich_edit_forwarders,coremessaging_forwarders,d3d11_winrt_forwarders,olepro_forwarders,sspi_credential_forwarders,vcomp_legacy_forwarders,wsock32_exports::forwarders};
 
 inline std::span<const ForwardedExports> builtin_forwarders(std::string_view source){
     for(const auto table:builtin_forwarder_tables){

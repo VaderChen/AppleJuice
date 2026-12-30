@@ -189,7 +189,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_graphics_compat(GuestState&
             else {
                 auto& w=window->second;w.window_region=std::move(shape);
                 if(arg(1))gui_.regions.erase(region); // 成功後所有權移交系統，客體不再持有 HRGN。
-                if(arg(2)){invalidate_window(arg(0));w.paint_frame=true;}present_gui(arg(0));result=1;
+                if(arg(2)){invalidate_window(arg(0),true);w.paint_frame=true;}present_gui(arg(0));result=1;
                 std::vector<GuestCallback> callbacks;
                 append_window_event(callbacks,arg(0),WindowObjectEvent::Location);
                 if(w.procedure){

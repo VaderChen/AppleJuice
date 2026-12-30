@@ -1,3 +1,4 @@
+#include "session_reclaim.hpp"
 #include "process_exit_trace.hpp"
 #include "foreground_share.hpp"
 #include "host_policy.hpp"
@@ -389,6 +390,9 @@ struct Child {
                 host_status = status;
                 exited = true;
                 poll();
+                // 子程序被強制結束：它的紀錄與具名物件由背景回收（身分紀錄就在工作階段目錄內）。
+                if (WIFSIGNALED(status) && record && !record->path.empty())
+                    detail::schedule_session_reclaim(std::filesystem::path(record->path).parent_path().string(), std::chrono::seconds(6), true);
                 if (host_clock && accounting_parts != 0x3ffU && baseline_parts == 0x3fU) {
                     const auto ticks = [](const timeval &value) {
                         return static_cast<std::uint64_t>(value.tv_sec) * 10000000 +
@@ -723,6 +727,11 @@ struct ProcessState {
     std::shared_ptr<ProcessRecord> record;
     std::map<std::uint32_t,std::shared_ptr<ProcessRecord>> thread_records;
     ThreadRecordPool thread_pool;
+    // 最近以 OpenProcess 開啟的其他程序：程式常以「開啟→查詢結束碼→關閉」反覆確認另一個程序是否存在（每秒數百次），每次都重新開檔、
+    // 映射共用紀錄並登記結束通知，還要數次宿主程序查詢（每次約 100 µs）。紀錄的結束通知尚未觸發表示同一個程序還在，PID 不可能已被重用，
+    // 直接沿用；已結束的不沿用。
+    std::array<std::shared_ptr<ProcessRecord>,4> opened;
+    unsigned opened_next{};
     // 已取用識別碼、尚未登錄（configure_thread_record）的預備紀錄。
     std::pair<std::uint32_t,ThreadRecordPool::Entry> prepared_thread;
     std::vector<std::shared_ptr<Child>> children;
@@ -2954,6 +2963,16 @@ bool WindowsServices::close_process(std::uint64_t handle) {
     return false;
 #endif
 }
+bool WindowsServices::plain_process_handle(std::uint64_t handle) const {
+#if !defined(_WIN32)
+    if(!processes_)return false;
+    const auto found=processes_->handles.find(handle);
+    return found!=processes_->handles.end() && !found->second.thread && !found->second.child && !found->second.debug_life;
+#else
+    (void)handle;
+    return false;
+#endif
+}
 std::optional<bool> WindowsServices::process_signaled(std::uint64_t handle, bool input_idle) {
     if(current_process_handle(handle))return false;
 #if !defined(_WIN32)
@@ -4522,13 +4541,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
                 const auto child =
                     std::find_if(processes_->children.begin(), processes_->children.end(),
                                  [&](const auto &item) { return static_cast<std::uint32_t>(item->pid) == pid; });
-                if (pid != process_id() && child == processes_->children.end() && !remote_process_available(pid))
-                    fail(5);
+                std::shared_ptr<ProcessRecord> known;
+                if (pid != process_id())
+                    for (const auto &item : processes_->opened)
+                        if (item && item->data->pid == pid && item->lifetime && item->lifetime->alive())
+                            known = item;
+                // 沒有這個 PID 的程序回 ERROR_INVALID_PARAMETER；宿主上有但不屬於本沙箱的程序回 ERROR_ACCESS_DENIED。
+                if (pid != process_id() && !known && child == processes_->children.end() && !remote_process_available(pid))
+                    fail(process_identity::query(pid).error == 87 ? 87U : 5U);
                 else {
                     result = runtime_.allocate_wait_handle();
-                    const auto birth = pid == process_id() ? 0 : process_debugger::query(pid).identity;
-                    auto record =
-                        pid == process_id() ? processes_->record : ProcessRecord::open(mapping_session(), pid, false);
+                    const auto birth = pid == process_id() ? 0 : known ? known->data->birth : process_debugger::query(pid).identity;
+                    auto record = pid == process_id() ? processes_->record
+                                  : known             ? known
+                                                      : ProcessRecord::open(mapping_session(), pid, false);
+                    if (record && !known && pid != process_id())
+                        processes_->opened[processes_->opened_next++ % processes_->opened.size()] = record;
+                    // 已結束的子程序在宿主上查不到，但只要還有 handle 持有它，程序物件就存在：沿用建立時的共享紀錄。
+                    if (!record && pid != process_id() && child != processes_->children.end() && child->use_count() > 1)
+                        record = (*child)->record;
                     std::uint32_t granted{};
                     if (record) {
                         SharedEventLock lock(record->descriptor);
@@ -4536,7 +4567,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
                     } else if (pid == process_id())
                         granted = kernel_security_access(runtime_.process_security_descriptor, rights, false);
                     else
-                        throw SecurityDescriptorError{1338};
+                        throw SecurityDescriptorError{87}; // 子程序已結束且沒有 handle 持有它：程序物件不存在。
                     processes_->handles.emplace(
                         result,
                         Handle{pid == process_id() || child == processes_->children.end() ? std::shared_ptr<Child>{}
@@ -4639,8 +4670,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
                 } else if (symbol == (found->second.thread ? "GetExitCodeThread" : "GetExitCodeProcess") && record) {
                     // 宿主程序異常結束（訊號）而未回報狀態：與等待邏輯一致視為已結束，結束碼沿用子程序故障的 0xC0000001，
                     // 不讓父程序（例如 Steam 查詢崩潰的 webhelper）因此中止。
-                    if (!record->exited() && !record->alive())
+                    if (!record->exited() && !record->alive()) {
+                        if (local_plain_service_) throw LocalServiceRefused{}; // 補記結束狀態會喚醒等待者。
                         record->finish(0xC0000001U);
+                    }
                     memory.store(GuestAddress{arg(1)}, 32, record->exited() ? record->data->code : 259U);
                     result = 1;
                 } else
@@ -4661,6 +4694,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_process(GuestState &state, 
                 return std::nullopt;
             }
             auto &child = *found->second.child;
+            if (local_plain_service_ && !child.exited) throw LocalServiceRefused{}; // 收回子程序要由完整路徑解析等待。
             child.poll();
             if (symbol == "GetExitCodeProcess" || symbol == "GetExitCodeThread") {
                 memory.store(GuestAddress{arg(1)}, 32, child.exited ? child.exit_code : 259);

@@ -31,17 +31,18 @@ namespace x64arm {
 // 綁定表沿用 Metal 後端慣例：0 CBV、1 SRV 紋理、2 取樣器、3 SRV 緩衝、4 UAV 緩衝、5 UAV 紋理。
 namespace {
 std::uint32_t word(std::span<const std::uint8_t> bytes,std::size_t at){std::uint32_t value;std::memcpy(&value,bytes.data()+at,4);return value;}
-// 回傳 0：非 DXBC；1：需要現代路徑（DXIL 或 SM5.1）；2：舊路徑可處理。
+// 回傳 0：非 DXBC；1：需要現代路徑（DXIL、SM5.1，或使用光柵順序視圖的 SM5.0：HLSLcc 不產生 raster_order_group）；2：舊路徑可處理。
 unsigned classify(std::span<const std::uint8_t> bytes){
     if(bytes.size()<32 || word(bytes,0)!=0x43425844U || word(bytes,24)!=bytes.size())return 0;
     const auto count=word(bytes,28);if(count>64 || 32ULL+4ULL*count>bytes.size())return 0;
-    unsigned result=0;
+    unsigned result=0;bool ordered=false;
     for(unsigned i=0;i<count;++i){
         const auto at=word(bytes,32+4*i);if(at>bytes.size()-8)return 0;const auto tag=word(bytes,at),size=word(bytes,at+4);if(std::uint64_t{at}+8+size>bytes.size())return 0;
         if(tag==0x4c495844U)return 1; // DXIL
+        if(tag==0x30494653U && size>=8)ordered=(word(bytes,at+8)&0x1000U)!=0; // SFI0：D3D_SHADER_REQUIRES_ROVS
         if((tag==0x52444853U || tag==0x58454853U) && size>=8){const auto version=word(bytes,at+8);result=((version>>4)&15U)==5 && (version&15U)>=1?1:2;}
     }
-    return result;
+    return result==2 && ordered?1:result;
 }
 }
 bool graphics_modern_shader_required(std::span<const std::uint8_t> bytes){return classify(bytes)==1;}
@@ -171,6 +172,12 @@ template<typename T> struct spvTypedBufferArray
     spvTypedBuffer<T> operator [] (size_t i) const { return spvTypedBuffer<T>{ptr[i].value, ptr[i].offset, ptr[i].count}; }
     const device spvTypedBufferEntry<T>* ptr;
 };
+template<typename T, size_t N> struct spvTypedBufferSlots
+{
+    spvTypedBufferSlots(thread const array<T, N>& value_, constant uint2* ranges_) : value(value_), ranges(ranges_) {}
+    spvTypedBuffer<T> operator [] (size_t i) const { return spvTypedBuffer<T>(value[i], ranges[i].x, ranges[i].y); }
+    thread const array<T, N>& value; constant uint2* ranges;
+};
 )";
 void rewrite_typed_buffer_arrays(GraphicsModernShader& result){
     // X64ARM_D3D12_TYPED_BUFFER_ARRAYS=0 關閉（對照）。
@@ -197,11 +204,11 @@ void rewrite_typed_buffer_arrays(GraphicsModernShader& result){
     if(header==std::string::npos)throw std::invalid_argument("MSL 缺少 metal 命名空間宣告");
     source.insert(source.find('\n',header)+1,typed_buffer_helpers);
 }
-// 離散的型別化緩衝（Buffer<T>／RWBuffer<T>，非陣列）：Metal 的 texture buffer 檢視只能從 16 位元組對齊的位移開始，D3D12 的
+// 離散的型別化緩衝（Buffer<T>／RWBuffer<T>，以及佔用連續貼圖槽的固定長度陣列）：Metal 的 texture buffer 檢視只能從 16 位元組對齊的位移開始，D3D12 的
 // FirstElement 沒有這個限制（Forza Horizon 6 每幀在上傳環形緩衝配置一段 R32_UINT 實例清單，起點多半只對齊 4 位元組；
 // 檢視退回整段緩衝後著色器從緩衝開頭讀，道具每幀隨機缺漏）。與描述元陣列相同：檢視以整段緩衝（過大時從對齊後的位移）建立，元素位移與
 // 元素數經常數表（種類 15，依原生貼圖槽索引，每筆 uint2）傳入；入口參數改名後在本體開頭包成 spvTypedBuffer，
-// 輔助函式的參數型別一併改成包裝型別。未綁定的槽元素數為 0，讀取回傳 0（與 D3D 的空描述元相同）。
+// 輔助函式的參數型別一併改成包裝型別；固定長度陣列包成 spvTypedBufferSlots，元素依槽位取用常數表。未綁定的槽元素數為 0，讀取回傳 0（與 D3D 的空描述元相同）。
 // X64ARM_D3D12_TYPED_BUFFER_RANGES=0 關閉（對照）。
 void rewrite_typed_buffers(GraphicsModernShader& result){
     static const bool enabled=[] {const auto* text=std::getenv("X64ARM_D3D12_TYPED_BUFFER_RANGES");return !text || std::string_view(text)!="0";}();
@@ -211,12 +218,19 @@ void rewrite_typed_buffers(GraphicsModernShader& result){
     const auto params_open=source.find('(',entry);const auto params_close=reduction_match(source,params_open);if(params_close==std::string::npos)return;
     const auto body_open=source.find('{',params_close);if(body_open==std::string::npos)return;
     const std::string params=source.substr(params_open+1,params_close-params_open-1);
-    struct Typed {std::string type,name;unsigned slot{};std::size_t name_end{};};std::vector<Typed> typed;unsigned limit=0;
+    struct Typed {std::string type,name;unsigned slot{};std::size_t name_end{};unsigned count{};}; /* count：陣列長度，0＝單一緩衝 */std::vector<Typed> typed;unsigned limit=0;
     {static const std::regex declared(R"(\b(texture_buffer<[^<>]*>)\s+(\w+)\s*\[\[\s*texture\((\d+)\)\s*\]\])");
         for(auto it=std::sregex_iterator(params.begin(),params.end(),declared);it!=std::sregex_iterator();++it){
             const auto slot=static_cast<unsigned>(std::stoul((*it)[3]));if(slot>=128)return; // 超出常數表範圍：整支維持原樣
             typed.push_back({(*it)[1],(*it)[2],slot,params_open+1+static_cast<std::size_t>(it->position(2)+it->length(2))});limit=std::max(limit,slot+1);
-        }}
+        }
+        static const std::regex fixed(R"(\barray<(texture_buffer<[^<>]*>),\s*(\d+)>\s+(\w+)\s*\[\[\s*texture\((\d+)\)\s*\]\])");
+        for(auto it=std::sregex_iterator(params.begin(),params.end(),fixed);it!=std::sregex_iterator();++it){
+            const auto count=std::stoul((*it)[2]),slot=std::stoul((*it)[4]);if(!count || slot>=128 || count>128-slot)return;
+            typed.push_back({(*it)[1],(*it)[3],static_cast<unsigned>(slot),params_open+1+static_cast<std::size_t>(it->position(3)+it->length(3)),static_cast<unsigned>(count)});
+            limit=std::max(limit,static_cast<unsigned>(slot+count));
+        }
+        std::sort(typed.begin(),typed.end(),[](const Typed& a,const Typed& b){return a.name_end<b.name_end;});}
     if(typed.empty())return;
     // 已用的 buffer 槽：常數表接在最大槽之後（不得超過 30）。
     unsigned next_slot=0;{static const std::regex slot(R"(\[\[\s*buffer\((\d+)\)\s*\]\])");for(auto it=std::sregex_iterator(params.begin(),params.end(),slot);it!=std::sregex_iterator();++it)next_slot=std::max(next_slot,static_cast<unsigned>(std::stoul((*it)[1]))+1);}
@@ -226,7 +240,8 @@ void rewrite_typed_buffers(GraphicsModernShader& result){
     if(next_slot>30)return; // 沒有可用的 buffer 槽：維持原樣（與改寫前行為相同）
     // 由後往前改寫，前面的位置不受影響：本體開頭的包裝宣告 → 新增的入口參數 → 入口參數改名 → 輔助函式的參數型別。
     std::string wrapped="\n";
-    for(const auto& item:typed)wrapped+="    spvTypedBuffer<"+item.type+"> "+item.name+"{"+item.name+"_spvRaw, spvTypedRanges["+std::to_string(item.slot)+"].x, spvTypedRanges["+std::to_string(item.slot)+"].y};\n";
+    for(const auto& item:typed)if(item.count)wrapped+="    spvTypedBufferSlots<"+item.type+", "+std::to_string(item.count)+"> "+item.name+"{"+item.name+"_spvRaw, spvTypedRanges + "+std::to_string(item.slot)+"};\n";
+        else wrapped+="    spvTypedBuffer<"+item.type+"> "+item.name+"{"+item.name+"_spvRaw, spvTypedRanges["+std::to_string(item.slot)+"].x, spvTypedRanges["+std::to_string(item.slot)+"].y};\n";
     source.insert(body_open+1,wrapped);
     source.insert(params_close,", constant uint2* spvTypedRanges [[buffer("+std::to_string(next_slot)+")]]");
     for(auto item=typed.rbegin();item!=typed.rend();++item)source.insert(item->name_end,"_spvRaw");
@@ -234,10 +249,12 @@ void rewrite_typed_buffers(GraphicsModernShader& result){
         for(auto at=source.find(token);at!=std::string::npos && at<entry;at=source.find(token,at+1)){
             const auto prefixed=[&](std::string_view prefix){return at>=prefix.size() && std::string_view(source).substr(at-prefix.size(),prefix.size())==prefix;};
             // spvTextureCast 對包裝型別有專用多載，樣板引數維持原生型別。
-            if(prefixed("spvTypedBufferArray<") || prefixed("spvDescriptorArray<") || prefixed("spvTypedBuffer<") || prefixed("spvTextureCast<"))continue;
+            if(prefixed("spvTypedBufferArray<") || prefixed("spvDescriptorArray<") || prefixed("spvTypedBuffer<") || prefixed("spvTypedBufferSlots<") || prefixed("spvTextureCast<"))continue;
             sites.push_back(at);
         }
         for(auto site=sites.rbegin();site!=sites.rend();++site){
+            constexpr std::string_view fixed="array<";
+            if(*site>=fixed.size() && std::string_view(source).substr(*site-fixed.size(),fixed.size())==fixed){source.replace(*site-fixed.size(),fixed.size(),"spvTypedBufferSlots<");continue;}
             const auto close=source.find('>',*site);if(close==std::string::npos)continue;
             source.insert(close+1,">");source.insert(*site,"spvTypedBuffer<");
         }}
@@ -520,10 +537,12 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         counter_registers.emplace(counter.binding.binding,std::pair<unsigned,unsigned>{d.register_space,d.register_index});counters.push_back(counter);
     }
     // 描述元表（bindless）需要動態索引描述元陣列：開啟 EXT_descriptor_indexing，SPIRV-Cross 再以執行期陣列輸出。
-    // 頂點／domain 著色器輸出 SV_RenderTargetArrayIndex／SV_ViewportArrayIndex 需要 EXT_shader_viewport_index_layer（Metal 原生支援）。
-    static constexpr vkd3d_shader_spirv_extension extensions[]{VKD3D_SHADER_SPIRV_EXTENSION_EXT_DESCRIPTOR_INDEXING,VKD3D_SHADER_SPIRV_EXTENSION_EXT_VIEWPORT_INDEX_LAYER};
+    // 頂點／domain 著色器輸出 SV_RenderTargetArrayIndex／SV_ViewportArrayIndex 需要 EXT_shader_viewport_index_layer（Metal 原生支援）；SV_StencilRef 輸出需要 EXT_shader_stencil_export（Metal 的 [[stencil]]）；
+    // 光柵順序視圖需要 EXT_fragment_shader_interlock（Metal 的 raster_order_group）。
+    static constexpr vkd3d_shader_spirv_extension extensions[]{VKD3D_SHADER_SPIRV_EXTENSION_EXT_DESCRIPTOR_INDEXING,VKD3D_SHADER_SPIRV_EXTENSION_EXT_VIEWPORT_INDEX_LAYER,
+        VKD3D_SHADER_SPIRV_EXTENSION_EXT_STENCIL_EXPORT,VKD3D_SHADER_SPIRV_EXTENSION_EXT_FRAGMENT_SHADER_INTERLOCK};
     vkd3d_shader_spirv_target_info target{};target.type=VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_TARGET_INFO;target.environment=VKD3D_SHADER_SPIRV_ENVIRONMENT_VULKAN_1_1;
-    target.extensions=extensions;target.extension_count=2;
+    target.extensions=extensions;target.extension_count=static_cast<unsigned>(std::size(extensions));
     vkd3d_shader_interface_info interface{};interface.type=VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO;interface.next=&target;
     interface.bindings=bindings.data();interface.binding_count=static_cast<unsigned>(bindings.size());
     interface.uav_counters=counters.data();interface.uav_counter_count=static_cast<unsigned>(counters.size());info.next=&interface;

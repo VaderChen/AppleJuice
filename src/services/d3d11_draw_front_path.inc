@@ -31,9 +31,14 @@ void d3d11_pooled_visibility(D3D11State& bridge,Identity& context,Identity& quer
 // Graphics 不更新 CS 階段，Compute 只更新 CS 階段；未更新的部分在這份快取裡維持上次內容（原始指標與解析值仍一致），只有對應的提交才會讀它。
 enum class D3D11DrawScope:std::uint8_t {All,Graphics,Compute};
 // pooled 非空時改用呼叫端提供的快取物件（延遲內容的快照池，見 D3D11DeferredDrawPool），不輪替、也不等命令執行緒。
+// 延遲內容的快照共用著色階段（預設開啟）；X64ARM_D3D11_SHARED_STAGES=0 回到每份快照各自解析。
+bool d3d11_shared_stages(const Identity& context) noexcept {
+    static const bool enabled=[] {const auto* text=std::getenv("X64ARM_D3D11_SHARED_STAGES");return !text || std::string_view(text)!="0";}();
+    return enabled && context.context_type && !context.weak_bindings;
+}
 GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity>& context,const D3D11DrawScope scope,const std::string_view symbol,D3D11DrawCache* pooled=nullptr){
     static const std::array<std::string,6> stage_names{"VS","PS","GS","HS","DS","CS"};
-    const auto require=[&](bool value){if(!value)throw std::invalid_argument("D3D11 參數或狀態不合法："+std::string(symbol));};
+    const auto require=[&](bool value){if(!value)throw D3D11CallRejected("D3D11 參數或狀態不合法："+std::string(symbol));};
     const auto object=[&](std::uint64_t address)->const Object& {const auto found=bridge.objects.find_fast(address);if(found==bridge.objects.end())throw HostCallFault("D3D11 COM 物件已釋放或位址無效");return found->second;};
     const auto typed=[&](std::uint64_t address,Kind kind)->const std::shared_ptr<Identity>& {const auto& value=object(address);if(value.kind!=kind)throw HostCallFault("D3D11 COM 介面類型不符");return value.identity;};
     const auto view_of=[&](std::uint64_t pointer){if(!pointer)return GraphicsView{};const auto& id=*object(pointer).identity;require(bool(id.resource) || bool(id.graphics_view.resource));return id.graphics_view.resource?id.graphics_view:GraphicsView{id.resource,id.resource->desc.format,0,id.resource->desc.levels,0,id.resource->desc.layers};};
@@ -62,27 +67,35 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
     // （連續繪製間客體工作很少時，少量份數仍會等待；DQ3 四份時同步等待約 6%，改八份吸收更深的突發）。
     D3D11DrawCache* cache=pooled;
     if(!cache){
-        context->pipeline->draw_slot=(context->pipeline->draw_slot+1)%d3d11_draw_cache_count();
-        auto& slot=context->pipeline->draw_caches[context->pipeline->draw_slot];if(!slot)slot=std::make_unique<D3D11DrawCache>();
+        auto& ring=context->pipeline->draw_caches;if(ring.empty())ring.resize(d3d11_draw_cache_count());
+        context->pipeline->draw_slot=static_cast<unsigned>((context->pipeline->draw_slot+1)%ring.size());
+        auto& slot=ring[context->pipeline->draw_slot];if(!slot)slot=std::make_unique<D3D11DrawCache>();
         if(context->native)context->native->graphics_sync_until(slot->ticket);
         cache=slot.get();
     }
+    // 延遲內容：著色階段解析在內容自己的一份「目前狀態」（recording），每筆快照只共用指標；沒有變動的階段不再逐槽解析、
+    // 增減引用計數，也不等命令執行緒（見 GraphicsStages）。立即內容的輪替快取就地更新，維持原做法。
+    D3D11DrawCache* stage_cache=cache;
+    if(d3d11_shared_stages(*context)){auto& recording=context->pipeline->recording_stages;if(!recording)recording=std::make_unique<D3D11DrawCache>();stage_cache=recording.get();}
     // 物件銷毀後同一位址可能被新物件重用，快取的原始指標不能再當作「沒變」；但不必整份解構重建約 70 KB 的狀態：
     // 把每個槽位的原始指標標成不可能出現的值，下面的逐槽比對就會重新解析每個綁定槽（含清空已解除的槽），只碰有綁定的槽位。
     // 遊戲每幀銷毀數十個物件時，原本 32 份輪替快取在每次銷毀後都要整份重建（Control 約 36%）。X64ARM_D3D11_DRAW_CACHE_REFRESH=0 回到整份重建。
     static const bool refresh_enabled=[](){const char* option=std::getenv("X64ARM_D3D11_DRAW_CACHE_REFRESH");return !option || std::string_view(option)!="0";}();
     const bool reusable=snapshot_enabled && draw_cache_enabled && !context->weak_bindings;
-    if(reusable && cache->destroyed==bridge.destroyed_objects)++bridge.draw_cache_incremental;
-    else if(reusable && refresh_enabled && cache->destroyed!=UINT64_MAX){
-        constexpr auto stale=UINT64_MAX;
-        for(auto& stage:cache->stage_raw)for(auto& raw:stage)std::fill(raw.begin(),raw.end(),stale);
-        for(auto* raw:{&cache->stream_raw,&cache->vertex_raw,&cache->target_raw})std::fill(raw->begin(),raw->end(),stale);
-        cache->shaders.fill(stale);cache->layout=cache->index=cache->depth=cache->blend=cache->depth_state=cache->raster=stale;
-        ++bridge.draw_cache_refresh;
-    }
-    // 就地解構再建構（命令執行緒已用完這份快取）；以暫存物件指派會讓每次呼叫的堆疊框架多出約 64 KB。
-    else {std::destroy_at(cache);std::construct_at(cache);++bridge.draw_cache_full;}
-    cache->destroyed=bridge.destroyed_objects;
+    const auto renew=[&](D3D11DrawCache& state){
+        if(reusable && state.destroyed==bridge.destroyed_objects)++bridge.draw_cache_incremental;
+        else if(reusable && refresh_enabled && state.destroyed!=UINT64_MAX){
+            constexpr auto stale=UINT64_MAX;
+            for(auto& stage:state.stage_raw)for(auto& raw:stage)std::fill(raw.begin(),raw.end(),stale);
+            for(auto* raw:{&state.stream_raw,&state.vertex_raw,&state.target_raw})std::fill(raw->begin(),raw->end(),stale);
+            state.shaders.fill(stale);state.layout=state.index=state.depth=state.blend=state.depth_state=state.raster=stale;
+            ++bridge.draw_cache_refresh;
+        }
+        // 就地解構再建構（命令執行緒已用完這份快取）；以暫存物件指派會讓每次呼叫的堆疊框架多出整份狀態的空間。
+        else {std::destroy_at(&state);std::construct_at(&state);++bridge.draw_cache_full;}
+        state.destroyed=bridge.destroyed_objects;
+    };
+    renew(*cache);if(stage_cache!=cache)renew(*stage_cache);
     auto& draw=cache->draw;
     try{
     if(scope!=D3D11DrawScope::Compute){
@@ -101,22 +114,34 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
         if(now)raw.assign(now->begin(),now->begin()+static_cast<std::ptrdiff_t>(current));else raw.clear();
     };
     const unsigned first_stage=scope==D3D11DrawScope::Compute?5U:0U,last_stage=scope==D3D11DrawScope::Graphics?4U:5U;
-    for(unsigned stage=first_stage;stage<=last_stage;++stage){const auto& name=stage_names[stage];const auto& keys=stage_keys[stage];const auto shader_pointer=single(d3d11_stage_slot(stage,d3d11_stage_shader),keys[0]);auto& target=draw.stages[stage];
+    auto& stages=stage_cache->draw.stages;
+    static const std::shared_ptr<GraphicsResource> no_resource;static const std::shared_ptr<GraphicsSampler> no_sampler;static const std::shared_ptr<GraphicsShader> no_shader;static const GraphicsView no_view;
+    const auto same_view=[](const GraphicsView& a,const GraphicsView& b){
+        return a.resource==b.resource && a.format==b.format && a.level==b.level && a.levels==b.levels && a.slice==b.slice && a.slices==b.slices && a.first==b.first && a.count==b.count &&
+            a.flags==b.flags && a.counter==b.counter && a.dimension==b.dimension && a.stride==b.stride && a.counter_offset==b.counter_offset && a.swizzle==b.swizzle;};
+    // 已有檢視的物件直接以參照交出，不為比對複製引用；整個資源的檢視才現場組出。
+    const auto with_view=[&](std::uint64_t pointer,const auto& use){
+        if(!pointer){use(no_view);return;}
+        const auto& id=*object(pointer).identity;if(id.graphics_view.resource)use(id.graphics_view);else use(view_of(pointer));};
+    for(unsigned stage=first_stage;stage<=last_stage;++stage){const auto& name=stage_names[stage];const auto& keys=stage_keys[stage];const auto shader_pointer=single(d3d11_stage_slot(stage,d3d11_stage_shader),keys[0]);
+        // 內容真的不同才 edit()：共用中的階段在第一個差異才分出新的一份。
+        const auto now=[&]()->const GraphicsStage& {return stages[stage];};
         if(snapshot_enabled){
             // 保留 PS 的輸出 UAV（即使 PS 為空）；其他未綁 shader 的 stage 不取快照。
             if(!shader_pointer && stage!=1){
-                if(cache->present[stage]){std::destroy_at(&target);std::construct_at(&target);cache->present[stage]=false;cache->shaders[stage]=0;for(auto& raw:cache->stage_raw[stage])raw.clear();}
+                if(stage_cache->present[stage]){stages.reset(stage);stage_cache->present[stage]=false;stage_cache->shaders[stage]=0;for(auto& raw:stage_cache->stage_raw[stage])raw.clear();}
                 continue;
             }
-            cache->present[stage]=true;
-            if(cache->shaders[stage]!=shader_pointer){target.shader=shader_pointer?object(shader_pointer).identity->shader:nullptr;cache->shaders[stage]=shader_pointer;}
-            auto& raw=cache->stage_raw[stage];
-            refresh(raw[0],values(d3d11_stage_slot(stage,d3d11_stage_constants),keys[1]),14,[&](auto i,auto pointer){target.constants[i]=pointer?object(pointer).identity->resource:nullptr;});
-            refresh(raw[1],values(d3d11_stage_slot(stage,d3d11_stage_resources),keys[2]),128,[&](auto i,auto pointer){if(pointer)target.resources.edit(i)=view_of(pointer);else target.resources.clear(i);});
-            refresh(raw[2],values(d3d11_stage_slot(stage,d3d11_stage_samplers),keys[3]),16,[&](auto i,auto pointer){target.samplers[i]=pointer?object(pointer).identity->sampler:nullptr;});
-            refresh(raw[3],stage_uavs(stage,keys[4]),8,[&](auto i,auto pointer){target.unordered[i]=view_of(pointer);});
-            target.constants[14].reset();
+            stage_cache->present[stage]=true;
+            if(stage_cache->shaders[stage]!=shader_pointer){const auto& shader=shader_pointer?object(shader_pointer).identity->shader:no_shader;if(now().shader!=shader)stages.edit(stage).shader=shader;stage_cache->shaders[stage]=shader_pointer;}
+            auto& raw=stage_cache->stage_raw[stage];
+            refresh(raw[0],values(d3d11_stage_slot(stage,d3d11_stage_constants),keys[1]),14,[&](auto i,auto pointer){const auto& value=pointer?object(pointer).identity->resource:no_resource;if(now().constants[i]!=value)stages.edit(stage).constants[i]=value;});
+            refresh(raw[1],values(d3d11_stage_slot(stage,d3d11_stage_resources),keys[2]),128,[&](auto i,auto pointer){with_view(pointer,[&](const GraphicsView& value){if(same_view(now().resources[i],value))return;auto& to=stages.edit(stage).resources;if(pointer)to.edit(i)=value;else to.clear(i);});});
+            refresh(raw[2],values(d3d11_stage_slot(stage,d3d11_stage_samplers),keys[3]),16,[&](auto i,auto pointer){const auto& value=pointer?object(pointer).identity->sampler:no_sampler;if(now().samplers[i]!=value)stages.edit(stage).samplers[i]=value;});
+            refresh(raw[3],stage_uavs(stage,keys[4]),8,[&](auto i,auto pointer){with_view(pointer,[&](const GraphicsView& value){if(!same_view(now().unordered[i],value))stages.edit(stage).unordered[i]=value;});});
+            if(now().constants[14])stages.edit(stage).constants[14].reset();
         }else {
+            auto& target=stages.edit(stage);
             if(shader_pointer)target.shader=object(shader_pointer).identity->shader;
             for(unsigned i=0;i<14;++i)if(auto ptr=binding(context,keys[1],i))target.constants[i]=object(ptr).identity->resource;
             for(unsigned i=0;i<128;++i)if(auto ptr=binding(context,keys[2],i))target.resources.edit(i)=view_of(ptr);
@@ -124,7 +149,7 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
             for(unsigned i=0;i<8;++i)if(auto ptr=binding(context,keys[4],i))target.unordered[i]=view_of(ptr);
         }
         // D3D11.1 常數緩衝範圍：位移以 16 位元組常數計，256 位元組對齊，符合 Metal 的緩衝位移要求。
-        for(unsigned i=0;i<14;++i)target.constant_offsets[i]=context->pipeline->constant_first[stage][i]*16U;
+        for(unsigned i=0;i<14;++i)if(const auto offset=context->pipeline->constant_first[stage][i]*16U;now().constant_offsets[i]!=offset)stages.edit(stage).constant_offsets[i]=offset;
         if(shader_pointer){const auto& shader_id=object(shader_pointer).identity;
             if(shader_id->reflection && shader_id->reflection->linkage){
                 require(!context->context_type);const auto& linked=*shader_id->reflection->linkage;
@@ -147,24 +172,25 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
                     // 舊版中繼資料與 CreateClassInstance 自訂 offset 保留 raw payload。
                     if(!instance->class_instance->desc[7] && linked.direct_named && cache_enabled)continue;
                     bytes.resize(65536);
-                    if(const auto resource=draw.stages[stage].constants[buffer]){
+                    if(const auto resource=stages[stage].constants[buffer]){
                         if(!constants.contains(buffer)){auto read=context->native->graphics_read(GraphicsView{resource});bridge.linkage_readback_bytes+=read.size();constants.emplace(buffer,std::move(read));}
                         const auto& data=constants.at(buffer);if(offset<data.size()){const auto count=std::min<std::size_t>(type->size,data.size()-offset);std::copy_n(data.begin()+offset,count,bytes.begin()+4096+used);}
                     }
                     used+=type->size;
                 }
                 if(cache_enabled && context->pipeline->linkage_constants[stage] && context->pipeline->linkage_keys[stage]==bytes){
-                    ++bridge.linkage_cache_hits;draw.stages[stage].constants[14]=context->pipeline->linkage_constants[stage];
+                    ++bridge.linkage_cache_hits;stages.edit(stage).constants[14]=context->pipeline->linkage_constants[stage];
                 }else {
                     // 每個 context／stage 只快取上一組 binding；不覆寫仍在 GPU 使用的 buffer。
                     auto key=bytes;bytes.resize(65536);GraphicsResourceDesc desc;desc.width=65536;desc.bind=4;
                     auto data=context->native->graphics_resource(desc);++bridge.resource_creations["ClassLinkage"];context->native->graphics_write(GraphicsView{data},bytes,65536,65536);
-                    context->pipeline->linkage_keys[stage]=std::move(key);context->pipeline->linkage_constants[stage]=data;draw.stages[stage].constants[14]=std::move(data);++bridge.linkage_uploads;
+                    context->pipeline->linkage_keys[stage]=std::move(key);context->pipeline->linkage_constants[stage]=data;stages.edit(stage).constants[14]=std::move(data);++bridge.linkage_uploads;
                 }
             }
         }
     }
-    draw.stages[5].statistics=context->pipeline->pipeline_statistics;
+    if(scope!=D3D11DrawScope::Graphics && stages[5].statistics!=context->pipeline->pipeline_statistics)stages.edit(5).statistics=context->pipeline->pipeline_statistics;
+    if(stage_cache!=cache)for(unsigned stage=first_stage;stage<=last_stage;++stage)draw.stages.share(stage,stages.part(stage));
     if(scope!=D3D11DrawScope::Compute){
     draw.stream_statistics=context->pipeline->stream_statistics;draw.pipeline_statistics=context->pipeline->pipeline_statistics;
     refresh(cache->stream_raw,values(d3d11_slot_stream,stream_key),4,[&](auto i,auto pointer){draw.stream_targets[i]=pointer?object(pointer).identity->resource:nullptr;});
@@ -192,9 +218,10 @@ GraphicsDraw& d3d11_draw_state(D3D11State& bridge,const std::shared_ptr<Identity
     if(const auto ptr=single(d3d11_slot_depth_state,depth_state_key);ptr!=cache->depth_state){draw.depth_state=ptr?object(ptr).identity->desc:std::vector<std::uint8_t>{};cache->depth_state=ptr;}
     if(const auto ptr=single(d3d11_slot_raster,raster_key);ptr!=cache->raster){draw.raster=ptr?object(ptr).identity->desc:std::vector<std::uint8_t>{};cache->raster=ptr;}
     }
-    }catch(...){cache->destroyed=UINT64_MAX;throw;}
-    // 呼叫端接著以參照排入的繪製會取得下一個序號；保守記錄，之後重用這份前等到它完成。
-    cache->ticket=context->native?context->native->graphics_ticket()+1:0;
+    }catch(...){cache->destroyed=stage_cache->destroyed=UINT64_MAX;throw;}
+    // 立即內容：呼叫端接著以參照排入的繪製會取得下一個序號；保守記錄，之後重用這份前等到它完成。
+    // 延遲內容交給命令清單的是複本或快照池物件，後端不會讀這份快取；記了序號反而讓錄製執行緒等命令執行緒追上，兩者無法並行。
+    cache->ticket=context->native && !context->context_type?context->native->graphics_ticket()+1:0;
     return draw;
 }
 enum class D3D11DrawMethod:std::uint8_t {None,Draw,DrawIndexed,DrawInstanced,DrawIndexedInstanced,DrawInstancedIndirect,DrawIndexedInstancedIndirect,Dispatch,DispatchIndirect};

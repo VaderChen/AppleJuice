@@ -38,6 +38,7 @@
 #define X64ARM_HOST_SERVICES_RESIDENT_CONTROL_DRAIN 1
 #define X64ARM_HOST_SERVICES_RESIDENT_PREEMPT 1
 #define X64ARM_HOST_SERVICES_RESIDENT_SLOT_COMMIT 1
+#define X64ARM_HOST_SERVICES_RESIDENT_DEFER_PREEMPT 1
 #define X64ARM_HOST_SERVICES_RESIDENT_BLOCK 1
 #define X64ARM_HOST_SERVICES_RESIDENT_CONTEXT_SCALAR 1
 #define X64ARM_HOST_SERVICES_RESIDENT_IDLE_WAKE 1
@@ -136,6 +137,8 @@ public:
 };
 // CPU 只認識受控客體入口，Windows ABI 與 API 語義由服務層負責。
 struct ResidentPreemptPlan {std::size_t victim{SIZE_MAX};GuestState* replacement{};};
+// 被選定換下的客體停在何處：可直接換下、先走一小段（短函式的尾端）、先完成眼前的服務（交出工作或釋放鎖，不會阻塞）。
+enum class ResidentPreemptDeferral : std::uint8_t {None,Advance,CompleteService};
 class HostServices {
     std::uint64_t concurrency_epoch_{};
     std::uint64_t nested_instructions_{};
@@ -371,6 +374,9 @@ public:
         slot=&replacement;
         return true;
     }
+    // 被選定換下的 worker 已交出狀態時詢問是否延後，不停其他 worker。Advance 讓它原地續跑一小段，搶占要求保留到那時再提交；
+    // CompleteService 撤銷這次搶占，依一般訊息完成服務後重新規劃。provider 須限制延後的長度與次數。
+    virtual ResidentPreemptDeferral resident_defer_preempt(GuestMemory&,const GuestState&) { return ResidentPreemptDeferral::None; }
     // 已選人但未提交（入口失效、已在信箱、全停或結束）時立即撤銷保留。
     virtual void resident_cancel_preempt() noexcept {}
 };

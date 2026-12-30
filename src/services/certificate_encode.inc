@@ -190,7 +190,8 @@ struct Encode {
             for(unsigned i=0;i<5;++i)fields.push_back(integer32(static_cast<std::uint32_t>(get(at+20+4*i)),true));
             return sequence(fields);
         }
-        case 73:return oid(pointer(at));case 74:return algorithm(at);default:throw CertificateError{2};
+        case 73:return oid(pointer(at));case 74:return algorithm(at);
+        default:if(auto value=encode_authenticode(*this,kind,at))return std::move(*value);throw CertificateError{2};
         }
     }
 };

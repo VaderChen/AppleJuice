@@ -25,15 +25,15 @@
             }else if(symbol=="CreateBlendState1")symbol="CreateBlendState";
             else if(symbol=="CreateShaderResourceView1")symbol="CreateShaderResourceView";
             else if(symbol=="SOGetTargets"){
-                const auto context=object(arg(0)).identity;const auto count=u32(1);const auto destination=original_arg(3);if(count>4)throw std::invalid_argument("D3D10 SO 目標數量超限");
+                const auto context=object(arg(0)).identity;const auto count=u32(1);const auto destination=original_arg(3);if(count>4)throw D3D11CallRejected("D3D10 SO 目標數量超限");
                 if(destination)finish_adapter=[&,context,count,destination]{for(unsigned i=0;i<count;++i)memory.store(GuestAddress{destination+i*4},32,context->pipeline->stream_offsets[i]);};
             }else if(symbol=="RSSetViewports"){
-                if(u32(1)>16)throw std::invalid_argument("D3D10 viewport 數量超限");
+                if(u32(1)>16)throw D3D11CallRejected("D3D10 viewport 數量超限");
                 auto bytes=read_bytes(memory,arg(2),u32(1)*24);
                 for(unsigned i=0;i<u32(1);++i)for(unsigned j=0;j<4;++j){const auto v=word(bytes,i*24+j*4);const float f=j<2?static_cast<float>(static_cast<std::int32_t>(v)):static_cast<float>(v);put_word(bytes,i*24+j*4,std::bit_cast<std::uint32_t>(f));}
                 if(!bytes.empty())adapt(2,temporary(bytes));
             }else if(symbol=="RSGetViewports" && arg(2)){
-                const auto count=static_cast<unsigned>(memory.load(GuestAddress{arg(1)},32));if(count>16)throw std::invalid_argument("D3D10 viewport 數量超限");
+                const auto count=static_cast<unsigned>(memory.load(GuestAddress{arg(1)},32));if(count>16)throw D3D11CallRejected("D3D10 viewport 數量超限");
                 const auto output_address=arg(2),count_address=arg(1);std::vector<std::uint8_t> bytes(std::max(24U,count*24));const auto scratch=temporary(bytes);adapt(2,scratch);
                 finish_adapter=[&,count,output_address,count_address,scratch]{const auto actual=std::min<unsigned>(count,static_cast<unsigned>(memory.load(GuestAddress{count_address},32)));auto data=read_bytes(memory,scratch,actual*24);for(unsigned i=0;i<actual;++i)for(unsigned j=0;j<4;++j){const auto f=std::bit_cast<float>(word(data,i*24+j*4));put_word(data,i*24+j*4,j<2?static_cast<std::uint32_t>(static_cast<std::int32_t>(f)):static_cast<std::uint32_t>(f));}memory.write(GuestAddress{output_address},data);};
             }else if(symbol.ends_with("Map") || symbol.ends_with("Unmap")){

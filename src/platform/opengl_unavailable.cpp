@@ -22,4 +22,6 @@ std::optional<std::pair<std::string,std::string>> metal_opengl_identity(){return
 std::shared_ptr<NativeOpenGlContext> make_native_opengl(void*,std::uint32_t,std::uint32_t){throw std::runtime_error("此平台未提供硬體 OpenGL 後端");}
 std::shared_ptr<NativeOpenGlContext> make_native_opengl(void* view,std::uint32_t width,std::uint32_t height,unsigned){return make_native_opengl(view,width,height);}
 OpenGlClientWait wait_opengl_sync(NativeOpenGlContext&,std::uint64_t,std::uint32_t,std::uint64_t,std::shared_ptr<SharedWake>){return {};}
+bool graphics_temporal_upscale_available(){return false;}
+bool graphics_temporal_upscale_motion_options(){return false;}
 }

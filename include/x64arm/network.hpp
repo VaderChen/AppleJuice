@@ -17,6 +17,20 @@ inline std::array<std::uint8_t,16> network_interface_guid(std::string_view name)
     for(unsigned half=0;half<2;++half){for(const auto c:std::string("x64arm-interface-")+std::to_string(half)+std::string(name)){hash^=static_cast<unsigned char>(c);hash*=1099511628211ULL;}for(unsigned i=0;i<8;++i)value[half*8+i]=static_cast<std::uint8_t>(hash>>(i*8));}
     value[7]=(value[7]&15)|0x80;value[8]=(value[8]&63)|0x80;return value;
 }
+// Windows 的 AdapterName 是大寫的 "{GUID}"：程式會把它解析回 GUID 當成網卡識別碼，並與 WLAN／登錄的 GUID 比對。
+inline std::string network_adapter_name(std::string_view interface_name){
+    const auto g=network_interface_guid(interface_name);std::string text="{";constexpr std::string_view digits="0123456789ABCDEF";
+    constexpr std::array<std::uint8_t,16> order{3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15};
+    for(unsigned i=0;i<16;++i){if(i==4 || i==6 || i==8 || i==10)text+='-';text+=digits[g[order[i]]>>4];text+=digits[g[order[i]]&15];}
+    return text+='}';
+}
+// 依 AdapterName（GUID，不分大小寫）或宿主介面名稱指定網卡。
+inline bool network_adapter_matches(std::string_view interface_name,std::string_view wanted){
+    if(interface_name==wanted)return true;
+    const auto name=network_adapter_name(interface_name);if(name.size()!=wanted.size())return false;
+    for(std::size_t i=0;i<name.size();++i){const char c=wanted[i];if(name[i]!=(c>='a' && c<='z'?static_cast<char>(c-32):c))return false;}
+    return true;
+}
 namespace socket_database {struct Job;}
 struct PendingSocketLookup {
     std::uint64_t window{},buffer{};

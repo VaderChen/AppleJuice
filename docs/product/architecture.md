@@ -10,6 +10,6 @@ The Launcher chooses the EXE, working directory, virtual drives and guest CPU se
 
 **Host services.** Guest imports can call project-owned Windows API implementations. Graphics services translate supported resources, shader operations and draws to Metal. D3D9–12 coverage varies by API, shader and resource format; D3D12 support is partial. Audio preserves stereo and can render multichannel sound as binaural stereo. The Launcher uses Go and a native WKWebView interface.
 
-**Presentation.** Spatial MetalFX upscaling enlarges a completed frame. VideoToolbox interpolation constructs intermediate display frames on eligible systems. Neither changes the guest simulation rate. In-game XeSS can use the separate temporal MetalFX path.
+**Presentation.** Spatial MetalFX upscaling enlarges a completed frame. VideoToolbox interpolation constructs intermediate display frames on eligible systems. Neither changes the guest simulation rate. In-game XeSS and FSR upscaling use the separate temporal MetalFX path.
 
 AppleJuice combines its own CPU translation, Windows services and graphics mappings in one runtime. Its execution model does not require installing a Windows guest OS. See the [technical guide](guide.en.md) for individual Direct3D versions and supported paths.

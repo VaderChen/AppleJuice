@@ -49,18 +49,18 @@ Recorded on Apple M4 Pro with 64 GiB of unified memory and macOS 27.2.1 at 1920 
 
 <!-- compatibility:start -->
 
-**Tested games · 58** (2026-12-16) · Tools listed separately · 5
+**Tested games · 62** (2026-12-30) · Tools listed separately · 5
 
-- <img src="docs/images/support-levels/good.png" width="16" alt=""> Works well · 39
-- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> Works well (MetalFX) · 7
-- <img src="docs/images/support-levels/playable.png" width="16" alt=""> Playable · 4
-- <img src="docs/images/support-levels/slow.png" width="16" alt=""> Slow · 4
-- <img src="docs/images/support-levels/menu.png" width="16" alt=""> Launches · 3
+- <img src="docs/images/support-levels/good.png" width="16" alt=""> Works well · 48
+- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> Works well (MetalFX) · 5
+- <img src="docs/images/support-levels/playable.png" width="16" alt=""> Playable · 3
+- <img src="docs/images/support-levels/slow.png" width="16" alt=""> Slow · 3
+- <img src="docs/images/support-levels/menu.png" width="16" alt=""> Launches · 2
 - <img src="docs/images/support-levels/none.png" width="16" alt=""> Not working (WIP) · 1
 
 <!-- compatibility:end -->
 
-"Works well (MetalFX)" means the game meets the works-well criterion with the Launcher's frame interpolation or 2× upscaling (MetalFX) turned on; without them it is rated Slow.
+"Works well (MetalFX)" means the game meets the works-well criterion with the Launcher's frame interpolation or 2× upscaling (MetalFX) turned on; without them it is rated Playable or Slow. "Playable" means roughly 30–45 FPS, or faster but not consistently above 50 FPS.
 
 "Works well" requires sustained performance above 50 FPS or reaching the application's own frame-rate cap.
 

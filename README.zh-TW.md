@@ -49,18 +49,18 @@ Apple Silicon · macOS 13 以上。下載版已內含執行環境。
 
 <!-- compatibility:start -->
 
-**實測遊戲 · 58** (2026-12-16) · 另列工具 · 5
+**實測遊戲 · 62** (2026-12-30) · 另列工具 · 5
 
-- <img src="docs/images/support-levels/good.png" width="16" alt=""> 運作良好 · 39
-- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 運作良好 (MetalFX) · 7
-- <img src="docs/images/support-levels/playable.png" width="16" alt=""> 可玩 · 4
-- <img src="docs/images/support-levels/slow.png" width="16" alt=""> 效率不高 · 4
-- <img src="docs/images/support-levels/menu.png" width="16" alt=""> 可開啟 · 3
+- <img src="docs/images/support-levels/good.png" width="16" alt=""> 運作良好 · 48
+- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 運作良好 (MetalFX) · 5
+- <img src="docs/images/support-levels/playable.png" width="16" alt=""> 可玩 · 3
+- <img src="docs/images/support-levels/slow.png" width="16" alt=""> 效率不高 · 3
+- <img src="docs/images/support-levels/menu.png" width="16" alt=""> 可開啟 · 2
 - <img src="docs/images/support-levels/none.png" width="16" alt=""> 無法運作、處理中 · 1
 
 <!-- compatibility:end -->
 
-「運作良好 (MetalFX)」表示開啟 Launcher 的畫面內插或 2 倍放大（MetalFX）後達到運作良好標準；未開啟時仍屬效率不高。
+「運作良好 (MetalFX)」表示開啟 Launcher 的畫面內插或 2 倍放大（MetalFX）後達到運作良好標準；未開啟時屬於「可玩」或「效率不高」。「可玩」表示實測約 30～45 FPS，或較高但尚未穩定超過 50 FPS。
 
 「運作良好」須穩定超過 50 FPS，或達到程式本身的幀率上限。
 

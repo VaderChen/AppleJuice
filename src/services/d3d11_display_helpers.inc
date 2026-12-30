@@ -63,7 +63,7 @@
             if(target)(void)typed(target,Kind::Output);
             for(const auto& [pointer,item]:bridge.objects){(void)pointer;if(item.kind==Kind::SwapChain && item.identity!=swap && item.identity->fullscreen)return 0x887a0022U;}
             const auto found=gui_.windows.find(swap->window);
-            if(!native_gui_ || found==gui_.windows.end() || found->second.parent || !found->second.visible || found->second.show_command==2)return 0x887a0022U;
+            if(!native_gui_ || found==gui_.windows.end() || found->second.parent || found->second.show_command==2)return 0x887a0022U; // 尚未顯示的頂層視窗由 enter_graphics_fullscreen 顯示。
             auto mode=native_gui_->current_display_mode();if(word(swap->desc,x86_?56:64)&2U)mode=closest_display_mode(swap->target_mode);if(!mode)return not_found;
             if(!target)target=create_output(swap_adapter(swap),window_output(swap->window));else hold(target);
             if(!enter_graphics_fullscreen(*swap,mode)){release(target);return 0x887a0022U;}

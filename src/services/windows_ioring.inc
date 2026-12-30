@@ -142,6 +142,16 @@ if(service.symbol.find("IoRing")!=std::string_view::npos){
             if(reading && !moved && entry.bytes)return hr(38); // ERROR_HANDLE_EOF
             information=moved;return 0;
         };
+        // 通知送出前讓送出請求的執行緒保住或優先回到 vCPU（見 detail::keep_request_thread）。X64ARM_IO_RETURN_INTERRUPTED=0 關閉。
+        static const bool keep_requesters=[] {const auto* value=std::getenv("X64ARM_IO_RETURN_INTERRUPTED");return !value || std::string_view(value)!="0";}();
+        const auto keep_request_threads=[&]{
+            if(!keep_requesters)return;const auto now=detail::monotonic_ticks();
+            for(auto& [id,thread]:threads_.items)if(id!=threads_.current)detail::keep_request_thread(thread,now);
+        };
+        // 診斷：X64ARM_TRACE_IORING=1 每 1024 次提交印出累計的作業數、位元組與執行時間。
+        static const bool trace_ring=std::getenv("X64ARM_TRACE_IORING")!=nullptr;
+        struct RingTrace {std::uint64_t submits{},operations{},bytes{},ns{},longest{};};static RingTrace ring_trace;
+        const auto trace_begin=trace_ring?detail::monotonic_ticks():0;std::uint64_t trace_bytes=0;
         std::size_t processed=0;
         while(ring() && processed<ring()->pending.size() && ring()->completions.size()<ring()->completion){
             const auto entry=ring()->pending[processed];IoRingCompletion completion{entry.user_data,0,0};
@@ -153,10 +163,21 @@ if(service.symbol.find("IoRing")!=std::string_view::npos){
                     if(!ok && entry.op==6)completion.result=hr(flush_error);}}
             // 失敗的作業留下紀錄（罕見；讀寫失敗時呼叫端常只看到請求未完成）。
             if(completion.result)std::fprintf(stderr,"ioring_failure op=%u result=%08x file_kind=%u file=%llx buffer_kind=%u buffer=%llx bytes=%u offset=%llu\n",entry.op,completion.result,entry.file_kind,static_cast<unsigned long long>(entry.file),entry.buffer_kind,static_cast<unsigned long long>(entry.buffer),entry.bytes,static_cast<unsigned long long>(entry.offset));
-            if(!ring())break;ring()->completions.push_back(completion);++processed;
+            if(!ring())break;ring()->completions.push_back(completion);++processed;trace_bytes+=completion.information;
+        }
+        if(processed)keep_request_threads();
+        if(trace_ring){
+            const auto spent=(detail::monotonic_ticks()-trace_begin)*100;auto& total=ring_trace;
+            ++total.submits;total.operations+=processed;total.bytes+=trace_bytes;total.ns+=spent;total.longest=std::max(total.longest,spent);
+            std::fprintf(stderr,"ioring_submit ops=%zu ns=%llu\n",processed,static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
+            if(!(total.submits&1023U))std::fprintf(stderr,"[ioring] submits=%llu operations=%llu bytes=%llu ms=%.1f longest_ms=%.2f\n",static_cast<unsigned long long>(total.submits),
+                static_cast<unsigned long long>(total.operations),static_cast<unsigned long long>(total.bytes),static_cast<double>(total.ns)/1e6,static_cast<double>(total.longest)/1e6);
         }
         if(auto* target=ring()){target->pending.erase(target->pending.begin(),target->pending.begin()+static_cast<std::ptrdiff_t>(processed));
-            if(target->event && processed){const auto saved=last_error_;(void)co_await service_callback::call(kernel("SetEvent"),{target->event});last_error_=saved;}}
+            if(target->event && processed && local_plain_service_){
+                // 協調者本地完成：呼叫端已核對事件只需設定訊號，等待者在同一把鎖內由本地流程接著解析。
+                if(const auto event=runtime_.wait_objects.find(target->event);event!=runtime_.wait_objects.end() && event->second.kind==WaitObject::Kind::Event)event->second.set_signal(true);
+            }else if(target->event && processed){const auto saved=last_error_;(void)co_await service_callback::call(kernel("SetEvent"),{target->event});last_error_=saved;}}
         if(frame(3))m.store(GuestAddress{frame(3)},32,processed);
         frame.return_to(s,0);co_return std::optional<std::uint32_t>{};
     });

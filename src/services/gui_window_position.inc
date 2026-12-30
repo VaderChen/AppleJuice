@@ -133,7 +133,8 @@ std::optional<std::uint32_t> WindowsServices::finish_gui_window_pos(GuestState& 
             if(moved || sized || (flags&0x20U))append_window_event(events,item.window,WindowObjectEvent::Location);
             if(!(flags&4U) && item.after!=item.window)append_window_event(events,item.window,WindowObjectEvent::Reorder);
             if(!window.parent && window.visible && window.enabled && !(flags&(0x10U|0x80U)))op.activate=item.window;
-            if(!(flags&8U) && window.visible && (moved || sized || !was_visible || (flags&0x20U)))invalidate_window(item.window);
+            if(!(flags&8U) && window.visible && (moved || sized || !was_visible || (flags&0x20U)))
+                invalidate_window(item.window,sized || !was_visible || (flags&0x20U)); // 只移動時沿用原有像素。
         }
         // 不在每個前置回呼之間向宿主發送半完成的版面。
         for(const auto& item:op.items) {

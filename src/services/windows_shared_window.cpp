@@ -1395,7 +1395,7 @@ void WindowsServices::poll_remote_frames() {
         const auto existing = shared.surfaces.find(handle);
         if (!fresh && existing == shared.surfaces.end())
             continue;
-        void *view = native_gui_ ? native_gui_->graphics_view(handle) : nullptr;
+        void *view = native_gui_ ? claim_graphics_view(handle) : nullptr;
         const bool rebind = existing != shared.surfaces.end() && existing->second && shared.surface_views[handle] != view;
         if (!fresh && !rebind)
             continue;

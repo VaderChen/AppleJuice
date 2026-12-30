@@ -51,7 +51,8 @@ inline std::uint32_t d3d_format_support2(NativeGraphics& native,std::uint32_t f,
     if(legacy)return 0;
     const auto support=d3d_format_support(native,f,legacy);if(!support)return 0;std::uint32_t value=0;
     if(*support&0x2000000U)value|=0x80U; // UAV_TYPED_STORE
-    if(f==41 || f==42 || f==43)value|=0x40U; // UAV_TYPED_LOAD：FL11 保證的 R32 格式
+    // UAV_TYPED_LOAD：R32 三種格式一律可讀；其餘可寫入的色彩格式依後端的讀寫貼圖能力。
+    if(f==41 || f==42 || f==43 || ((*support&0x2000000U) && native.graphics_typed_uav_load_supported()))value|=0x40U;
     if(f==42 || f==43)value|=0x3fU; // R32_UINT／SINT 的原子加、位元、比較交換、交換與極值
     return value;
 }

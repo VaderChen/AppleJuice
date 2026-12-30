@@ -58,6 +58,8 @@ if (symbol == "TerminateProcess" || symbol == "NtTerminateProcess" || symbol == 
         object.child->exit_code = code;
     }
     record->finish(code);
+    // 對方來不及移除自己的紀錄與具名物件：等它確實結束後在背景回收。
+    detail::schedule_session_reclaim(mapping_session(), std::chrono::seconds(6), true);
     return finish(0, 0);
 #else
     return finish(0xc00000bbU, 50);

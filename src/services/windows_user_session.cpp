@@ -188,7 +188,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_user_session(GuestState& st
                 if(gui_.windows.contains(locked)){
                     std::vector<std::uint64_t> tree;
                     for(const auto& [handle,window]:gui_.windows){(void)window;std::uint64_t cursor=handle;for(unsigned depth=0;cursor && depth<256;++depth){if(cursor==locked){tree.push_back(handle);break;}cursor=gui_.windows.at(cursor).parent;if(cursor && !gui_.windows.contains(cursor))break;}}
-                    for(const auto handle:tree){invalidate_window(handle);if(gui_.windows.at(handle).redraw)present_native_window(handle,gui_.windows.at(handle));}
+                    for(const auto handle:tree){invalidate_window(handle,true);if(gui_.windows.at(handle).redraw)present_native_window(handle,gui_.windows.at(handle));}
                 }
                 result=1;
             }else {

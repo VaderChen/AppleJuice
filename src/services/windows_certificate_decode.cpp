@@ -1,4 +1,5 @@
 #include "x64arm/windows_services.hpp"
+#include "catalog_codec.hpp"
 #include "certificate_packet.hpp"
 #include "crypto_digest.hpp"
 #include "idn_conversion.hpp"
@@ -100,6 +101,9 @@ std::u16string unicode_string(const Der& value,bool legacy){
     if(value.tag==4){std::u16string text;for(auto byte:value.content)text.push_back(byte);return text;}
     return certificate_string(parsed->value.asn1_string,legacy);
 }
+struct Decode;struct Encode;
+bool decode_authenticode(Decode& decode,unsigned kind,std::span<const std::uint8_t> input);
+std::optional<std::vector<std::uint8_t>> encode_authenticode(const Encode& encode,unsigned kind,std::uint64_t info);
 struct Decode {
     CertificatePacket packet;std::uint64_t base;std::uint32_t flags;
     std::function<std::uint64_t(const std::string&)> share;
@@ -321,17 +325,30 @@ struct Decode {
             for(unsigned i=0;i<5;++i)dword(20+4*i,values[2+i]);
             break;
         }
-        default:throw CertificateError{2};
+        default:if(!decode_authenticode(*this,kind,root.encoded))throw CertificateError{2};
         }
     }
 };
+#include "certificate_encode.inc"
+#include "certificate_authenticode.inc"
 unsigned oid_kind(std::string_view oid){
     constexpr std::pair<std::string_view,unsigned> table[]{{"2.5.29.15",14},{"2.5.29.19",15},{"2.5.29.17",12},{"2.5.29.18",12},{"2.5.29.7",12},{"2.5.29.8",12},{"2.5.29.14",25},{"2.5.29.35",31},{"2.5.29.37",36},{"1.3.6.1.5.5.7.1.1",32},{"1.3.6.1.5.5.7.1.11",32},{"1.3.6.1.4.1.311.2.1.14",5},{"1.2.840.10045.2.1",73},{"1.2.840.10045.4.3",74},
         {"1.3.6.1.4.1.311.2.1.11",spc_statement_type},{"1.3.6.1.4.1.311.2.1.30",spc_sig_info},
+        {"1.3.6.1.4.1.311.2.1.4",spc_indirect},{"1.3.6.1.4.1.311.2.1.12",spc_opus},{"1.3.6.1.4.1.311.2.1.15",spc_pe_image},
+        {"1.3.6.1.4.1.311.2.1.20",spc_java},{"1.3.6.1.4.1.311.2.1.25",spc_cab},{"1.3.6.1.4.1.311.2.1.27",spc_financial},
+        {"1.3.6.1.4.1.311.2.1.28",spc_link},{"1.3.6.1.4.1.311.12.2.1",cat_name_value},{"1.3.6.1.4.1.311.12.2.2",cat_member_info},
         {"1.3.6.1.4.1.311.10.1",pkcs_ctl}};
     for(auto [name,kind]:table)if(name==oid)return kind;return 0;
 }
-#include "certificate_encode.inc"
+// WVTAsn1<結構>Encode／Decode 的具名型別。
+unsigned named_kind(std::string_view symbol){
+    symbol.remove_prefix(7);symbol.remove_suffix(6);
+    constexpr std::pair<std::string_view,unsigned> table[]{{"SpcStatementType",spc_statement_type},{"SpcSigInfo",spc_sig_info},{"SpcLink",spc_link},
+        {"SpcPeImageData",spc_pe_image},{"SpcIndirectDataContent",spc_indirect},{"SpcSpOpusInfo",spc_opus},{"SpcFinancialCriteriaInfo",spc_financial},
+        {"CatNameValue",cat_name_value},{"CatMemberInfo",cat_member_info}};
+    for(const auto& [name,kind]:table)if(name==symbol)return kind;
+    return 0;
+}
 }
 CertificatePacket certificate_detail::certificate_ctl_packet(bool x86,std::uint64_t message,
                                                               std::span<const std::uint8_t> encoded,
@@ -377,7 +394,14 @@ std::vector<std::uint8_t> WindowsServices::encode_certificate_ctl(GuestMemory& m
 std::span<const WindowsServiceDescriptor> certificate_decode_service_descriptors(){
     static constexpr WindowsServiceDescriptor table[]{{"crypt32.dll","CryptHashPublicKeyInfo",7},{"crypt32.dll","CryptDecodeObject",7},{"crypt32.dll","CryptDecodeObjectEx",8},{"crypt32.dll","CryptEncodeObject",5},{"crypt32.dll","CryptEncodeObjectEx",7},
         {"wintrust.dll","WVTAsn1SpcStatementTypeEncode",5},{"wintrust.dll","WVTAsn1SpcStatementTypeDecode",7},
-        {"wintrust.dll","WVTAsn1SpcSigInfoEncode",5},{"wintrust.dll","WVTAsn1SpcSigInfoDecode",7}};return table;
+        {"wintrust.dll","WVTAsn1SpcSigInfoEncode",5},{"wintrust.dll","WVTAsn1SpcSigInfoDecode",7},
+        {"wintrust.dll","WVTAsn1SpcLinkEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcLinkDecode",7,0,0,0x19},
+        {"wintrust.dll","WVTAsn1SpcPeImageDataEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcPeImageDataDecode",7,0,0,0x19},
+        {"wintrust.dll","WVTAsn1SpcIndirectDataContentEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcIndirectDataContentDecode",7,0,0,0x19},
+        {"wintrust.dll","WVTAsn1SpcSpOpusInfoEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcSpOpusInfoDecode",7,0,0,0x19},
+        {"wintrust.dll","WVTAsn1SpcFinancialCriteriaInfoEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1SpcFinancialCriteriaInfoDecode",7,0,0,0x19},
+        {"wintrust.dll","WVTAsn1CatNameValueEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1CatNameValueDecode",7,0,0,0x19},
+        {"wintrust.dll","WVTAsn1CatMemberInfoEncode",5,0,0,0x1},{"wintrust.dll","WVTAsn1CatMemberInfoDecode",7,0,0,0x19}};return table;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_certificate_decode(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     using namespace certificate_detail;const WindowsCall call(state,memory,service);
@@ -430,7 +454,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_certificate_decode(GuestSta
                 }catch(...){(void)free_heap(memory,scratch,state);throw;}return std::nullopt;
             }
         }
-        const auto kind=named_spc?(service.symbol.starts_with("WVTAsn1SpcSigInfo")?spc_sig_info:spc_statement_type):
+        const auto kind=named_spc?named_kind(service.symbol):
             call(1)<=65535?static_cast<unsigned>(call(1)):oid_kind(name.substr(2));
         if(!kind)throw CertificateError{2};
         CertificatePacket packet(x86_);

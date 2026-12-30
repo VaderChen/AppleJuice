@@ -689,7 +689,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                     }};array(4,false);array(5,true);if(!vendor_send.empty()){require(!send.contains(43));send[43]=vendor_send;}
                 if(arg(3)){const auto flags=memory.load(GuestAddress{arg(3)},32),size=memory.load(GuestAddress{arg(3)+unit*2},32),pointer=memory.load(GuestAddress{arg(3)+unit},static_cast<std::uint8_t>(bits));require(!flags && size<=255 && (!size || pointer));class_id.resize(static_cast<std::size_t>(size));memory.read(GuestAddress{pointer},class_id);require(!send.contains(60));}
                 const auto capacity=memory.load(GuestAddress{arg(7)},32);memory.check(GuestAddress{arg(7)},4,Access::Write);if(!runtime_.network.external_io)throw HostCallFault("compare 不允許原生 DHCP 查詢");auto& config=*runtime_.network.configuration;require(capture(config),232);require(config.metadata_available,50);
-                const auto adapter=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& item){if(item.name==name)return true;const auto guid=interface_guid(item);char text[39];std::snprintf(text,sizeof(text),"{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",guid[3],guid[2],guid[1],guid[0],guid[5],guid[4],guid[7],guid[6],guid[8],guid[9],guid[10],guid[11],guid[12],guid[13],guid[14],guid[15]);std::string normalized=name;std::transform(normalized.begin(),normalized.end(),normalized.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});return normalized==text;});require(adapter!=config.interfaces.end(),1168);require(adapter->dhcp_enabled,232);auto options=adapter->dhcp_options;
+                const auto adapter=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& item){return network_adapter_matches(item.name,name);});require(adapter!=config.interfaces.end(),1168);require(adapter->dhcp_enabled,232);auto options=adapter->dhcp_options;
                 const auto vendor_options=[](const auto& options){std::map<std::uint8_t,std::vector<std::uint8_t>> values;const auto found=options.find(43);if(found==options.end())return values;const auto& bytes=found->second;for(std::size_t at=0;at<bytes.size();){const auto code=bytes[at++];if(!code)continue;if(code==255)break;if(at>=bytes.size() || bytes[at]>bytes.size()-at-1)throw Error{13};const auto size=bytes[at++];auto& value=values[code];value.insert(value.end(),bytes.begin()+static_cast<std::ptrdiff_t>(at),bytes.begin()+static_cast<std::ptrdiff_t>(at+size));at+=size;}return values;};auto vendor=vendor_options(options);
                 if(!send.empty() || !class_id.empty() || std::any_of(received.begin(),received.end(),[&](const auto& item){return !(item.vendor?vendor:options).contains(item.option);})){std::sort(requested.begin(),requested.end());requested.erase(std::unique(requested.begin(),requested.end()),requested.end());const auto status=iphelper::dhcp_inform(*adapter,requested,send,class_id,options);require(status==0,status);vendor=vendor_options(options);}
                 std::size_t needed=0;for(const auto& item:received){const auto& values=item.vendor?vendor:options;const auto found=values.find(item.option);if(found!=values.end())needed+=found->second.size();}require(needed<=output_limit,8);memory.store(GuestAddress{arg(7)},32,needed);require(needed<=capacity && (!needed || arg(6)),234);if(needed)memory.check(GuestAddress{arg(6)},needed,Access::Write);std::size_t offset=0;
@@ -738,9 +738,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 }
                 if(!runtime_.network.external_io)throw HostCallFault("compare 不允許原生 DHCPv6 交換");
                 auto& config=*runtime_.network.configuration;require(capture(config),232);
-                const auto adapter=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& item){const auto guid=interface_guid(item);char text[39];
-                    std::snprintf(text,sizeof(text),"{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",guid[3],guid[2],guid[1],guid[0],guid[5],guid[4],guid[7],guid[6],guid[8],guid[9],guid[10],guid[11],guid[12],guid[13],guid[14],guid[15]);
-                    return name==text;});
+                const auto adapter=std::find_if(config.interfaces.begin(),config.interfaces.end(),[&](const auto& item){return network_adapter_matches(item.name,name);});
                 require(adapter!=config.interfaces.end());require(adapter->physical.size()==6,50);
                 // 訊息組成與解析（選項為 2 位元組代碼＋2 位元組長度，大端序）。
                 const auto be=[](std::span<const std::uint8_t> b,std::size_t at,unsigned width){std::uint32_t v=0;for(unsigned i=0;i<width;++i)v=(v<<8)|b[at+i];return v;};
@@ -1279,7 +1277,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 if(!arg(1))result=87;else {std::vector<const NetworkInterface*> items;for(const auto& item:config.interfaces)if(item.type!=24 && std::any_of(item.addresses.begin(),item.addresses.end(),[](const auto& a){return a.bytes[0]==2;}))items.push_back(&item);
                     const auto capacity=memory.load(GuestAddress{arg(1)},32);const auto size=4+std::max<std::size_t>(1,items.size())*260;memory.store(GuestAddress{arg(1)},32,size);
                     if(items.empty())result=232;else if(!arg(0) || capacity<size)result=122;
-                    else {memory.write(GuestAddress{arg(0)},std::vector<std::uint8_t>(size));memory.store(GuestAddress{arg(0)},32,items.size());for(std::size_t i=0;i<items.size();++i){const auto at=arg(0)+4+i*260;memory.store(GuestAddress{at},32,items[i]->index);memory.write(GuestAddress{at+4},utf16_bytes(utf8_to_utf16(items[i]->name).substr(0,127)));}}
+                    else {memory.write(GuestAddress{arg(0)},std::vector<std::uint8_t>(size));memory.store(GuestAddress{arg(0)},32,items.size());for(std::size_t i=0;i<items.size();++i){const auto at=arg(0)+4+i*260;memory.store(GuestAddress{at},32,items[i]->index);memory.write(GuestAddress{at+4},utf16_bytes(utf8_to_utf16("\\DEVICE\\TCPIP_"+network_adapter_name(items[i]->name))));}}
                 }
             }
         }catch(const MemoryFault&){result=87;}catch(const std::invalid_argument&){result=87;}
@@ -1382,7 +1380,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_network_config(GuestState& 
                 if(!(flags_value&0x100) && !(enabled&requested))continue;
                 const auto at=allocate(adapter_size);if(previous)pointer(*previous+8,at);previous=at;
                 put(at,adapter_size,4);put(at+4,item.index,4);
-                std::vector<std::uint8_t> name(item.name.begin(),item.name.end());name.push_back(0);const auto name_at=append(name);pointer(at+8+unit,name_at);
+                const auto adapter_name=network_adapter_name(item.name);std::vector<std::uint8_t> name(adapter_name.begin(),adapter_name.end());name.push_back(0);const auto name_at=append(name);pointer(at+8+unit,name_at);
                 const auto dns=config.interface_dns.find(item.index);
                 const auto suffix=dns!=config.interface_dns.end()?utf8_to_utf16_lossy(dns->second.suffix):std::u16string{};
                 const auto wide_name=utf16_bytes(utf8_to_utf16(item.name));const auto wide_at=append(wide_name),suffix_at=append(utf16_bytes(suffix));

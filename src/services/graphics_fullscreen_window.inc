@@ -23,7 +23,7 @@
         if(found==gui_.windows.end() || found->second.parent || found->second.show_command==2)return false;
         // 尚未顯示的頂層視窗：獨占全螢幕由圖形執行階段接管裝置視窗並把它顯示出來（Direct3D 9 的 CreateDevice／Reset 不要求
         // 程式先呼叫 ShowWindow；不少程式建立視窗後直接建立全螢幕裝置）。原本一律拒絕，CreateDevice 回 D3DERR_NOTAVAILABLE、
-        // 程式隨即結束。DXGI 在呼叫端另有自己的可見性檢查，不受影響。
+        // 程式隨即結束。DXGI 的 SetFullscreenState 相同。
         if(!found->second.visible){found->second.visible=true;found->second.style|=0x10000000U;if(native_gui_)show_native_window(id.window,true);}
         // 獨占全螢幕的裝置視窗同時成為前景／作用中視窗（程式常以 GetForegroundWindow 判斷是否該繼續執行）。目前沒有作用中視窗時
         // 補上狀態並投遞 WM_ACTIVATEAPP、WM_ACTIVATE、WM_SETFOCUS；已有作用中視窗（一般的 ShowWindow 流程）不重複處理。

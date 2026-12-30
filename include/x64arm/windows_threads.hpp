@@ -158,6 +158,17 @@ struct GuestThread {
     std::uint64_t null_wait_ticks{}; // 上次對 NULL handle 等待的單調時鐘（100 ns），判定是否在自旋。
     // 上次 SetEvent／ReleaseSemaphore 成功（交出工作）的單調時鐘（100 ns）：寬限內不當單槽搶占的受害者、重選時先保住 slot（見 resident_preempt_plan）。
     std::uint64_t wake_grant_ticks{};
+    // 仍可執行卻失去 vCPU（單槽搶占受害、重選落選）的單調時鐘（100 ns）；晚於 last_dispatch_ticks 才有效，重新上 vCPU 即失效。
+    std::uint64_t slot_lost_ticks{};
+    // 非同步 I/O 送出時仍在等 vCPU 而須優先返回的單調時鐘（100 ns，見 prefer_interrupted）；同樣晚於 last_dispatch_ticks 才有效。
+    std::uint64_t io_return_ticks{};
+    // 優先返回後保住 vCPU 的期限（單調時鐘 100 ns）：期限內不當搶占受害者，重選時排在最前。
+    std::uint64_t slot_hold_until{};
+    // 這一段「停在函式尾端而延後換下」的起點，以及已用額度全部補回的時刻（單調時鐘 100 ns），用來限制長度與次數。
+    std::uint64_t tail_hold_ticks{},tail_hold_due{};
+    bool interrupted() const {return slot_lost_ticks>last_dispatch_ticks;}
+    bool io_return() const {return io_return_ticks>last_dispatch_ticks;}
+    void lose_slot(std::uint64_t now) {if(status==ThreadStatus::Runnable && !interrupted())slot_lost_ticks=now;}
     std::uint64_t sleep_zero_ticks{}; // 上次 Sleep(0) 的單調時鐘（100 ns）與連續次數，判定是否與其他執行緒互相讓出（見 resident_block_service_impl）。
     std::uint32_t sleep_zero_streak{};
     std::uint32_t dynamic_priority_boost{};
@@ -198,7 +209,8 @@ struct GuestFiber {
     std::uint64_t stack_base{},stack_size{},stack_allocation{},exception_list{UINT32_MAX},active_thread{},last_thread{};
     ThreadStackGuard stack_guard;
     std::uint64_t msvc_exception_cells{},msvc_exception_area{};
-    bool float_switch{},deleting{};
+    // 由執行緒轉換而來的 fiber 持有該執行緒的堆疊保留區：執行緒可能在別的 fiber 上結束，原堆疊要到刪除這個 fiber 才釋放。
+    bool float_switch{},deleting{},owns_thread_stack{};
     bool operator==(const GuestFiber&) const = default;
 };
 struct ThreadRuntime {

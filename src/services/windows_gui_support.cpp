@@ -43,6 +43,7 @@
 
 namespace x64arm {
 #include "windows_gui_timing.inc"
+#include "windows_dwm_timing.inc"
 // 目前執行緒的鍵盤配置名稱（KLID，8 位十六進位）；user32 GetKeyboardLayoutName 與主控台 GetConsoleKeyboardLayoutName 共用。
 std::u16string WindowsServices::keyboard_layout_name(){
     auto selected=selected_keyboard_layout(threads_.current);
@@ -535,6 +536,16 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
             if(!gui_.windows.contains(arg(0)) && !shared_gui_window(arg(0),false))result=0x80070006U;
             else if(!arg(2) || d(3)!=4)result=0x80070057U;
             else {memory.store(GuestAddress{arg(2)},32,window_cloaked(arg(0))?2U:0U);result=0;}
+        }
+        else if(symbol=="DwmGetCompositionTimingInfo" || symbol=="DwmFlush"){
+            const auto timing=dwm_timing(dwm_composition_aware_,native_gui_.get(),runtime_.clock_ticks);
+            if(!timing)result=0x80263001U; // DWM_E_COMPOSITIONDISABLED
+            else if(symbol=="DwmFlush"){
+                // 等到下一次合成：交給客體 Sleep 讓出 vCPU，不阻塞協調者；剩餘不足 1 ms 時直接返回。
+                result=0;const auto milliseconds=static_cast<std::uint32_t>((timing->next-runtime_.clock_ticks)/10000);
+                if(milliseconds){start_callbacks(state,memory,{{resolve("kernel32.dll","Sleep").value,{milliseconds}}},Continuation::Return,0);return std::nullopt;}
+            }else if(arg(0) || !arg(1) || memory.load(GuestAddress{arg(1)},32)!=292)result=0x80070057U;
+            else{memory.write(GuestAddress{arg(1)},dwm_timing_info(*timing));result=0;}
         }
         else result=0x80263001U; // DWM_E_COMPOSITIONDISABLED；不回填不存在的合成資訊。
     }
@@ -1078,7 +1089,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui_support(GuestState& sta
                 const auto x=static_cast<std::int64_t>(w.x)+before[0]-after[0],y=static_cast<std::int64_t>(w.y)+before[1]-after[1];
                 if(x<INT32_MIN || x>INT32_MAX || y<INT32_MIN || y>INT32_MAX)fail(87);
                 else {result=w.parent;const auto previous=w.parent;w.parent=parent;w.x=static_cast<std::int32_t>(x);w.y=static_cast<std::int32_t>(y);
-                    present_gui(child);if(native_gui_)show_native_window(child,w.visible);invalidate_window(child);if(previous && gui_.windows.contains(previous))invalidate_window(previous);if(parent && gui_.windows.contains(parent))invalidate_window(parent);
+                    present_gui(child);if(native_gui_)show_native_window(child,w.visible);invalidate_window(child,true);if(previous && gui_.windows.contains(previous))invalidate_window(previous,true);if(parent && gui_.windows.contains(parent))invalidate_window(parent);
                 }
             }
         }

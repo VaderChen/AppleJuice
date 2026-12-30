@@ -11,6 +11,10 @@ namespace x64arm {
 // D3D12 開始提交（或使用過描述元表）後，編碼執行緒的每個 encoder 先等待前一個 encoder 更新的 fence、結束時再更新，
 // 依提交順序串接（D3D12 資源屏障的保守對應）。由 MetalGl 在開始編碼時設定；其他執行緒（呈現）不受影響。
 inline thread_local __unsafe_unretained id<MTLFence> metal_encoder_chain=nil;
+// 頂點階段另用一條 fence（metal_geometry_chain 不為 nil 時）：運算與複製同時更新兩條，繪製的頂點、片段階段各自更新一條。
+// metal_geometry_overlap 為真時，下一個 pass 的頂點階段只等前面的頂點、運算與複製，不等前一個 pass 的片段階段。
+inline thread_local __unsafe_unretained id<MTLFence> metal_geometry_chain=nil;
+inline thread_local bool metal_geometry_overlap=false;
 // 編碼器種類以類別快取：conformsToProtocol 逐一走訪協定清單（取樣約占命令執行緒 3.6%），每個 encoder 開始與結束各要判斷。
 // 各種類只有少數實作類別（依裝置而定），記住最近見過的類別，未見過才查協定。
 enum class MetalEncoderKind:std::uint8_t{other,render,compute,blit};
@@ -27,18 +31,36 @@ inline MetalEncoderKind metal_encoder_kind(id<MTLCommandEncoder> encoder){
 inline void metal_chain_wait(id<MTLCommandEncoder> encoder){
     if(!metal_encoder_chain || !encoder)return;
     switch(metal_encoder_kind(encoder)){
-    case MetalEncoderKind::render:[(id<MTLRenderCommandEncoder>)encoder waitForFence:metal_encoder_chain beforeStages:MTLRenderStageVertex];break;
-    case MetalEncoderKind::compute:[(id<MTLComputeCommandEncoder>)encoder waitForFence:metal_encoder_chain];break;
-    case MetalEncoderKind::blit:[(id<MTLBlitCommandEncoder>)encoder waitForFence:metal_encoder_chain];break;
+    case MetalEncoderKind::render:{
+        const auto render=(id<MTLRenderCommandEncoder>)encoder;
+        if(metal_geometry_chain)[render waitForFence:metal_geometry_chain beforeStages:MTLRenderStageVertex];
+        [render waitForFence:metal_encoder_chain beforeStages:metal_geometry_chain && metal_geometry_overlap?MTLRenderStageFragment:MTLRenderStageVertex];break;}
+    case MetalEncoderKind::compute:{
+        const auto compute=(id<MTLComputeCommandEncoder>)encoder;
+        if(metal_geometry_chain)[compute waitForFence:metal_geometry_chain];
+        [compute waitForFence:metal_encoder_chain];break;}
+    case MetalEncoderKind::blit:{
+        const auto blit=(id<MTLBlitCommandEncoder>)encoder;
+        if(metal_geometry_chain)[blit waitForFence:metal_geometry_chain];
+        [blit waitForFence:metal_encoder_chain];break;}
     case MetalEncoderKind::other:break;
     }
 }
 inline void metal_chain_update(id<MTLCommandEncoder> encoder){
     if(!metal_encoder_chain || !encoder)return;
     switch(metal_encoder_kind(encoder)){
-    case MetalEncoderKind::render:[(id<MTLRenderCommandEncoder>)encoder updateFence:metal_encoder_chain afterStages:MTLRenderStageFragment];break;
-    case MetalEncoderKind::compute:[(id<MTLComputeCommandEncoder>)encoder updateFence:metal_encoder_chain];break;
-    case MetalEncoderKind::blit:[(id<MTLBlitCommandEncoder>)encoder updateFence:metal_encoder_chain];break;
+    case MetalEncoderKind::render:{
+        const auto render=(id<MTLRenderCommandEncoder>)encoder;
+        if(metal_geometry_chain)[render updateFence:metal_geometry_chain afterStages:MTLRenderStageVertex];
+        [render updateFence:metal_encoder_chain afterStages:MTLRenderStageFragment];break;}
+    case MetalEncoderKind::compute:{
+        const auto compute=(id<MTLComputeCommandEncoder>)encoder;
+        if(metal_geometry_chain)[compute updateFence:metal_geometry_chain];
+        [compute updateFence:metal_encoder_chain];break;}
+    case MetalEncoderKind::blit:{
+        const auto blit=(id<MTLBlitCommandEncoder>)encoder;
+        if(metal_geometry_chain)[blit updateFence:metal_geometry_chain];
+        [blit updateFence:metal_encoder_chain];break;}
     case MetalEncoderKind::other:break;
     }
 }

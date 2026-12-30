@@ -193,13 +193,20 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
         if(tessellation_pipelines_.size()>=1024)tessellation_pipelines_.erase(tessellation_pipelines_.begin());found=tessellation_pipelines_.emplace(key,std::move(p)).first;
     }catch(const std::exception& error){if(tessellation_failures_.size()<1024)tessellation_failures_.emplace(key,error.what());throw;}
     auto p=found->second;
-    // CPU 只讀必要的資料（逐實例輸入、SV_VertexID 用的索引、退回收集時的逐頂點輸入）；這些緩衝可能有未完成的 GPU 寫入時才等全部 GPU 工作，
-    // 否則每個細分繪製都會把 GPU 排空（規則同幾何路徑的索引掃描）。X64ARM_METAL_TESS_NOWAIT=0 恢復每次等待。
+    // CPU 只讀必要的資料（逐實例輸入、SV_VertexID 用的索引、退回收集時的逐頂點輸入）；上傳與複製只等與讀取範圍重疊、尚未完成的那一次提交，
+    // UAV／串流輸出目標才等全部 GPU 工作（規則同幾何路徑的索引掃描）。X64ARM_METAL_TESS_NOWAIT=0 恢復每次等待。
     {static const bool nowait=[] {const auto* value=std::getenv("X64ARM_METAL_TESS_NOWAIT");return !value || std::string_view(value)!="0";}();
-        const auto written=[](const MetalResource& resource){return resource.gpu_written || (resource.desc.bind&0x90) || !resource.buffer.contents;};
-        const bool read_indices=d.indexed && (p->uses_vertex_id || !p->direct);bool wait=!nowait || (read_indices && written(metal_resource(d.indices)));
-        for(const auto& input:p->stages[0]->inputs){const auto it=element_of(input);if(it!=d.layout.end() && it->slot<32 && d.vertices[it->slot].resource && !p->direct && written(metal_resource(d.vertices[it->slot].resource)))wait=true;}
-        if(wait){flush(true);if(read_indices)metal_resource(d.indices).gpu_written=false;for(const auto& input:p->stages[0]->inputs){const auto it=element_of(input);if(it!=d.layout.end() && it->slot<32 && d.vertices[it->slot].resource && !p->direct)metal_resource(d.vertices[it->slot].resource).gpu_written=false;}}
+        const auto unbounded=[](const MetalResource& resource){return (resource.desc.bind&0x90) || !resource.buffer.contents;};
+        const bool read_indices=d.indexed && (p->uses_vertex_id || !p->direct);bool wait=!nowait || (read_indices && unbounded(metal_resource(d.indices)));
+        const auto gathered_inputs=[&](const auto& visit){if(p->direct)return;
+            for(const auto& input:p->stages[0]->inputs){const auto it=element_of(input);if(it!=d.layout.end() && it->slot<32 && d.vertices[it->slot].resource)visit(d.vertices[it->slot]);}};
+        gathered_inputs([&](const auto& vertex){if(unbounded(metal_resource(vertex.resource)))wait=true;});
+        if(wait)flush(true,"tessellation_input");
+        else{
+            const std::uint64_t size=d.index_format==57?2:4,begin=d.index_offset+std::uint64_t{d.start}*size;
+            if(read_indices)wait_buffer_writes(metal_resource(d.indices),begin,begin+std::uint64_t{d.count}*size,"tessellation_input");
+            gathered_inputs([&](const auto& vertex){wait_buffer_writes(metal_resource(vertex.resource),vertex.offset,UINT64_MAX,"tessellation_input");});
+        }
     }
     // 每次繪製獨立的輸出與暫存：來自暫存池，持有者掛到批次的待釋放清單，在途期間不重用。診斷傾印要讀回內容，改用共享且不回池的緩衝。
     static const bool dump_buffers=[] {const auto* folder=std::getenv("X64ARM_DUMP_DXBC");return folder && *folder;}();
@@ -253,7 +260,8 @@ MetalTessellationDraw MetalGl::graphics_tessellation(const GraphicsDraw& d,const
     const auto inputs_written=[&]{
         for(unsigned i=0;i<2;++i)if(stage_inputs_written(d.stages[i?3:0],*p->stages[i]))return true;
         for(const auto& vertex:d.vertices)if(written_in_main(vertex.resource))return true;
-        return d.indexed && written_in_main(d.indices);
+        const std::uint64_t size=d.index_format==57?2:4,begin=d.index_offset+std::uint64_t{d.start}*size;
+        return d.indexed && range_written_in_main(d.indices,begin,begin+std::uint64_t{d.count}*size);
     };
     const unsigned refusal=!tessellation_coalesce()?5U:!(open_render_ && commands_)?0U:main_gpu_writes_?1U:inputs_written()?2U:
         (main_texture_writes_ && (samples_textures(d.stages[0]) || samples_textures(d.stages[3])))?3U:(dump_shaders || dump_buffers || (metal_gpu_profile() && !metal_gpu_profile_async()))?4U:6U;
@@ -451,8 +459,8 @@ std::shared_ptr<MetalTessellationPipeline> MetalGl::graphics_modern_tessellation
         }
         p->vertex_slots=translated[0].tess_slots;p->hull_slots=translated[1].tess_slots;const auto& domain_slots=translated[2].tess_slots;
         p->output_points=p->control_count=link.info[graphics_tess_output_points];
-        if(p->hull_slots[graphics_tess_input]==UINT32_MAX || p->hull_slots[graphics_tess_output]==UINT32_MAX || p->hull_slots[graphics_tess_factor]==UINT32_MAX || p->vertex_slots[graphics_tess_output]==UINT32_MAX)
-            throw std::invalid_argument("現代細分 kernel 缺少內部緩衝");
+        // HS 可以只用常數產生控制點（例如光源體積），這時沒有輸入緩衝，VS 也可能沒有輸出；沒有宣告的緩衝不綁定，只有細分係數必須存在。
+        if(p->hull_slots[graphics_tess_factor]==UINT32_MAX)throw std::invalid_argument("現代細分 HS 沒有寫入細分係數");
         // Metal 分割模式：pow2=0、integer=1、fractional_odd=2、fractional_even=3。
         const auto spacing=link.info[graphics_tess_spacing];
         // 繞序：vkd3d 以 Vulkan 慣例（domain 原點在左上）宣告 VertexOrderCw／Ccw，Metal 的 domain 原點在左下，Metal 端要反轉
@@ -565,6 +573,7 @@ MetalTessellationDraw MetalGl::graphics_modern_tessellation(const GraphicsDraw& 
     if(!encoder)throw std::runtime_error("Metal command encoder 建立失敗");
     if(metal_labels()){encoder.label=[NSString stringWithFormat:@"cs tess %016llx p%u i%u c%u",static_cast<unsigned long long>(hull_shader.content_key),patch_count,d.instances,p->control_count];hang_note(encoder.label.UTF8String);}
     MetalEncoderScope scope{encoder};
+    const auto bind=[&](id<MTLBuffer> buffer,std::uint64_t offset,unsigned slot){if(slot!=UINT32_MAX)[encoder setBuffer:buffer offset:offset atIndex:slot];};
     // VS：每個實例 points 個頂點，輸出依 (實例, 頂點) 連續排列。
     [encoder setComputePipelineState:p->vertex_compute];{auto stage=d.stages[0];stage.shader=p->stages[0];graphics_bind(nil,encoder,stage,false);}
     for(const auto& [slot,index]:p->stage_in){const auto& v=d.vertices[slot];auto& resource=metal_resource(v.resource);
@@ -574,9 +583,10 @@ MetalTessellationDraw MetalGl::graphics_modern_tessellation(const GraphicsDraw& 
         if(offset<0)throw std::invalid_argument("細分頂點緩衝位移為負");
         [encoder setBuffer:resource.buffer offset:static_cast<NSUInteger>(offset) atIndex:index];graphics_pending_.push_back(v.resource);}
     if(d.indexed){[encoder setBuffer:metal_resource(d.indices).buffer offset:std::uint64_t{d.index_offset}+std::uint64_t{d.start}*(d.index_format==57?2U:4U) atIndex:p->vertex_slots[graphics_tess_index]];graphics_pending_.push_back(d.indices);}
-    [encoder setBuffer:vertices offset:0 atIndex:p->vertex_slots[graphics_tess_output]];
+    bind(vertices,0,p->vertex_slots[graphics_tess_output]);
     if(p->vertex_slots[graphics_tess_params]!=UINT32_MAX){const std::array<std::uint32_t,2> params{points,d.instances};[encoder setBytes:params.data() length:sizeof params atIndex:p->vertex_slots[graphics_tess_params]];}
-    if(!p->stage_in.empty() || d.indexed)[encoder setStageInRegion:MTLRegionMake2D(0,0,points,d.instances)];
+    // 沒有頂點輸入（只讀 SV_VertexID）的 VS 也要設定：kernel 以 [[grid_size]] 檢查範圍並計算輸出位置，該值取自這個區域，未設定時為 0。
+    [encoder setStageInRegion:MTLRegionMake2D(0,0,points,d.instances)];
     [encoder dispatchThreads:MTLSizeMake(points,d.instances,1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(points,p->vertex_compute.maxTotalThreadsPerThreadgroup),1,1)];
     // HS：每個實例一次派送（SV_PrimitiveID 每實例從 0 起算），執行緒數＝patch 數 × 輸出控制點數。
     [encoder setComputePipelineState:p->compute];{auto stage=d.stages[3];stage.shader=p->stages[1];graphics_bind(nil,encoder,stage,false);}
@@ -587,9 +597,9 @@ MetalTessellationDraw MetalGl::graphics_modern_tessellation(const GraphicsDraw& 
     const unsigned dispatches=flat?1U:d.instances,dispatch_patches=flat?static_cast<unsigned>(total):patch_count;
     for(unsigned instance=0;instance<dispatches;++instance){
         const std::uint64_t first=std::uint64_t{instance}*patch_count;
-        [encoder setBuffer:vertices offset:std::uint64_t{instance}*points*p->vertex_stride atIndex:p->hull_slots[graphics_tess_input]];
-        [encoder setBuffer:result.controls offset:first*p->control_count*p->control_stride atIndex:p->hull_slots[graphics_tess_output]];
-        if(p->hull_slots[graphics_tess_patch_output]!=UINT32_MAX)[encoder setBuffer:result.patches offset:first*p->patch_stride atIndex:p->hull_slots[graphics_tess_patch_output]];
+        bind(vertices,std::uint64_t{instance}*points*p->vertex_stride,p->hull_slots[graphics_tess_input]);
+        bind(result.controls,first*p->control_count*p->control_stride,p->hull_slots[graphics_tess_output]);
+        bind(result.patches,first*p->patch_stride,p->hull_slots[graphics_tess_patch_output]);
         [encoder setBuffer:result.factors offset:first*p->factor_stride atIndex:p->hull_slots[graphics_tess_factor]];
         if(p->hull_slots[graphics_tess_params]!=UINT32_MAX)[encoder setBytes:hull_params.data() length:sizeof hull_params atIndex:p->hull_slots[graphics_tess_params]];
         // 同一個 patch 的控制點執行緒必須落在同一個執行緒群組（HS 的 patch 常數階段讀其他控制點的輸出時要靠群組屏障）。
@@ -631,10 +641,10 @@ MetalTessellationDraw MetalGl::graphics_legacy_tessellation(const GraphicsDraw& 
     const std::array<std::uint64_t,3> shaders{serial(0),serial(3),serial(4)};
     if(tessellation_modern_only_.contains(shaders))return graphics_modern_tessellation(d);
     try{return graphics_tessellation(d,base_key);}
-    catch(const std::exception&){
+    catch(const std::exception& legacy){
         if(mode=="0")throw;
         try{(void)graphics_modern_tessellation_pipeline(d);}catch(const std::exception& error){
-            if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS"))std::fprintf(stderr,"[graphics] 現代細分也無法使用：%s\n",error.what());
+            if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS"))std::fprintf(stderr,"[graphics] 現代細分也無法使用：%.300s（HLSLcc：%.300s）\n",error.what(),legacy.what());
             throw;
         }
         if(tessellation_modern_only_.size()>=1024)tessellation_modern_only_.clear();
@@ -700,19 +710,19 @@ MetalTessellationDraw MetalGl::graphics_modern_tessellation_indirect(const Graph
     [encoder setBytes:params.data() length:sizeof params atIndex:2];[encoder setBuffer:p->indirect_feedback offset:0 atIndex:3];
     [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
     graphics_pending_.push_back(d.indirect);
+    const auto bind=[&](id<MTLBuffer> buffer,unsigned slot){if(slot!=UINT32_MAX)[encoder setBuffer:buffer offset:0 atIndex:slot];};
     // VS：stage-in 區域與群組數由參數 kernel 決定；頂點緩衝只綁原始位移（起始頂點／實例在區域起點）。
     [encoder setComputePipelineState:p->vertex_compute];{auto stage=d.stages[0];stage.shader=p->stages[0];graphics_bind(nil,encoder,stage,false);}
     for(const auto& [slot,index]:p->stage_in){const auto& v=d.vertices[slot];auto& resource=metal_resource(v.resource);
         [encoder setBuffer:resource.buffer offset:v.offset atIndex:index];graphics_pending_.push_back(v.resource);}
-    [encoder setBuffer:vertices offset:0 atIndex:p->vertex_slots[graphics_tess_output]];
+    bind(vertices,p->vertex_slots[graphics_tess_output]);
     if(p->vertex_slots[graphics_tess_params]!=UINT32_MAX)[encoder setBuffer:args offset:512 atIndex:p->vertex_slots[graphics_tess_params]];
     [encoder setStageInRegionWithIndirectBuffer:args indirectBufferOffset:16];
     [encoder dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(vs_group,1,1)];
     // HS：全域 patch 一次派送。
     [encoder setComputePipelineState:p->compute];{auto stage=d.stages[3];stage.shader=p->stages[1];graphics_bind(nil,encoder,stage,false);}
-    [encoder setBuffer:vertices offset:0 atIndex:p->hull_slots[graphics_tess_input]];
-    [encoder setBuffer:result.controls offset:0 atIndex:p->hull_slots[graphics_tess_output]];
-    if(p->hull_slots[graphics_tess_patch_output]!=UINT32_MAX)[encoder setBuffer:result.patches offset:0 atIndex:p->hull_slots[graphics_tess_patch_output]];
+    bind(vertices,p->hull_slots[graphics_tess_input]);bind(result.controls,p->hull_slots[graphics_tess_output]);
+    bind(result.patches,p->hull_slots[graphics_tess_patch_output]);
     [encoder setBuffer:result.factors offset:0 atIndex:p->hull_slots[graphics_tess_factor]];
     if(p->hull_slots[graphics_tess_params]!=UINT32_MAX)[encoder setBuffer:args offset:256 atIndex:p->hull_slots[graphics_tess_params]];
     [encoder dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:48 threadsPerThreadgroup:MTLSizeMake(hs_group,1,1)];

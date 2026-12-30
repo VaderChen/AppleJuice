@@ -12,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sched.h>
 #include <unistd.h>
 #endif
@@ -67,7 +68,8 @@ Publisher::Publisher(const std::string& session,std::uint32_t pid,std::uint64_t 
 Publisher::~Publisher(){
 #if !defined(_WIN32)
     if(state_ && state_->mapped)::munmap(state_->mapped,sizeof(Packet));
-    if(state_ && state_->descriptor>=0)::close(state_->descriptor);
+    // 記下結束時間：仍持有程序控制代碼的程式還會查詢計數，回收（session_reclaim）據此多保留一段時間。
+    if(state_ && state_->descriptor>=0){(void)::futimes(state_->descriptor,nullptr);::close(state_->descriptor);}
 #endif
 }
 void Publisher::publish(const Counters& counters) noexcept {

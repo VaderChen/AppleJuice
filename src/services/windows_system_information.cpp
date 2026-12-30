@@ -26,6 +26,7 @@
 #include <vector>
 
 namespace x64arm {
+std::vector<std::uint8_t> logical_processor_information(unsigned processors,bool x86,unsigned cores); // windows_environment.cpp
 namespace {
 // 診斷：X64ARM_TRACE_SYSINFO=1 依資訊類別累計 NtQuerySystemInformation 的服務耗時；類別 5（程序清單）另分四段
 //（程序快照／執行緒快照／遠端批次／組裝），每 256 次呼叫印一次 [sysinfo]。
@@ -79,6 +80,7 @@ std::uint32_t processor_feature_bits(unsigned processors){
 // 緩衝不足時與 Windows 相同回 STATUS_INFO_LENGTH_MISMATCH 並寫回所需長度（防護層與反作弊常以長度 0 先查大小）。
 // 0 基本資訊、1 處理器資訊：與 GetSystemInfo／GetNativeSystemInfo 相同。3 時刻：與 KUSER_SHARED_DATA 的時間同源。
 // 5 程序與執行緒清單：沿用 Toolhelp 的程序／執行緒快照。8 處理器效能：每個 vCPU 的宿主 CPU 時間。
+// 37 登錄配額、73 邏輯處理器、76 韌體表（SMBIOS、ACPI）：與對應的 Win32 函式同源。
 // 35／149 核心偵錯器：未啟用、不存在（與 KUSER_SHARED_DATA 的 KdDebuggerEnabled 一致）。103 程式碼完整性：已啟用、非測試簽章。
 std::uint32_t WindowsServices::query_system_information(GuestMemory& memory,std::uint32_t information_class,std::uint64_t buffer,
                                                         std::uint32_t length,std::uint64_t return_length,bool wow64_native){
@@ -296,6 +298,31 @@ std::uint32_t WindowsServices::query_system_information(GuestMemory& memory,std:
             // 虛擬韌體沒有休眠恢復、進階啟動選單或量測開機階段，對應 BootFlags 皆未設定。
             return finish();
         }catch(const DataProtectionError&){return 0xc00000bbU;}
+    }
+    case 37:{ // SYSTEM_REGISTRY_QUOTA_INFORMATION：RegistryQuotaAllowed、RegistryQuotaUsed、PagedPoolSize；與 GetSystemRegistryQuota 同源。
+        std::uint64_t paged=0;
+        if(runtime_.network.external_io)if(const auto snapshot=native_system_performance();!snapshot.error)paged=snapshot.pages[7]*snapshot.pages[9];
+        put(0,4,UINT32_MAX);put(4,4,std::min<std::uint64_t>(registry_quota_used(),UINT32_MAX));put(8,unit,paged);
+        return finish();
+    }
+    case 73: // SYSTEM_LOGICAL_PROCESSOR_INFORMATION 陣列，與 GetLogicalProcessorInformation 相同。
+        data=logical_processor_information(processors,narrow,visible_processors(runtime_.processor_count,x86_).slots);return finish();
+    case 76:{ // SYSTEM_FIRMWARE_TABLE_INFORMATION：ProviderSignature、Action（0 列舉、1 取得）、TableID、TableBufferLength、TableBuffer。
+        constexpr std::uint32_t header=16;
+        if(length<header){if(return_length)memory.store(GuestAddress{return_length},32,header);return length_mismatch;}
+        if(!buffer)return access_violation;
+        const auto word=[&](unsigned offset){return static_cast<std::uint32_t>(memory.load(GuestAddress{buffer+offset},32));};
+        // 可用空間由 SystemInformationLength 決定；TableBufferLength 只用來回報長度，呼叫端可能未初始化。
+        const auto provider=word(0),action=word(4),table=word(8),capacity=length-header;
+        if(trace_sysinfo)std::fprintf(stderr,"[sysinfo] firmware provider=%08x action=%u table=%08x capacity=%u\n",provider,action,table,capacity);
+        if(action>1)return 0xc000000dU;
+        if(const auto error=firmware_table(memory,provider,action?std::optional(table):std::nullopt,data))
+            return error==1?0xc0000002U:error==1168?0xc0000225U:unsuccessful;
+        const auto size=static_cast<std::uint32_t>(data.size());
+        memory.check(GuestAddress{buffer+12},4,Access::Write);if(return_length)memory.check(GuestAddress{return_length},4,Access::Write);
+        if(size<=capacity && size)memory.write(GuestAddress{buffer+header},data);
+        memory.store(GuestAddress{buffer+12},32,size);if(return_length)memory.store(GuestAddress{return_length},32,header+size);
+        return size<=capacity?ok:0xc0000023U; // STATUS_BUFFER_TOO_SMALL，TableBufferLength 為所需長度
     }
     case 35: // SYSTEM_KERNEL_DEBUGGER_INFORMATION：KernelDebuggerEnabled、KernelDebuggerNotPresent。
         put(0,1,0);put(1,1,1);return finish();

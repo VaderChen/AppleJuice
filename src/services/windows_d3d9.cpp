@@ -14,6 +14,7 @@
 #include "x64arm/graphics_index_range.hpp"
 #include "d3d9_interfaces.hpp"
 #include "d3d_shared_resource.hpp"
+#include "guest_float_result.hpp"
 #include "windows_display_identity.hpp"
 #include "vidpn_ownership.hpp"
 #include "d3d9_perf.hpp"
@@ -151,7 +152,7 @@ static_assert(sizeof(D3DLight)==104);
 // 重設 D3D9 可程式化繪製會填寫的 GraphicsDraw 欄位（VS／PS 兩個階段、前 32 個資源與全部取樣器、頂點槽 0～15 與 31、
 // 目標、深度、狀態位元組與繪製參數），其餘欄位 D3D9 從不寫入、維持預設值。放開全部參照，資源不因重用而延長存活。
 void reset_d3d9_draw(GraphicsDraw& d){
-    for(unsigned s=0;s<2;++s){auto& stage=d.stages[s];stage.shader.reset();for(auto& c:stage.constants)c.reset();stage.constant_offsets.fill(0);
+    for(unsigned s=0;s<2;++s){auto& stage=d.stages.edit(s);stage.shader.reset();for(auto& c:stage.constants)c.reset();stage.constant_offsets.fill(0);
         for(unsigned i=0;i<32;++i)stage.resources.clear(i);for(auto& sampler:stage.samplers)sampler.reset();}
     d.layout.clear();for(unsigned i=0;i<16;++i)d.vertices[i]={};d.vertices[31]={};d.indices.reset();d.index_format=42;d.index_offset=0;d.topology=4;
     for(auto& target:d.targets)target={};d.depth={};d.viewports.clear();d.scissors.clear();d.blend.clear();d.depth_state.clear();d.raster.clear();
@@ -435,7 +436,7 @@ std::optional<MediaSurface> WindowsServices::media_d3d9_surface(std::uint64_t po
             if(surface->format!=25)for(std::size_t i=3;i<bgra.size();i+=4)bgra[i]=255;
             const auto wide=graphics_format_pitch(87,surface->width,surface->height);owner->native->graphics_write(surface->native_view,bgra,wide[0],wide[0]*wide[1]);return;}
         if(surface->native_view.resource){owner->native->graphics_write(surface->native_view,bytes,row,static_cast<std::uint32_t>(size));
-            if(surface->native_view.resource->desc.misc&2)owner->native->graphics_flush(true);
+            if(surface->native_view.resource->desc.misc&2)owner->native->graphics_wait_resource(surface->native_view.resource);
             return;}
         surface->shadow_synced=false;surface->pixels.assign(bytes.begin(),bytes.end());};
     return result;
@@ -814,13 +815,6 @@ std::vector<std::uint8_t> d3dx_convert_memory(GuestMemory& memory,std::uint64_t 
 }
 }
 namespace {
-// FLOAT 回傳值：x86 推入 x87 ST(0)，x64 放 XMM0 低 32 位元（GetNPatchMode 等）。
-void float_result(GuestState& state,bool x86,float value){
-    if(x86){const auto top=((state.x87_status>>11)+7U)&7U;const auto converted=f64_to_extF80({std::bit_cast<std::uint64_t>(static_cast<double>(value))});
-        state.x87[top]={converted.signif,converted.signExp};state.x87_status=static_cast<std::uint16_t>((state.x87_status&~0x3800U)|(top<<11));
-        state.x87_tag=static_cast<std::uint16_t>((state.x87_tag&~(3U<<(top*2)))|(x87_tag(state.x87[top])<<(top*2)));}
-    else {const auto raw=std::bit_cast<std::uint32_t>(value);for(unsigned i=0;i<4;++i)state.xmm[0][i]=static_cast<std::uint8_t>(raw>>(8*i));}
-}
 // 動態頂點／索引緩衝改名與常數更新沿用後端 graphics_write_discard（D3D11 Map(DISCARD) 同一機制），不每次新建 Metal 緩衝。
 // 三國志 XI 每幀約 420 次 VertexBuffer Lock／Unlock，每次都新配置整份緩衝。X64ARM_D3D9_DISCARD_RENAME=0 關閉作對照。
 bool d3d9_discard_rename(){static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D9_DISCARD_RENAME");return !text || std::string_view(text)!="0";}();return value;}
@@ -1150,15 +1144,30 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
         const auto legacy_entries=legacy8?d3d8_methods(kind):std::span<const WindowsServiceDescriptor>{};
         const auto key=std::pair{kind,ex};
         if(legacy_entries.empty()?!bridge.tables.contains(key):!bridge.legacy8_tables.contains(kind)){auto entries=legacy_entries.empty()?methods(kind,ex):legacy_entries;const auto address=runtime_allocate(memory,{},entries.size()*ps);
+            std::vector<std::uint64_t> targets(entries.size());
             for(std::size_t i=0;i<entries.size();++i){
-                auto target=resolve(entries[i].family,entries[i].symbol).value;
+                auto& target=targets[i];target=resolve(entries[i].family,entries[i].symbol).value;
                 static const bool constants_enabled=[] {const auto* v=std::getenv("X64ARM_GUEST_D3D9_CONSTANTS");return !v || std::string_view(v)!="0";}();
                 if(!entries[i].symbol.starts_with("D3D8") && (kind==Kind::Factory || (kind==Kind::Device && constants_enabled && !d3d9_trace_constants())))if(const auto image=runtime_.builtin_images.find(callback_return_.value+d3d9_formats::image_offset);image!=runtime_.builtin_images.end()){
                     const auto name=entries[i].symbol.substr(entries[i].symbol.find('.')+1);
                     if(const auto found=image->second.export_names.find(std::string(name));found!=image->second.export_names.end())target=image->first+found->second;
                 }
-                memory.store(GuestAddress{address+i*ps},pb,target);
-            }if(legacy_entries.empty())bridge.tables[key]=address;else bridge.legacy8_tables[kind]=address;}
+            }
+            // 工廠、交換鏈與裝置的方法由所屬 DLL 提供入口，供覆蓋層一類的函式攔截使用。裝置只換生命週期、資源建立與每幀少次的方法
+            // （虛擬表開頭到 EndScene，以及 Ex 延伸）；設定狀態與繪製維持原入口，不讓每次呼叫多一段跳躍。
+            if(kind==Kind::Factory || kind==Kind::SwapChain || kind==Kind::Device){
+                const std::string_view module=legacy8?"d3d8.dll":"d3d9.dll";const std::span all(targets);
+                const auto position=[&](std::string_view method){return static_cast<std::size_t>(std::ranges::find_if(entries,
+                    [&](const auto& entry){return entry.symbol.substr(entry.symbol.find('.')+1)==method;})-entries.begin());};
+                if(kind!=Kind::Device)publish_method_entries(state,memory,module,all);
+                else{
+                    const auto frame=position("EndScene"),extended=position("SetConvolutionMonoKernel");
+                    if(frame<all.size())publish_method_entries(state,memory,module,all.first(frame+1));
+                    if(extended<all.size())publish_method_entries(state,memory,module,all.subspan(extended));
+                }
+            }
+            for(std::size_t i=0;i<targets.size();++i)memory.store(GuestAddress{address+i*ps},pb,targets[i]);
+            if(legacy_entries.empty())bridge.tables[key]=address;else bridge.legacy8_tables[kind]=address;}
         const auto table=legacy_entries.empty()?bridge.tables.at(key):bridge.legacy8_tables.at(kind);
         static const bool light_objects=[] {const auto* value=std::getenv("X64ARM_D3D9_LIGHT_OBJECTS");return !value || std::string_view(value)!="0";}();
         auto value=light_objects && kind==Kind::VertexDeclaration?std::make_shared<Object>(LightObject{}):std::make_shared<Object>();value->root=allocate_heap(memory,kind==Kind::Device?D9_CONSTANT_DEVICE_BYTES:kind==Kind::LegacyXData?ps+16:ps);require(value->root!=0,out_of_memory);value->kind=kind;value->ex=ex;value->implicit=implicit;value->references=implicit?0:1;
@@ -1225,10 +1234,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
         catch(...){release(texture->root);throw;}return texture;
     };
     const auto surface_device=[&](const Object& surface){auto owner=bridge.objects.at(surface.parent);if(texture_kind(owner->kind))owner=bridge.objects.at(owner->parent);require(owner->kind==Kind::Device);return owner;};
-    // 跨裝置使用的表面才需在寫入後同步另一個 Metal 佇列。一般紋理沿用原本的非同步路徑。
+    // 跨裝置使用的表面才需在寫入後同步另一個 Metal 佇列，只等用到它的工作。一般紋理沿用原本的非同步路徑。
     const auto publish_surface=[&](const Object& surface){
         if(surface.native_view.resource && (surface.native_view.resource->desc.misc&2))
-            surface_device(surface)->native->graphics_flush(true);
+            surface_device(surface)->native->graphics_wait_resource(surface.native_view.resource);
     };
     // 內容失效與 D3D9 dirty region 分開；NO_DIRTY_UPDATE 仍可能改變取樣內容。
     // surface／volume 的別名一律回到同一個 texture，不另建資源或狀態快取。
@@ -1470,7 +1479,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
         require(n(tail+20)==0 || n(tail+20)==1 || n(tail+20)==0x80000000U,unavailable);
         const auto samples=n(16)?n(16):1;require(device.native->graphics_samples_supported(87,samples),unavailable);
         std::shared_ptr<NativeOpenGlContext> presenter;
-        if(device.device_type!=4){presenter=make_metal_opengl(native_gui_?native_gui_->graphics_view(target):nullptr,width,height);require(bool(presenter),unavailable);require(presenter->swap_interval(n(tail+20)==0x80000000U?0:1),unavailable);
+        if(device.device_type!=4){presenter=make_metal_opengl(native_gui_?claim_graphics_view(target):nullptr,width,height);require(bool(presenter),unavailable);require(presenter->swap_interval(n(tail+20)==0x80000000U?0:1),unavailable);
             if(target==device.window)device.native->bind();} // 與裝置共用視窗：附加交換鏈第一次呈現前仍顯示裝置目前的畫面
         auto chain=create(Kind::SwapChain,device.root,false,device.ex);
         try{
@@ -1519,7 +1528,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d9(GuestState& state,Gues
             require(bool(mode),unavailable);
             for(const auto& [pointer,other]:bridge.objects){(void)pointer;require(other->kind!=Kind::Device || other->root==device.root || !other->fullscreen,unavailable);}
         }
-        auto native=make_metal_opengl(native_gui_ && target && device.device_type!=4?native_gui_->graphics_view(target):nullptr,width,height);require(bool(native),unavailable);
+        auto native=make_metal_opengl(native_gui_ && target && device.device_type!=4?claim_graphics_view(target):nullptr,width,height);require(bool(native),unavailable);
         // 診斷：X64ARM_D3D9_FORCE_IMMEDIATE=1 一律以立即呈現（不等垂直同步）建立，用來量測未被呈現間隔量化的實際幀率；不作成績。
         static const bool force_immediate=[] {const auto* value=std::getenv("X64ARM_D3D9_FORCE_IMMEDIATE");return value && std::string_view(value)=="1";}();
         require(native->swap_interval(force_immediate || n(tail+20)==0x80000000U?0:1),unavailable);
@@ -2170,7 +2179,7 @@ const auto d3dx_path=[&](std::string_view path){return utf16_to_utf8(normalized_
                 }else if(symbol=="SetCurrentTexturePalette"){require(object.palettes.contains(u(1)));object.current_palette=u(1);}
                 else if(symbol=="GetCurrentTexturePalette"){require(arg(1)!=0);memory.store(GuestAddress{arg(1)},32,object.current_palette);}
                 else if(symbol=="SetNPatchMode"){const auto segments=real(u(1));require(std::isfinite(segments) && segments>=0);object.npatch_segments=u(1);}
-                else if(symbol=="GetNPatchMode"){float_result(state,x86_,real(object.npatch_segments));}
+                else if(symbol=="GetNPatchMode"){guest_float_result(state,x86_,real(object.npatch_segments));}
                 else if(symbol=="DrawRectPatch" || symbol=="DrawTriPatch" || symbol=="DeletePatch"){
                     // 未宣告 D3DDEVCAPS_RTPATCHES／NPATCHES，也就沒有可用的 patch handle：與 D3D9 相同回 INVALIDCALL。
                     require(false);

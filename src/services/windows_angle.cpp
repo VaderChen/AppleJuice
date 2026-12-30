@@ -13,7 +13,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_angle(GuestState& state,Gue
         [&](auto name){return resolve_service(name.starts_with("egl")?"libegl.dll":"libglesv2.dll",name,false).value;},
         [&](std::uint64_t window){
             AngleWindow result;
-            if(gui_.windows.contains(window)){const auto& w=gui_.windows.at(window);result.width=std::max(1U,w.width);result.height=std::max(1U,w.height);if(native_gui_)result.view=native_gui_->graphics_view(window);return result;}
+            if(gui_.windows.contains(window)){const auto& w=gui_.windows.at(window);result.width=std::max(1U,w.width);result.height=std::max(1U,w.height);if(native_gui_)result.view=claim_graphics_view(window);return result;}
             // 其他程序的視窗（Windows 上同一桌面的 HWND 可跨程序繪圖；Chromium／CEF 的 GPU 程序即對瀏覽器程序的視窗建立表面）：
             // 以客戶區大小建立離屏表面，每次 swap 經共用影格送到視窗擁有者，沿用 D3D 交換鏈的跨程序呈現。
             if(const auto remote=shared_gui_window(window);remote && remote->process!=process_id()){

@@ -341,6 +341,62 @@ bool ReadOnlyFiles::readonly_descendants(std::string_view key) const {
     return std::any_of(readonly_mounts_.begin(),readonly_mounts_.end(),[&](const auto& item){return item.first.starts_with(prefix);}) ||
         std::any_of(readonly_files_.begin(),readonly_files_.end(),[&](const auto& item){return item.first.starts_with(prefix);});
 }
+struct ReadOnlyFiles::SourceFiles::Item {
+    std::uint64_t device{},inode{};
+    std::atomic_flag busy;
+    std::unique_ptr<ReadOnlyFiles> files;
+};
+class ReadOnlyFiles::SourceLease {
+    std::shared_ptr<SourceFiles::Item> item_;std::unique_ptr<ReadOnlyFiles> own_;
+public:
+    explicit SourceLease(std::shared_ptr<SourceFiles::Item> item):item_(std::move(item)){}
+    explicit SourceLease(std::unique_ptr<ReadOnlyFiles> own):own_(std::move(own)){}
+    SourceLease(SourceLease&&)=default;
+    SourceLease& operator=(SourceLease&&)=delete;
+    ~SourceLease(){if(item_)item_->busy.clear(std::memory_order_release);}
+    ReadOnlyFiles* operator->() const {return item_?item_->files.get():own_.get();}
+};
+ReadOnlyFiles::SourceLease ReadOnlyFiles::source_files(const std::filesystem::path& host) const {
+    const auto create=[&]{return std::make_unique<ReadOnlyFiles>(std::filesystem::path{},host);};
+#if !defined(_WIN32)
+    if(struct stat info{};::stat(host.c_str(),&info)==0){
+        const auto device=static_cast<std::uint64_t>(info.st_dev),inode=static_cast<std::uint64_t>(info.st_ino);
+        std::shared_ptr<SourceFiles::Item> item;
+        {
+            const std::lock_guard guard(source_files_.mutex);
+            const auto found=source_files_.items.find(host.native());
+            if(found!=source_files_.items.end() && found->second->device==device && found->second->inode==inode && !found->second->busy.test_and_set(std::memory_order_acquire))item=found->second;
+        }
+        if(!item){
+            auto next=std::make_shared<SourceFiles::Item>();next->device=device;next->inode=inode;next->files=create();
+            (void)next->busy.test_and_set(std::memory_order_relaxed);
+            const std::lock_guard guard(source_files_.mutex);
+            if(source_files_.items.size()>=32)source_files_.items.clear();
+            source_files_.items.insert_or_assign(host.native(),next);item=std::move(next);
+        }
+        item->files->security_context_=security_context_;
+        return SourceLease(std::move(item));
+    }
+#endif
+    auto own=create();own->security_context_=security_context_;return SourceLease(std::move(own));
+}
+bool ReadOnlyFiles::application_source_mapped(const std::string& key,const std::string& prefix,const std::filesystem::path& host) const {
+    if(prefix.size()<3 || prefix[1]!=':' || prefix[2]!='/')return false;
+    if(!install_root_.empty() && key.starts_with("c:/program files"))return false;
+    if(std::any_of(readonly_mounts_.begin(),readonly_mounts_.end(),[&](const auto& mount){return key.starts_with(mount.first) || key+'/'==mount.first;}))return false;
+    const auto letter=static_cast<char>(prefix[0]>='a' && prefix[0]<='z'?prefix[0]-32:prefix[0]);
+    const auto state=volumes_->snapshot();const auto alias=state.drives.find(letter);
+    // 代換過的磁碟代號改由完整查找處理。
+    if(state.error || alias==state.drives.end() || alias->second!=letter)return false;
+    const auto drive=drives_.find(letter);const auto root=letter=='C'?c_drive_:drive==drives_.end()?std::filesystem::path{}:drive->second;
+    if(root.empty())return false;
+    std::string_view base(root.native()),path(host.native()),inner(prefix);
+    while(base.ends_with('/'))base.remove_suffix(1);
+    inner.remove_prefix(2);while(inner.ends_with('/'))inner.remove_suffix(1);
+    if(!path.starts_with(base))return false;
+    path.remove_prefix(base.size());
+    return std::ranges::equal(path,inner,[](char a,char b){return (a>='A' && a<='Z'?static_cast<char>(a+32):a)==b;});
+}
 ReadOnlyFiles::Resolved ReadOnlyFiles::resolve(std::string path, bool directory_only, std::string* leaf, bool metadata_only,bool follow_leaf,unsigned depth,bool strict_root) const {
 #if !defined(_WIN32)
     // 同一次開檔已由 reparse 解析相同父目錄且確認葉節點不是 reparse point：直接取用（一次即失效）。
@@ -359,8 +415,9 @@ ReadOnlyFiles::Resolved ReadOnlyFiles::resolve(std::string path, bool directory_
     if(!result.error || (result.error!=2 && result.error!=3 && !(result.error==5 && c_drive_.empty() && result.key.starts_with("c:/"))))return result;
     for(const auto& [prefix,host]:application_sources_){
         if(!result.key.starts_with(prefix) && result.key+"/"!=prefix)continue;
+        if(application_source_mapped(result.key,prefix,host))continue;
         const auto suffix=result.key.size()>=prefix.size()?result.key.substr(prefix.size()):std::string{};
-        ReadOnlyFiles source({},host);source.security_context_=security_context_;auto mapped=source.resolve_mapped("C:/"+suffix,directory_only,nullptr,metadata_only,depth,follow_leaf,strict_root);
+        auto mapped=source_files(host)->resolve_mapped("C:/"+suffix,directory_only,nullptr,metadata_only,depth,follow_leaf,strict_root);
         if(mapped.error)continue;
         if(leaf){
 #if !defined(_WIN32)
@@ -453,9 +510,7 @@ ReadOnlyFiles::Resolved ReadOnlyFiles::resolve_mapped(std::string path, bool dir
     for(const auto& entry:readonly_mounts_)if((overlay_key.starts_with(entry.first) || overlay_key+'/'==entry.first) && (!mounted || entry.first.size()>mounted->first.size()))mounted=&entry;
     if(mounted){
         if(leaf)return {key,-1,5,true};
-        ReadOnlyFiles source({},mounted->second);
-        source.security_context_=security_context_;
-        auto result=source.resolve_mapped("C:/"+(overlay_key.size()>=mounted->first.size()?overlay_key.substr(mounted->first.size()):std::string{}),directory_only,nullptr,metadata_only,depth,follow_leaf,strict_root);
+        auto result=source_files(mounted->second)->resolve_mapped("C:/"+(overlay_key.size()>=mounted->first.size()?overlay_key.substr(mounted->first.size()):std::string{}),directory_only,nullptr,metadata_only,depth,follow_leaf,strict_root);
         result.key=key;result.readonly_file=true;result.volume=volume;return result;
     }
     if(const auto file=readonly_files_.find(overlay_key);file!=readonly_files_.end()) {
@@ -902,9 +957,7 @@ ReadOnlyFiles::Resolved ReadOnlyFiles::resolve_library(std::string path,const st
     // DLL 搜尋可讀主 EXE 所在目錄，但不把宿主絕對路徑交給客體，
     // 亦不將整個來源目錄加入可寫的 C 槽映射。
     if(!application.empty() && !prefix.empty() && key.starts_with(prefix)) {
-        ReadOnlyFiles source({},application);
-        source.security_context_=security_context_;
-        auto adjacent=source.resolve("C:/"+key.substr(prefix.size()));
+        auto adjacent=source_files(application)->resolve("C:/"+key.substr(prefix.size()));
         // 相鄰 DLL 的實際存取拒絕不能被未掛載 C 槽的錯誤蓋過。
         if(!adjacent.error || adjacent.access_denied){
             FileDescriptor previous{resolved.descriptor};resolved=std::move(adjacent);
@@ -1234,7 +1287,7 @@ DirectorySnapshot ReadOnlyFiles::list(std::string path,const std::function<bool(
         };
         // 主 EXE 的伴隨資源唯讀補入；明確映射中的同名檔案優先。
         for(const auto& [mount,host]:application_sources_){
-            const auto directory=resolved.key+(resolved.key.ends_with('/')?"":"/");if(!directory.starts_with(mount))continue;
+            const auto directory=resolved.key+(resolved.key.ends_with('/')?"":"/");if(!directory.starts_with(mount) || application_source_mapped(directory,mount,host))continue;
             ReadOnlyFiles source({},host);source.security_context_=security_context_;const auto extra=source.list("C:/"+directory.substr(mount.size()),include);if(extra.error)continue;
             directory_overlay::append_missing(entries.entries,extra.entries);
         }
@@ -1295,6 +1348,19 @@ DirectorySnapshot ReadOnlyFiles::list(std::string path,const std::function<bool(
     }
     return result;
 #endif
+}
+std::vector<DirectoryEntry> ReadOnlyFiles::dot_entries(std::string path) {
+    auto own=information(std::move(path));
+    if(own.error || !(own.metadata.attributes&0x10U) || own.key.ends_with('/'))return {};
+    const bool network=own.key.starts_with("//") && !own.key.starts_with("//?/");
+    if(network && std::count(own.key.begin(),own.key.end(),'/')<=3)return {};
+    const auto split=own.key.find_last_of('/');if(split==own.key.npos)return {};
+    // 上層是根目錄時保留結尾的分隔符。
+    const auto upper=own.key.substr(0,split);const bool root=upper.ends_with(':') || upper.ends_with('}');
+    auto parent=information(root?upper+'/':upper);
+    std::vector<DirectoryEntry> result{{".",own.metadata},{"..",parent.error?own.metadata:parent.metadata}};
+    for(auto& entry:result){entry.metadata.attributes&=~0x400U;entry.metadata.reparse_tag=0;}
+    return result;
 }
 FileSnapshot ReadOnlyFiles::open(std::string path) {
     security::NativeFileIdentityScope identity_scope;

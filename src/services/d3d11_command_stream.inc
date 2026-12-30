@@ -148,7 +148,7 @@ struct D3D11CommandStream {
     std::atomic<std::uint64_t> enqueued{},rejected{},drain_waits{},drain_ns{},full_waits{},full_ns{},locked_enqueues{};
     // 串流執行緒。
     alignas(128) std::atomic<std::uint64_t> tail{}; // 完成的序號。
-    std::atomic<std::uint64_t> arena_tail{},snapshot_tail{},paused_ns{},idle_ns{},present_ready_ns{},present_wait_ns{};
+    std::atomic<std::uint64_t> arena_tail{},snapshot_tail{},paused_ns{},idle_ns{},present_ready_ns{},present_wait_ns{},draw_waits{},draw_wait_ns{},draw_expansions{};
     alignas(128) std::atomic<std::uint32_t> sleeping{};
     alignas(128) std::atomic<std::uint32_t> busy{};  // 串流執行緒正在處理命令（Dekker，配對 paused）。
     alignas(128) std::atomic<std::uint32_t> paused{};
@@ -158,6 +158,8 @@ struct D3D11CommandStream {
     // 交給命令執行緒的呈現：串流執行緒累計投遞數，命令執行緒做完才遞增完成數。
     alignas(128) std::uint64_t presents_posted{};
     std::shared_ptr<NativeOpenGlContext> present_producer;
+    std::uint64_t draw_stall_ticket{}; // 上次等候逾時的繪製快取序號，只由串流執行緒使用。
+    std::weak_ptr<Identity> draw_context;std::uint64_t draw_context_pointer{}; // 上次繪製的立即內容（見 d3d11_stream_prepare_draw），只由串流執行緒使用。
     std::shared_ptr<std::atomic<std::uint64_t>> presents_done{std::make_shared<std::atomic<std::uint64_t>>(0)};
     // 獨立呈現執行緒的 Present：環只有單一生產者，放進這個信箱。串流執行緒處理完序號 after 之前的命令就執行它，順序與排入環相同；最多一筆。
     alignas(128) std::atomic<std::uint32_t> foreign_ready{};
@@ -247,6 +249,16 @@ bool d3d11_stream_resident_enabled() noexcept {
     }();
     return enabled;
 }
+// 立即內容的 Flush 只要求把先前的命令送出，沒有輸出，也不保證 GPU 完成：依序排入，不必等整條佇列重播完才返回客體
+// （每幀呼叫一次的程式，繪圖執行緒原本停在這裡，GPU 也跟著沒有下一幀的工作）。X64ARM_D3D11_STREAM_FLUSH=0 關閉。
+bool d3d11_stream_flush_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D11_STREAM_FLUSH");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
+// 例外：程序還有存活的共用貼圖時，Flush 返回前用到它的 GPU 工作必須完成（處理程式的 flush_explicit，消費端只靠這裡同步），照舊走同步路徑。
+bool d3d11_stream_flush_waits(const WindowsServiceDescriptor& service) noexcept {
+    return service.arguments==1 && service.symbol=="Flush" && d3d11_shared_handles_live().load(std::memory_order_acquire);
+}
 namespace {
 D3D11StreamClass d3d11_stream_class(std::string_view symbol) noexcept {
     constexpr std::string_view scalar[]{"IASetIndexBuffer","IASetInputLayout","IASetPrimitiveTopology","RSSetState","OMSetDepthStencilState","GenerateMips",
@@ -254,6 +266,7 @@ D3D11StreamClass d3d11_stream_class(std::string_view symbol) noexcept {
         // 只帶物件指標與純量、沒有回傳值：Fire Strike 每幀數十次，原本每次都等佇列清空（一輪約 4.8 萬次排空）。
         "DiscardView","DiscardResource","CopyStructureCount"};
     if(std::find(std::begin(scalar),std::end(scalar),symbol)!=std::end(scalar))return D3D11StreamClass::Scalar;
+    if(symbol=="Flush" && d3d11_stream_flush_enabled())return D3D11StreamClass::Scalar;
     if(symbol=="Begin" || symbol=="End")return D3D11StreamClass::Query;
     if(symbol=="Present")return D3D11StreamClass::Present;
     if(symbol=="GetData")return D3D11StreamClass::GetData;
@@ -284,8 +297,12 @@ D3D11StreamClass d3d11_stream_class(std::string_view symbol) noexcept {
         "ResourceGetType"}; // ResourceGetType：資源維度建立後不變（Control 每幀數次由錄製執行緒查詢）。
     if(display_identity::adapter_description_size(symbol,false) && display_identity::parallel_graphics_descriptions())return D3D11StreamClass::NoDrain;
     if(std::find(std::begin(no_drain),std::end(no_drain),symbol)!=std::end(no_drain))return D3D11StreamClass::NoDrain;
-    // 貼圖建立改在 worker 完成時（選用，見 d3d11_worker_create_service）同樣只新增物件：初始資料直接寫進新資源，不經佇列。
-    if(symbol.starts_with("CreateTexture") && d3d11_worker_create_service(symbol))return D3D11StreamClass::NoDrain;
+    // 其餘裝置建立方法（貼圖、檢視、著色器、輸入佈局、狀態、查詢）同樣只新增物件，初始資料直接寫進新資源、不經佇列；協調者本地路徑本來就不等
+    //（見 d3d11_stream_coordinated）。原本在全停中執行時仍先排空整條佇列：命令執行緒停在管線編譯時，建立一個檢視就讓整個客體停住數百毫秒。
+    // 帶串流輸出的幾何著色器要用私有著色器，仍排空。X64ARM_D3D11_CREATE_NO_DRAIN=0 恢復排空（對照用）。
+    static const bool create_no_drain=[] {const auto* value=std::getenv("X64ARM_D3D11_CREATE_NO_DRAIN");return !value || std::string_view(value)!="0";}();
+    if(symbol!="CreateGeometryShaderWithStreamOutput" && detail::d3d11_device_creation_service(symbol) &&
+       (create_no_drain || d3d11_worker_create_service(symbol)))return D3D11StreamClass::NoDrain;
     // 著色器反射物件的查詢只讀解析好的 DXBC 反射資料，與裝置內容的佇列無關（載入期間每秒上萬次）。
     if(symbol.starts_with("Reflect"))return D3D11StreamClass::NoDrain;
     return D3D11StreamClass::Sync;
@@ -338,8 +355,8 @@ const std::vector<std::uint8_t>& d3d11_stream_resident_classes(){
         for(std::size_t i=0;i<descriptors.size();++i){
             if(descriptors[i].family!="internal-d3d11")continue;
             switch(d3d11_stream_classes()[i]){
-            // CopyStructureCount 要登記目的緩衝的待處理序號（見 d3d11_stream_enqueue），不走核心入口直接排入。
-            case D3D11StreamClass::Scalar:if(descriptors[i].arguments<=6 && descriptors[i].symbol!="CopyStructureCount")result[i]=1;break;
+            // CopyStructureCount 要登記目的緩衝的待處理序號（見 d3d11_stream_enqueue）、Flush 要先看有沒有共用控制代碼，不走核心入口直接排入。
+            case D3D11StreamClass::Scalar:if(descriptors[i].arguments<=6 && descriptors[i].symbol!="CopyStructureCount" && descriptors[i].symbol!="Flush")result[i]=1;break;
             case D3D11StreamClass::Shader:if(descriptors[i].arguments==4)result[i]=2;break;
             case D3D11StreamClass::Pointers:if(descriptors[i].arguments==4)result[i]=3;break;
             case D3D11StreamClass::VertexBuffers:if(descriptors[i].arguments==6)result[i]=5;break;
@@ -830,6 +847,7 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
         default:return sync32();
         }
         if(!owner32){if(d3d11_deferred_no_drain(self))return D3D11StreamStep::Continue;return sync32();}
+        if(kind==D3D11StreamClass::Scalar && d3d11_stream_flush_waits(*descriptor))return sync32();
         // 環滿：與 x64 相同不持鎖等出八分之一的空位。
         const auto head=stream.head.load(std::memory_order_relaxed);
         if(head-stream.cached_tail>=stream.slots){
@@ -1130,7 +1148,7 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
     }
     // 延遲內容的呼叫不屬於這條串流，也不依賴它的進度：直接走一般處理，不清空。
     if(!owner && kind!=D3D11StreamClass::Sync && d3d11_deferred_no_drain(state.reg(Gpr::Rcx)))return D3D11StreamStep::Continue;
-    if(!owner || kind==D3D11StreamClass::Sync)return sync();
+    if(!owner || kind==D3D11StreamClass::Sync || (kind==D3D11StreamClass::Scalar && d3d11_stream_flush_waits(*descriptor)))return sync();
     if(kind==D3D11StreamClass::Map){
         // 同一資源的 Unmap 還沒處理時，客體不能拿到（同一塊）區塊來寫。Map 本身照常同步，不依賴其他命令。DO_NOT_WAIT 不等（見 d3d11_map_do_not_wait）。
         if(const auto found=stream.pending.find(state.reg(Gpr::Rdx));found!=stream.pending.end() && stream.tail.load(std::memory_order_acquire)<found->second &&
@@ -1319,27 +1337,83 @@ bool WindowsServices::d3d11_stream_present_eligible(const GuestState& state) con
     const auto device=d3d11_->objects.find_fast(swap.device);
     return device!=d3d11_->objects.end() && device->second.identity && device->second.identity->native;
 }
+// 長幀診斷：X64ARM_TRACE_STALLS=<毫秒門檻>（未設定時關閉）時，串流執行緒單次等鎖或持鎖處理一筆命令超過門檻就輸出一行，格式與 slow_service 相同。
+static std::uint64_t d3d11_stream_stall_ns(){
+    static const std::uint64_t value=[]()->std::uint64_t{const auto* text=std::getenv("X64ARM_TRACE_STALLS");
+        return text?std::max<std::uint64_t>(1,std::strtoull(text,nullptr,10))*1000000:0;}();
+    return value;
+}
+static void d3d11_stream_stall(const char* phase,std::string_view symbol,std::uint64_t started){
+    if(!started)return;
+    const auto elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-started;if(elapsed<d3d11_stream_stall_ns())return;
+    const auto now=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::fprintf(stderr,"slow_service pid=%d thread=0 duration_us=%llu end_unix_us=%lld name=stall:stream_%s:%.*s\n",static_cast<int>(::getpid()),
+        static_cast<unsigned long long>(elapsed/1000),static_cast<long long>(now),phase,static_cast<int>(symbol.size()),symbol.data());
+}
+// 串流執行緒在不持鎖、也不擋全停的情況下等待（放下 busy）；結束後若正在全停就等它結束才繼續。等待期間不可碰客體記憶體。
+template<class Work> static void d3d11_stream_outside_busy(D3D11CommandStream& stream,const Work& work){
+    stream.busy.store(0,std::memory_order_seq_cst);
+    std::exception_ptr work_failure;
+    try{work();}catch(...){work_failure=std::current_exception();}
+    for(;;){
+        stream.busy.store(1,std::memory_order_seq_cst);
+        if(!stream.paused.load(std::memory_order_seq_cst) || stream.stopping.load(std::memory_order_acquire))break;
+        stream.busy.store(0,std::memory_order_seq_cst);
+        stream.paused.wait(1,std::memory_order_acquire);
+    }
+    if(work_failure)std::rethrow_exception(work_failure);
+}
+// 繪製取鎖之前先等下一份繪製狀態快取用完。原本在圖形鎖內等：命令執行緒停在管線編譯（每條數十毫秒）時，其他執行緒建立檢視、
+// 輸入佈局等不相干的呼叫都卡在這把鎖，在全停中執行的還會讓整個客體停住。快取只由這條執行緒輪替，不必持鎖讀取。
+// 命令執行緒停在編譯時改插入新的一份繼續排入，它才看得到更後面的繪製，能把那些管線一起送去編譯。
+void WindowsServices::d3d11_stream_prepare_draw(D3D11CommandStream& stream,const std::uint64_t context_pointer){
+    auto context=stream.draw_context_pointer==context_pointer?stream.draw_context.lock():nullptr;
+    if(!context){
+        std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
+        const auto found=d3d11_->objects.find_fast(context_pointer);
+        if(found==d3d11_->objects.end() || !found->second.identity)return;
+        context=found->second.identity;stream.draw_context=context;stream.draw_context_pointer=context_pointer;
+    }
+    if(!context->native || !context->pipeline || context->context_type)return;
+    auto& ring=context->pipeline->draw_caches;if(ring.empty())return;
+    const auto next=(context->pipeline->draw_slot+1)%ring.size();
+    auto& native=*context->native;const auto ticket=ring[next]?ring[next]->ticket:0;
+    if(native.graphics_reached(ticket))return;
+    const auto from=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const auto count=[](auto& value,std::uint64_t amount){value.store(value.load(std::memory_order_relaxed)+amount,std::memory_order_relaxed);};
+    bool reached=true;const bool burst=ring.size()<d3d11_draw_cache_burst();
+    // 同一份已等過一次仍未用完：命令執行緒還沒開始跑，不必每次繪製都再自旋。
+    if(burst && ticket==stream.draw_stall_ticket)reached=false;
+    else d3d11_stream_outside_busy(stream,[&]{reached=native.graphics_wait(ticket,!burst);});
+    count(stream.draw_waits,1);count(stream.draw_wait_ns,clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-from);
+    if(reached)return;
+    stream.draw_stall_ticket=ticket;count(stream.draw_expansions,1);
+    if(ring.size()<d3d11_draw_cache_limit())ring.insert(ring.begin()+static_cast<std::ptrdiff_t>(next),nullptr);
+    else d3d11_stream_outside_busy(stream,[&]{native.graphics_sync_until(ticket);});
+}
+// 編譯停頓期間多配置的繪製狀態快取：命令執行緒已用完的逐次收回（每次呈現最多 32 份），回到平時份數。呼叫端持圖形鎖。
+static void d3d11_stream_trim_draws(D3D11CommandStream& stream){
+    const auto context=stream.draw_context.lock();
+    if(!context || !context->native || !context->pipeline)return;
+    auto& ring=context->pipeline->draw_caches;auto& current=context->pipeline->draw_slot;
+    // 平時擴充的份數多半下一幀還會用到，每次只收回一份，不反覆配置；編譯停頓時多出的大量份數才快速收回。
+    const auto limit=ring.size()>std::max(d3d11_draw_cache_burst(),d3d11_draw_cache_count())?32U:1U;
+    for(unsigned n=0;n<limit && ring.size()>d3d11_draw_cache_count();++n){
+        const auto next=(current+1)%ring.size();
+        if(ring[next] && !context->native->graphics_reached(ring[next]->ticket))return;
+        ring.erase(ring.begin()+static_cast<std::ptrdiff_t>(next));if(next<current)--current;
+    }
+}
 // 串流執行緒處理 Present 之前：等顯示緩衝與上一個呈現時不持鎖（等待可能到一次垂直同步），也不擋全停。顯示緩衝約兩幀後照舊往下走。
 void WindowsServices::d3d11_stream_prepare_present(D3D11CommandStream& stream,const std::uint64_t swap_pointer){
     std::shared_ptr<NativeOpenGlContext> swap;
     {
         std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
         if(const auto found=d3d11_->objects.find_fast(swap_pointer);found!=d3d11_->objects.end() && found->second.identity)swap=found->second.identity->native;
+        d3d11_stream_trim_draws(stream);
     }
     if(!swap)return;
-    // 等待期間不碰客體記憶體：放下 busy，全停不必等這段；結束後若正在全停就等它結束才繼續。
-    const auto outside_busy=[&](const auto& work){
-        stream.busy.store(0,std::memory_order_seq_cst);
-        std::exception_ptr work_failure;
-        try{work();}catch(...){work_failure=std::current_exception();}
-        for(;;){
-            stream.busy.store(1,std::memory_order_seq_cst);
-            if(!stream.paused.load(std::memory_order_seq_cst) || stream.stopping.load(std::memory_order_acquire))break;
-            stream.busy.store(0,std::memory_order_seq_cst);
-            stream.paused.wait(1,std::memory_order_acquire);
-        }
-        if(work_failure)std::rethrow_exception(work_failure);
-    };
+    const auto outside_busy=[&](const auto& work){d3d11_stream_outside_busy(stream,work);};
     const auto deadline=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+40000000;
     while(!swap->graphics_present_ready() && clock_gettime_nsec_np(CLOCK_UPTIME_RAW)<deadline && !stream.stopping.load(std::memory_order_acquire))
         outside_busy([]{std::this_thread::sleep_for(std::chrono::microseconds(100));});
@@ -1530,10 +1604,16 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
                 for(unsigned i=0;i<4;++i)synthetic.xmm[3][i]=entry.xmm3[i];
                 const auto started=count_replay?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
                 try{
+                    const auto stall_clock=[]{return d3d11_stream_stall_ns()?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):std::uint64_t{};};
+                    auto phase=stall_clock();
                     if(entry.present)d3d11_stream_prepare_present(stream,entry.rcx);
+                    else if(entry.service->symbol.front()=='D' && !outer_graphics.owns_lock() && !outer_mapping.owns_lock())d3d11_stream_prepare_draw(stream,entry.rcx);
+                    d3d11_stream_stall("prepare",entry.service->symbol,phase);phase=stall_clock();
                     std::shared_lock<detail::ParallelMappingLock> mapping_guard(detail::parallel_mapping_mutex(),std::defer_lock);
                     if(!outer_mapping.owns_lock())mapping_guard.lock();
                     std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);if(!outer_graphics.owns_lock())lock_graphics(graphics_lock);
+                    d3d11_stream_stall("lock",entry.service->symbol,phase);phase=stall_clock();
+                    struct HoldScope {std::string_view symbol;std::uint64_t started;~HoldScope(){d3d11_stream_stall("hold",symbol,started);}} hold_scope{entry.service->symbol,phase};
                     // 次要環：擁有者同步路徑錄下的命令（標記＝當時的 head）排在序號相同的這一筆之前。
                     if(stream.side_pending.load(std::memory_order_relaxed)){
                         const auto owner_context=d3d11_->objects.find_fast(entry.rcx);
@@ -1650,7 +1730,7 @@ void WindowsServices::d3d11_stream_setup(GuestMemory& memory,const std::uint64_t
 void WindowsServices::d3d11_stream_trace() const noexcept {
     if(!d3d11_stream_)return;
     const auto& stream=*d3d11_stream_;
-    std::fprintf(stderr,"[d3d11_stream] head=%llu tail=%llu sleeping=%u paused=%u context=0x%llx owner=0x%llx failed=%d enqueued=%llu locked=%llu rejected=%llu drains=%llu drain_ns=%llu full_waits=%llu full_ns=%llu pauses=%llu pause_ns=%llu paused_ns=%llu idle_ns=%llu present_ready_ns=%llu present_wait_ns=%llu front_maps=%llu front_unmaps=%llu front_used=%zu front_refused=%llu constant_skips=%llu full_enqueues=%llu resident_entries=%llu resident_direct=%llu top:",
+    std::fprintf(stderr,"[d3d11_stream] head=%llu tail=%llu sleeping=%u paused=%u context=0x%llx owner=0x%llx failed=%d enqueued=%llu locked=%llu rejected=%llu drains=%llu drain_ns=%llu full_waits=%llu full_ns=%llu pauses=%llu pause_ns=%llu paused_ns=%llu idle_ns=%llu present_ready_ns=%llu present_wait_ns=%llu front_maps=%llu front_unmaps=%llu front_used=%zu front_refused=%llu constant_skips=%llu full_enqueues=%llu resident_entries=%llu resident_direct=%llu draw_waits=%llu draw_wait_ns=%llu draw_expansions=%llu top:",
         static_cast<unsigned long long>(stream.head.load()),static_cast<unsigned long long>(stream.tail.load()),stream.sleeping.load(),stream.paused.load(),
         static_cast<unsigned long long>(stream.context.load()),static_cast<unsigned long long>(stream.owner.load()),stream.failed.load()?1:0,
         static_cast<unsigned long long>(stream.enqueued.load()),static_cast<unsigned long long>(stream.locked_enqueues.load()),static_cast<unsigned long long>(stream.rejected.load()),static_cast<unsigned long long>(stream.drain_waits.load()),
@@ -1658,7 +1738,8 @@ void WindowsServices::d3d11_stream_trace() const noexcept {
         static_cast<unsigned long long>(stream.pauses.load()),static_cast<unsigned long long>(stream.pause_ns.load()),
         static_cast<unsigned long long>(stream.paused_ns.load()),static_cast<unsigned long long>(stream.idle_ns.load()),static_cast<unsigned long long>(stream.present_ready_ns.load()),static_cast<unsigned long long>(stream.present_wait_ns.load()),
         static_cast<unsigned long long>(stream.front_maps_taken.load()),static_cast<unsigned long long>(stream.front_unmaps_taken.load()),stream.front_maps.used,static_cast<unsigned long long>(stream.front_maps.refused),static_cast<unsigned long long>(stream.constant_skips.load()),static_cast<unsigned long long>(stream.full_enqueues.load()),
-        static_cast<unsigned long long>(d3d11_resident_descriptor().entries_seen),static_cast<unsigned long long>(d3d11_resident_descriptor().direct_enqueues));
+        static_cast<unsigned long long>(d3d11_resident_descriptor().entries_seen),static_cast<unsigned long long>(d3d11_resident_descriptor().direct_enqueues),
+        static_cast<unsigned long long>(stream.draw_waits.load()),static_cast<unsigned long long>(stream.draw_wait_ns.load()),static_cast<unsigned long long>(stream.draw_expansions.load()));
     const auto descriptors=runtime_service_descriptors();std::vector<std::pair<std::uint32_t,std::size_t>> rows;
     for(std::size_t i=0;i<stream.service_count;++i)if(const auto value=stream.drains_by_service[i].load(std::memory_order_relaxed))rows.emplace_back(value,i);
     std::sort(rows.rbegin(),rows.rend());
@@ -1757,7 +1838,7 @@ bool WindowsServices::d3d11_stream_owner_resource_sync(const GuestState& state,G
     auto& stream=*d3d11_stream_;
     if(detail::parallel_mapping_mutex().held_exclusive())return false;
     const auto kind=d3d11_stream_class(service.symbol);
-    if(kind!=D3D11StreamClass::Map && kind!=D3D11StreamClass::Unmap)return false;
+    if(kind!=D3D11StreamClass::Map && kind!=D3D11StreamClass::Unmap && kind!=D3D11StreamClass::GetData)return false;
     const auto owner=stream.owner.load(std::memory_order_relaxed),context=stream.context.load(std::memory_order_relaxed);
     // 共用生產者模式：每條在立即內容上呼叫的執行緒都是生產者；完整服務時全部 worker 已停下，沒有人在入口內，可以讀生產端的表。
     if(!context || state.reg(Gpr::Rcx)!=context || !(stream.shared.load(std::memory_order_relaxed) || (owner && state.gs_base==owner)))return false;
@@ -1769,6 +1850,8 @@ bool WindowsServices::d3d11_stream_owner_resource_sync(const GuestState& state,G
         d3d11_stream_wait(stream,found->second);
         d3d11_stream_quiesced();
     }
+    // 查詢結果只依賴這個查詢的 End（上面已等到它處理完）；GPU 還沒完成就照常回 S_FALSE，不必等佇列裡其餘的命令。
+    if(kind==D3D11StreamClass::GetData)return true;
     if(d3d11_)if(auto* const map=stream.front_maps.find(resource);map && map->mapped){
         const auto found=d3d11_->objects.find_fast(resource);
         if(found!=d3d11_->objects.end() && found->second.identity)found->second.identity->subresource_maps.emplace(0U,Identity::SubresourceMap{map->pointer,map->size,4U});

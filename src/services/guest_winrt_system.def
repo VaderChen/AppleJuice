@@ -3,3 +3,5 @@ EXPORTS
     DllGetActivationFactory
     DllCanUnloadNow
     CreateDispatcherQueueController
+    CreateDirect3D11DeviceFromDXGIDevice
+    CreateDirect3D11SurfaceFromDXGISurface

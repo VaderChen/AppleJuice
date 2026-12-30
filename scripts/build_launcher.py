@@ -16,7 +16,7 @@ import tempfile
 import uuid
 from zoneinfo import ZoneInfo
 from bundle_native_v8 import bundle_native_v8, minimum_macos
-from bundle_cross_architecture import bundle_engine
+from bundle_cross_architecture import bundle_engine, bundle_vulkan
 from build_pe_fixtures import prepare_console_fixture
 from engine_validation import from_evidence, from_state
 
@@ -62,6 +62,12 @@ def license_files():
         if files.setdefault(name, path) != path:
             raise RuntimeError(f'授權檔名衝突：{name}（{files[name]}、{path}）')
     return files
+
+
+def vulkan_library(engine_build):
+    """隨附的 MoltenVK，由 CMake 的 X64ARM_MOLTENVK_LIBRARY 決定；沒有時 Vulkan 程式要靠系統另外安裝的後端。"""
+    path = read_cache(engine_build).get('X64ARM_MOLTENVK_LIBRARY', '')
+    return pathlib.Path(path).resolve() if path and pathlib.Path(path).is_file() else None
 
 
 def read_cache(directory):
@@ -143,6 +149,8 @@ def bundle_inputs(engine_build, identity, signing_prefix, profile):
     files.update(path for path in (kernel_root / 'share/AppleJuiceKernel/licenses').glob('*') if path.is_file())
     if profile:
         files.add(pathlib.Path(profile).resolve())
+    if vulkan := vulkan_library(engine_build):
+        files.add(vulkan)
     return {'files': {str(path): file_digest(path) for path in sorted(files) if path.is_file()},
             'identity': identity, 'signing_prefix': signing_prefix,
             'profile': str(profile or ''),
@@ -428,11 +436,13 @@ def build_launcher(*, reuse_only=False):
             (macos / 'x64arm-engine').symlink_to('../Helpers/x64arm.app/Contents/MacOS/x64arm')
         elif profile:
             bundle_engine(engine_build / 'x64arm', app / 'Contents/Helpers/x64arm.app',
-                          pathlib.Path(profile), identity, signing_prefix+'.x64arm')
+                          pathlib.Path(profile), identity, signing_prefix+'.x64arm', vulkan_library(engine_build))
             # 保留既有命令列入口與 V8 資源的相對位置；實體可執行檔屬於內層 bundle。
             (macos / 'x64arm-engine').symlink_to('../Helpers/x64arm.app/Contents/MacOS/x64arm')
         else:
             shutil.copy2(engine_build / 'x64arm', macos / 'x64arm-engine')
+            if vulkan := vulkan_library(engine_build):
+                bundle_vulkan(vulkan, app / 'Contents', identity)
         licenses = app / 'Contents' / 'Resources' / 'Licenses'
         licenses.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / 'launcher' / 'assets' / 'AppleJuice.icns',

@@ -35,6 +35,8 @@
 #include <windows.system.userprofile.h>
 #include <windows.system.threading.h>
 #include <windows.system.h> /* DispatcherQueue（只用完整 ABI 名稱，不開 WIDL_using_Windows_System） */
+#include <dxgi1_3.h>
+#include <windows.graphics.directx.direct3d11.h>
 #include <windows.ui.viewmanagement.h>
 #include <windows.media.closedcaptioning.h>
 #include <stdint.h>

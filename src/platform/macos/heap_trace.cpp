@@ -1,6 +1,8 @@
 // 診斷（X64ARM_TRACE_HEAP=<秒>）：程序啟動滿指定秒數時，依配置呼叫堆疊彙整仍存活的 malloc 區塊（64 KiB 以上只計髒頁）與各類區域的髒頁，寫入
 // $TMPDIR/x64arm-heap-<pid>.txt。位址已扣除載入位移，可直接以 atos 對照執行檔。沒有設定時不掛任何勾點。
 // 另記錄小型配置（未滿 32 KiB）存活總量最高時各呼叫點的用量：峰值與現在的差額就是留下零碎頁的暫時配置（@peak 行）。
+// 執行期間在同一目錄建立 x64arm-heap-<pid>.go，會在一秒內另寫一份 x64arm-heap-<pid>-<序號>.txt（只含存活配置與區域），追蹤繼續進行；
+// 兩份相減就是這段期間留下的配置。
 // 不需要系統的除錯授權；勾點內只用固定的匿名映射，不呼叫 malloc。
 #include <IOSurface/IOSurfaceRef.h>
 #include <algorithm>
@@ -117,8 +119,8 @@ bool zero_page(mach_vm_address_t address){
     if(vm_page_size>sizeof copy || mach_vm_read_overwrite(mach_task_self(),address,vm_page_size,reinterpret_cast<mach_vm_address_t>(copy.data()),&size)!=KERN_SUCCESS || size!=vm_page_size)return false;
     return std::all_of(copy.begin(),copy.begin()+static_cast<std::ptrdiff_t>(size/8),[](auto value){return value==0;});
 }
-void regions(std::FILE* out){
-    struct Region {std::uint64_t object,offset,address,size;std::uint32_t tag,share;std::uint8_t protection,file;std::uint64_t dirty,paged,clean,zero;};
+void regions(std::FILE* out,bool zeros){
+    struct Region {std::uint64_t object,offset,address,size;std::uint32_t tag,share;std::uint8_t protection,file;std::uint64_t dirty,paged,clean,zero,lone;};
     constexpr std::size_t capacity=std::size_t{1}<<18;
     auto* rows=static_cast<Region*>(::mmap(nullptr,capacity*sizeof(Region),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,trace_tag,0));
     if(rows==MAP_FAILED)return;
@@ -128,13 +130,28 @@ void regions(std::FILE* out){
         if(mach_vm_region_recurse(mach_task_self(),&address,&size,&level,reinterpret_cast<vm_region_recurse_info_t>(&info),&count)!=KERN_SUCCESS)break;
         if(info.is_submap){++level;continue;}
         if(info.object_id_full || info.object_id)rows[used++]={info.object_id_full?info.object_id_full:info.object_id,info.offset,address,size,info.user_tag,info.share_mode,
-            static_cast<std::uint8_t>(info.protection),static_cast<std::uint8_t>(info.external_pager!=0),0,0,0,0};
+            static_cast<std::uint8_t>(info.protection),static_cast<std::uint8_t>(info.external_pager!=0),0,0,0,0,0};
         address+=size;
     }
     std::sort(rows,rows+used,[](const Region& a,const Region& b){return a.object!=b.object?a.object<b.object:a.offset<b.offset;});
-    std::uint64_t object=0,covered=0;std::array<int,2048> state;
+    // 客體頁平時同時映射在資料視窗與原生 MMU 視窗；客體解除提交後只剩資料視窗那一份。
+    // 逐物件統計每頁有幾份映射，只剩一份又仍占實體頁的，就是客體已不使用卻沒有歸還的上限估計（lone）。
+    constexpr std::size_t page_slots=std::size_t{1}<<24;
+    auto* views=static_cast<std::int32_t*>(::mmap(nullptr,(page_slots+1)*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,trace_tag,0));
+    if(views==MAP_FAILED){::munmap(rows,capacity*sizeof(Region));return;}
+    std::uint64_t object=0,covered=0,origin=0,extent=0;std::array<int,2048> state;
     for(std::size_t n=0;n<used;++n){
-        auto& row=rows[n];if(row.object!=object){object=row.object;covered=0;}
+        auto& row=rows[n];
+        if(row.object!=object || !n){
+            std::fill(views,views+extent+1,0);object=row.object;covered=0;origin=row.offset;extent=0;
+            std::uint64_t last=origin;auto end=n;
+            for(;end<used && rows[end].object==object;++end)last=std::max(last,rows[end].offset+rows[end].size);
+            if(end-n>1 && (last-origin)/vm_page_size<page_slots){
+                extent=(last-origin)/vm_page_size;
+                for(auto m=n;m<end;++m){++views[(rows[m].offset-origin)/vm_page_size];--views[(rows[m].offset+rows[m].size-origin)/vm_page_size];}
+                for(std::size_t k=1;k<extent;++k)views[k]+=views[k-1];
+            }
+        }
         const auto first=std::max(row.offset,covered),last=row.offset+row.size;
         for(auto at=first;at<last;){
             const auto wanted=std::min<std::uint64_t>((last-at+vm_page_size-1)/vm_page_size,state.size());mach_vm_size_t count=wanted;
@@ -143,16 +160,18 @@ void regions(std::FILE* out){
                 if(state[k]&VM_PAGE_QUERY_PAGE_PAGED_OUT)row.paged+=vm_page_size;
                 else if(state[k]&VM_PAGE_QUERY_PAGE_DIRTY)row.dirty+=vm_page_size;
                 else if(state[k]&VM_PAGE_QUERY_PAGE_PRESENT)row.clean+=vm_page_size;
+                if(extent && views[(at-origin)/vm_page_size+k]==1 && (state[k]&(VM_PAGE_QUERY_PAGE_DIRTY|VM_PAGE_QUERY_PAGE_PAGED_OUT)))row.lone+=vm_page_size;
                 // 內容全為零的髒頁：客體已歸零或釋放後仍占著實體頁的上限估計。無讀取權的頁由核心拒絕複製，不計入。
-                if(row.tag<=12 && !row.file && (state[k]&VM_PAGE_QUERY_PAGE_DIRTY))row.zero+=zero_page(row.address+(at-row.offset)+k*vm_page_size)?vm_page_size:0;
+                if(zeros && row.tag<=12 && !row.file && (state[k]&VM_PAGE_QUERY_PAGE_DIRTY))row.zero+=zero_page(row.address+(at-row.offset)+k*vm_page_size)?vm_page_size:0;
             }
             at+=count*vm_page_size;
         }
         covered=std::max(covered,last);
     }
     for(std::size_t n=0;n<used;++n)if(const auto& row=rows[n];row.dirty+row.paged+row.clean>=16384)
-        std::fprintf(out,"@region %llx+%llx address=%llx size=%llu dirty=%llu paged=%llu clean=%llu zero=%llu tag=%u protection=%u share=%u file=%u\n",row.object,row.offset,row.address,
-            row.size,row.dirty,row.paged,row.clean,row.zero,row.tag,row.protection,row.share,row.file);
+        std::fprintf(out,"@region %llx+%llx address=%llx size=%llu dirty=%llu paged=%llu clean=%llu zero=%llu lone=%llu tag=%u protection=%u share=%u file=%u\n",row.object,row.offset,row.address,
+            row.size,row.dirty,row.paged,row.clean,row.zero,row.lone,row.tag,row.protection,row.share,row.file);
+    ::munmap(views,(page_slots+1)*4);::munmap(rows,capacity*sizeof(Region));
 }
 // 配置器自己的髒頁中，沒有任何使用中區塊的整頁，以及部分使用的頁裡的空位。4 KiB 頁程序釋放的頁不會歸還系統，
 // 這個數字就是曾經用過、現在閒置的量。逐區走訪由配置器的內省介面提供，走訪期間鎖住各區。
@@ -224,12 +243,53 @@ void surfaces(std::FILE* out){
         CFRelease(surface);
     }
 }
+const char* report_directory(){const auto* directory=std::getenv("X64ARM_TRACE_HEAP_DIR");if(!directory || !*directory)directory=std::getenv("TMPDIR");return directory && *directory?directory:"/tmp";}
+void write_stack(std::FILE* out,const Site& site,std::uintptr_t slide){
+    const auto* main_header=_dyld_get_image_header(0);
+    for(const auto pc:site.frames)if(pc){
+        Dl_info symbol{};
+        if(::dladdr(reinterpret_cast<const void*>(pc),&symbol) && symbol.dli_fbase!=main_header){
+            const char* image=symbol.dli_fname?symbol.dli_fname:"?";for(const auto* at=image;*at;++at)if(*at=='/')image=at+1;
+            std::fprintf(out," %s`%s",image,symbol.dli_sname?symbol.dli_sname:"?");
+        }else std::fprintf(out," 0x%llx",static_cast<unsigned long long>(pc-slide));
+    }
+    std::fputc('\n',out);
+}
+// 中途快照：持鎖期間只複製各呼叫點的存活量，輸出時追蹤照常進行（呼叫點的堆疊一旦登記就不再改變）。
+void snapshot(unsigned sequence){
+    struct Row {std::uint64_t bytes,count;};
+    auto* rows=static_cast<Row*>(::mmap(nullptr,site_slots*sizeof(Row),PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,trace_tag,0));
+    if(rows==MAP_FAILED)return;
+    char path[1024];std::snprintf(path,sizeof path,"%s/x64arm-heap-%d-%u.txt",report_directory(),static_cast<int>(::getpid()),sequence);
+    if(auto* out=std::fopen(path,"w")){
+        task_vm_info_data_t info{};mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
+        (void)::task_info(mach_task_self(),TASK_VM_INFO,reinterpret_cast<task_info_t>(&info),&count);
+        malloc_statistics_t heap{};::malloc_zone_statistics(nullptr,&heap);
+        std::uint64_t bytes=0,live=0;
+        os_unfair_lock_lock(&lock);
+        for(std::size_t n=0;n<site_slots;++n)rows[n]={sites[n].bytes,sites[n].count};
+        for(std::size_t n=0;n<block_slots;++n)if(const auto& block=blocks[n];block.address && block.size>=4096)
+            rows[block.site].bytes-=(std::uint64_t{block.size}<<4)-dirty_bytes(block.address,std::uint64_t{block.size}<<4);
+        os_unfair_lock_unlock(&lock);
+        for(std::size_t n=0;n<site_slots;++n){bytes+=rows[n].bytes;live+=rows[n].count;}
+        std::fprintf(out,"pid=%d footprint=%llu internal=%llu compressed=%llu malloc_used=%zu malloc_mapped=%zu traced=%llu blocks=%llu external=%llu reusable=%llu\n",
+            static_cast<int>(::getpid()),info.phys_footprint,info.internal,info.compressed,heap.size_in_use,heap.size_allocated,
+            static_cast<unsigned long long>(bytes),static_cast<unsigned long long>(live),info.external,info.reusable);
+        // 逐頁讀取內容會改變共用頁的計帳，執行中的快照不做，才不影響後續量測。
+        regions(out,false);
+        const auto slide=static_cast<std::uintptr_t>(_dyld_get_image_vmaddr_slide(0));
+        for(std::size_t n=0;n<site_slots;++n)if(rows[n].count){
+            std::fprintf(out,"%llu %llu",static_cast<unsigned long long>(rows[n].bytes),static_cast<unsigned long long>(rows[n].count));write_stack(out,sites[n],slide);}
+        std::fclose(out);
+    }
+    ::munmap(rows,site_slots*sizeof(Row));
+}
 void* report(void*){
-    ::sleep(delay);
+    char trigger[1024];std::snprintf(trigger,sizeof trigger,"%s/x64arm-heap-%d.go",report_directory(),static_cast<int>(::getpid()));
+    for(unsigned second=0,sequence=0;second<delay;++second){::sleep(1);if(!::unlink(trigger))snapshot(++sequence);}
     auto* order=static_cast<std::uint32_t*>(::mmap(nullptr,site_slots*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,trace_tag,0));
     if(order==MAP_FAILED)return nullptr;
-    char path[1024];const auto* directory=std::getenv("X64ARM_TRACE_HEAP_DIR");if(!directory || !*directory)directory=std::getenv("TMPDIR");
-    std::snprintf(path,sizeof path,"%s/x64arm-heap-%d.txt",directory && *directory?directory:"/tmp",static_cast<int>(::getpid()));
+    char path[1024];std::snprintf(path,sizeof path,"%s/x64arm-heap-%d.txt",report_directory(),static_cast<int>(::getpid()));
     auto* out=std::fopen(path,"w");if(!out)return nullptr;
     task_vm_info_data_t info{};mach_msg_type_number_t count=TASK_VM_INFO_COUNT;
     (void)::task_info(mach_task_self(),TASK_VM_INFO,reinterpret_cast<task_info_t>(&info),&count);
@@ -247,18 +307,8 @@ void* report(void*){
     std::fprintf(out,"pid=%d footprint=%llu internal=%llu compressed=%llu malloc_used=%zu malloc_mapped=%zu traced=%llu blocks=%llu dropped=%llu external=%llu reusable=%llu\n",
         static_cast<int>(::getpid()),info.phys_footprint,info.internal,info.compressed,heap.size_in_use,heap.size_allocated,
         static_cast<unsigned long long>(bytes),static_cast<unsigned long long>(live),static_cast<unsigned long long>(dropped),info.external,info.reusable);
-    malloc_pages(out);regions(out);surfaces(out);
-    const auto* main_header=_dyld_get_image_header(0);
-    const auto stack=[&](const Site& site){
-        for(const auto pc:site.frames)if(pc){
-            Dl_info symbol{};
-            if(::dladdr(reinterpret_cast<const void*>(pc),&symbol) && symbol.dli_fbase!=main_header){
-                const char* image=symbol.dli_fname?symbol.dli_fname:"?";for(const auto* at=image;*at;++at)if(*at=='/')image=at+1;
-                std::fprintf(out," %s`%s",image,symbol.dli_sname?symbol.dli_sname:"?");
-            }else std::fprintf(out," 0x%llx",static_cast<unsigned long long>(pc-slide));
-        }
-        std::fputc('\n',out);
-    };
+    malloc_pages(out);regions(out,true);surfaces(out);
+    const auto stack=[&](const Site& site){write_stack(out,site,slide);};
     for(std::size_t n=0;n<used;++n){
         const auto& site=sites[order[n]];
         std::fprintf(out,"%llu %llu",static_cast<unsigned long long>(site.bytes),static_cast<unsigned long long>(site.count));stack(site);

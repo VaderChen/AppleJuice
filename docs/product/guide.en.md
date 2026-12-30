@@ -63,7 +63,7 @@ The first three lines build and check the CLI; the last line builds and packages
 
 [Getting started](../../docs/getting-started.md) · [Launcher](../../docs/launcher.md) · [Build and packaging](../../docs/build-and-release.md) · [Execution and compatibility](../../docs/realworld-support.md) · [GPU memory](../../docs/gpu-memory.md) · [Geekbench instructions](../../docs/geekbench7-single-core.md) · [Documentation index](../../docs/README.md)
 
-Detailed usage documents are currently in Traditional Chinese. x64 OpenCL and Vulkan use macOS OpenCL.framework and a Vulkan loader/MoltenVK respectively; see [OpenCL/Vulkan](../../docs/opencl-vulkan-support.md) for requirements and limitations.
+Detailed usage documents are currently in Traditional Chinese. x64 OpenCL uses macOS OpenCL.framework, and x64 Vulkan uses the MoltenVK library included in the app, so nothing else has to be installed; see [OpenCL/Vulkan](../../docs/opencl-vulkan-support.md) for requirements and limitations.
 
 ### CPU and multi-core
 
@@ -110,7 +110,7 @@ AppleJuice provides these features natively in its presentation and audio output
 
 - **2× upscaling**: Use the main-window switch to enlarge the game's output by 2× with the native macOS MetalFX spatial upscaler. No in-game upscaling integration is required.
 - **Frame interpolation**: AppleJuice separately uses native macOS VideoToolbox to generate an intermediate image between two completed frames, without requiring game-provided depth or motion vectors. This requires macOS 26 or later and a supported device, with input up to 1920×1080. Interpolation does not increase the game's own update rate.
-- **In-game XeSS**: When a game provides XeSS, AppleJuice can map it to MetalFX temporal upscaling. This path automatically disables the Launcher's frame interpolation and 2× upscaling and displays the game's upscaler output.
+- **In-game XeSS and FSR**: When a game provides XeSS or FSR upscaling, AppleJuice maps it to MetalFX temporal upscaling. Select XeSS or FSR in the game's own settings to use it; other settings are unaffected. This path automatically disables the Launcher's frame interpolation and 2× upscaling and displays the game's upscaler output.
 
 ### Multichannel HRTF headphone simulation
 

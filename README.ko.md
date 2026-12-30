@@ -49,18 +49,18 @@ Apple M4 Pro, 64 GiB 통합 메모리, macOS 27.2.1에서 1920 × 1080으로 녹
 
 <!-- compatibility:start -->
 
-**테스트한 게임 · 58** (2026-12-16) · 별도 집계 도구 · 5
+**테스트한 게임 · 62** (2026-12-30) · 별도 집계 도구 · 5
 
-- <img src="docs/images/support-levels/good.png" width="16" alt=""> 원활 · 39
-- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 원활 (MetalFX) · 7
-- <img src="docs/images/support-levels/playable.png" width="16" alt=""> 플레이 가능 · 4
-- <img src="docs/images/support-levels/slow.png" width="16" alt=""> 저효율 · 4
-- <img src="docs/images/support-levels/menu.png" width="16" alt=""> 실행 가능 · 3
+- <img src="docs/images/support-levels/good.png" width="16" alt=""> 원활 · 48
+- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 원활 (MetalFX) · 5
+- <img src="docs/images/support-levels/playable.png" width="16" alt=""> 플레이 가능 · 3
+- <img src="docs/images/support-levels/slow.png" width="16" alt=""> 저효율 · 3
+- <img src="docs/images/support-levels/menu.png" width="16" alt=""> 실행 가능 · 2
 - <img src="docs/images/support-levels/none.png" width="16" alt=""> 미작동·작업 중 · 1
 
 <!-- compatibility:end -->
 
-"원활 (MetalFX)"는 Launcher의 프레임 보간 또는 2배 확대(MetalFX)를 켜면 원활 기준을 충족한다는 뜻이며, 끄면 저효율에 해당합니다.
+"원활 (MetalFX)"는 Launcher의 프레임 보간 또는 2배 확대(MetalFX)를 켜면 원활 기준을 충족한다는 뜻이며, 끄면 플레이 가능 또는 저효율에 해당합니다. "플레이 가능"은 약 30～45 FPS이거나, 더 높지만 50 FPS를 안정적으로 넘지 못하는 상태입니다.
 
 "원활"은 50 FPS를 안정적으로 초과하거나 프로그램 자체의 프레임률 상한에 도달한 경우를 뜻합니다.
 

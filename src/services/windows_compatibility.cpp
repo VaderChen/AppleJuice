@@ -914,6 +914,62 @@ void WindowsServices::crt_exception_data(GuestState& state,GuestMemory& memory,s
         memory.store(GuestAddress{destination},bits,copy);memory.store(GuestAddress{destination+unit},8,owned && text && copy?1:0);
     }
 }
+// GetSystemFirmwareTable／EnumSystemFirmwareTables 與 NtQuerySystemInformation(SystemFirmwareTableInformation) 共用：
+// table 為空時列出識別碼。傳回 Win32 錯誤碼。
+std::uint32_t WindowsServices::firmware_table(GuestMemory& memory,std::uint32_t provider,std::optional<std::uint32_t> table_id,
+                                              std::vector<std::uint8_t>& bytes){
+    const bool enumerate=!table_id;const auto id=table_id.value_or(0);bytes.clear();
+    if(provider==0x52534d42U){
+        if(enumerate)bytes.resize(4);
+        else {
+            const auto info=filesystem_.information("C:\\"); // SMBIOS 只有一份表，不看識別碼（呼叫端常未初始化這個欄位）。
+            bytes=virtual_firmware::smbios(memory.processor_count(),installed_physical_memory(memory),info.metadata.id^(info.metadata.device<<32),guest_processor_information(memory),visible_processors(runtime_.processor_count,x86_).slots);
+        }
+    }else if(provider==0x41435049U || provider==0x4649524dU){
+        const bool acpi=provider==0x41435049U;
+        const std::string directory=std::string("C:/ProgramData/MacWin/Firmware/")+(acpi?"ACPI/":"FIRM/");
+        const auto read_table=[&](const std::string& path,std::vector<std::uint8_t>& data)->unsigned{
+            const auto info=filesystem_.information(path);if(info.error)return info.error;
+            if(info.metadata.attributes&0x10U || info.metadata.size>(acpi?1024U*1024U:128U*1024U))return 13;
+            const auto file=filesystem_.open(path);if(file.error)return file.error;if(!file.bytes)return 13;data=*file.bytes;
+            return acpi && !virtual_firmware::acpi_valid(data)?13U:0U;
+        };
+        if(enumerate){
+            const auto files=filesystem_.list(directory+(acpi?"*.dat":"*.bin"));
+            if(files.error && files.error!=2 && files.error!=3)return files.error;
+            for(const auto& entry:files.entries){
+                if(entry.metadata.attributes&0x10U)continue;
+                std::vector<std::uint8_t> data;const auto error=read_table(directory+entry.name,data);if(error)return error;
+                std::uint32_t table=0;
+                if(acpi){if(data.size()<4)return 13;for(unsigned i=0;i<4;++i)table|=std::uint32_t{data[i]}<<(i*8);}
+                else {
+                    if(entry.name.size()!=12)continue;
+                    bool valid=true;for(unsigned i=0;i<8;++i){auto c=entry.name[i];if(c>='A' && c<='F')c=static_cast<char>(c+32);const unsigned digit=c>='0' && c<='9'?static_cast<unsigned>(c-'0'):c>='a' && c<='f'?static_cast<unsigned>(10+c-'a'):16U;
+                        if(digit>=16){valid=false;break;}table=(table<<4)|digit;}if(!valid)continue;
+                }
+                for(unsigned i=0;i<4;++i)bytes.push_back(static_cast<std::uint8_t>(table>>(i*8)));
+            }
+        }else {
+            if(acpi){
+                const auto files=filesystem_.list(directory+"*.dat");
+                if(files.error)return files.error==2 || files.error==3?1168:files.error;
+                bool found=false;
+                for(const auto& entry:files.entries){
+                    if(entry.metadata.attributes&0x10U)continue;
+                    std::vector<std::uint8_t> data;const auto error=read_table(directory+entry.name,data);if(error)return error;
+                    std::uint32_t signature=0;for(unsigned i=0;i<4;++i)signature|=std::uint32_t{data[i]}<<(i*8);
+                    if(signature==id){bytes=std::move(data);found=true;break;}
+                }
+                if(!found)return 1168;
+            }else{
+                std::string filename;constexpr char hex[]="0123456789abcdef";
+                for(int shift=28;shift>=0;shift-=4)filename+=hex[(id>>shift)&15];filename+=".bin";
+                const auto error=read_table(directory+filename,bytes);if(error)return error==2 || error==3?1168:error;
+            }
+        }
+    }else return 1;
+    return 0;
+}
 std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& state, GuestMemory& memory, const WindowsServiceDescriptor& service) {
     if(service.family=="resutils.dll")return invoke_resutils(state,memory,service);
 #include "cabinet_fdi.inc"
@@ -1023,59 +1079,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_compatibility(GuestState& s
     }
     if(module_api=="GetSystemFirmwareTable" || module_api=="EnumSystemFirmwareTables"){
         const WindowsCall call(state,memory,service);const bool enumerate=module_api=="EnumSystemFirmwareTables";
-        const auto provider=static_cast<std::uint32_t>(call(0)),id=enumerate?0U:static_cast<std::uint32_t>(call(1));
+        const auto provider=static_cast<std::uint32_t>(call(0));
         const auto buffer=call(enumerate?1:2);const auto capacity=static_cast<std::uint32_t>(call(enumerate?2:3));
-        const auto fail=[&](unsigned error){last_error_=error;call.return_to(state,0);return std::optional<std::uint32_t>{};};
         std::vector<std::uint8_t> bytes;
-        if(provider==0x52534d42U){
-            if(enumerate)bytes.resize(4);
-            else {
-                if(id)return fail(1168);const auto info=filesystem_.information("C:\\");
-                bytes=virtual_firmware::smbios(memory.processor_count(),installed_physical_memory(memory),info.metadata.id^(info.metadata.device<<32),guest_processor_information(memory),visible_processors(runtime_.processor_count,x86_).slots);
-            }
-        }else if(provider==0x41435049U || provider==0x4649524dU){
-            const bool acpi=provider==0x41435049U;
-            const std::string directory=std::string("C:/ProgramData/MacWin/Firmware/")+(acpi?"ACPI/":"FIRM/");
-            const auto read_table=[&](const std::string& path,std::vector<std::uint8_t>& data)->unsigned{
-                const auto info=filesystem_.information(path);if(info.error)return info.error;
-                if(info.metadata.attributes&0x10U || info.metadata.size>(acpi?1024U*1024U:128U*1024U))return 13;
-                const auto file=filesystem_.open(path);if(file.error)return file.error;if(!file.bytes)return 13;data=*file.bytes;
-                return acpi && !virtual_firmware::acpi_valid(data)?13U:0U;
-            };
-            if(enumerate){
-                const auto files=filesystem_.list(directory+(acpi?"*.dat":"*.bin"));
-                if(files.error && files.error!=2 && files.error!=3)return fail(files.error);
-                for(const auto& entry:files.entries){
-                    if(entry.metadata.attributes&0x10U)continue;
-                    std::vector<std::uint8_t> data;const auto error=read_table(directory+entry.name,data);if(error)return fail(error);
-                    std::uint32_t table=0;
-                    if(acpi){if(data.size()<4)return fail(13);for(unsigned i=0;i<4;++i)table|=std::uint32_t{data[i]}<<(i*8);}
-                    else {
-                        if(entry.name.size()!=12)continue;
-                        bool valid=true;for(unsigned i=0;i<8;++i){auto c=entry.name[i];if(c>='A' && c<='F')c=static_cast<char>(c+32);const unsigned digit=c>='0' && c<='9'?static_cast<unsigned>(c-'0'):c>='a' && c<='f'?static_cast<unsigned>(10+c-'a'):16U;
-                            if(digit>=16){valid=false;break;}table=(table<<4)|digit;}if(!valid)continue;
-                    }
-                    for(unsigned i=0;i<4;++i)bytes.push_back(static_cast<std::uint8_t>(table>>(i*8)));
-                }
-            }else {
-                if(acpi){
-                    const auto files=filesystem_.list(directory+"*.dat");
-                    if(files.error)return fail(files.error==2 || files.error==3?1168:files.error);
-                    bool found=false;
-                    for(const auto& entry:files.entries){
-                        if(entry.metadata.attributes&0x10U)continue;
-                        std::vector<std::uint8_t> data;const auto error=read_table(directory+entry.name,data);if(error)return fail(error);
-                        std::uint32_t signature=0;for(unsigned i=0;i<4;++i)signature|=std::uint32_t{data[i]}<<(i*8);
-                        if(signature==id){bytes=std::move(data);found=true;break;}
-                    }
-                    if(!found)return fail(1168);
-                }else{
-                    std::string filename;constexpr char hex[]="0123456789abcdef";
-                    for(int shift=28;shift>=0;shift-=4)filename+=hex[(id>>shift)&15];filename+=".bin";
-                    const auto error=read_table(directory+filename,bytes);if(error)return fail(error==2 || error==3?1168:error);
-                }
-            }
-        }else return fail(1);
+        if(const auto error=firmware_table(memory,provider,enumerate?std::nullopt:std::optional(static_cast<std::uint32_t>(call(1))),bytes)){
+            last_error_=error;call.return_to(state,0);return std::nullopt;
+        }
         if(buffer && capacity<bytes.size())last_error_=122;
         else {last_error_=0;if(buffer && !bytes.empty())memory.write(GuestAddress{buffer},bytes);}
         call.return_to(state,bytes.size());return std::nullopt;

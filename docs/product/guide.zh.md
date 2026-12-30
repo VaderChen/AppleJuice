@@ -67,7 +67,7 @@ python3 scripts/build_launcher.py --jobs 4
 
 [開始使用](../../docs/getting-started.md) · [Launcher 操作](../../docs/launcher.md) · [建置與封裝](../../docs/build-and-release.md) · [執行與相容性](../../docs/realworld-support.md) · [GPU 記憶體](../../docs/gpu-memory.md) · [Geekbench 測試方式](../../docs/geekbench7-single-core.md) · [文件導覽](../../docs/README.md)
 
-x64 OpenCL 與 Vulkan 分別使用 macOS OpenCL.framework 與 Vulkan loader／MoltenVK；需求與限制見 [OpenCL／Vulkan](../../docs/opencl-vulkan-support.md)。
+x64 OpenCL 使用 macOS OpenCL.framework；x64 Vulkan 使用隨 App 附上的 MoltenVK，不必另外安裝。需求與限制見 [OpenCL／Vulkan](../../docs/opencl-vulkan-support.md)。
 
 ### CPU 與多核
 
@@ -114,7 +114,7 @@ AppleJuice 持續開發中，完整 Windows、所有程式及所有 API 參數�
 
 - **2 倍放大顯示**：在主畫面開啟同名開關，以 macOS 原生 MetalFX 空間升頻將遊戲輸出放大 2 倍，無須遊戲整合升頻功能。
 - **畫面內插**：由本專案另外透過 macOS 原生 VideoToolbox，在前後兩張已完成畫面之間產生中間畫面，提高顯示流暢度，無須遊戲提供深度或動態向量。需要 macOS 26 以上及支援的裝置，輸入畫面最高為 1920×1080；內插不會提高遊戲本身的更新頻率。
-- **遊戲內 XeSS**：程式本身提供 XeSS 時，亦可對應至 MetalFX 時間性升頻。這條路徑啟用後，Launcher 的畫面內插與 2 倍放大會自動停用，改由遊戲的升頻輸出。
+- **遊戲內 XeSS 與 FSR**：遊戲本身提供 XeSS 或 FSR 升頻時，會改用 MetalFX 時間性升頻處理。在遊戲設定中選擇 XeSS 或 FSR 即可使用，其他設定不受影響。這條路徑啟用後，Launcher 的畫面內插與 2 倍放大會自動停用，改由遊戲的升頻輸出。
 
 ### 多聲道 HRTF 耳機模擬
 

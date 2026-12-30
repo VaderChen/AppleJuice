@@ -90,6 +90,9 @@ constexpr std::string_view windows_api_set_host(std::string_view name,std::strin
     const auto host=windows_api_set_provider(*contract,importer);
     return host.empty()?name:host;
 }
+// 模組層（HMODULE、匯出表、PEB 模組串列）的宿主。kernelbase.dll 與 kernel32.dll 共用函式實作，但和 Windows 一樣是兩個模組：
+// 有程式會走訪 PEB 串列找它，或比對兩者的基址與匯出表。
+constexpr std::string_view windows_module_host(std::string_view name){return name=="kernelbase.dll"?name:windows_api_set_host(name);}
 // 家族拆解的編譯期契約：版本尾碼、kernelbase 拆解、前綴子合約與未列出合約。
 static_assert(windows_api_set_family("api-ms-win-core-registry-l1-1-0.dll")=="api-ms-win-core-registry");
 static_assert(windows_api_set_family("ucrtbase.dll")=="ucrtbase.dll");

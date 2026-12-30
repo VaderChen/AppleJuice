@@ -139,6 +139,7 @@ void WindowsServices::enqueue_gui_message(GuiMessage message,bool update_cursor)
         message.queued_cursor=gui_.pointer_position;
     }
     trace_gui_input(trace_services_,"enqueue",message,threads_.current,runtime_.clock_ticks);
+    if(!gui_.hooks.empty() && low_level_hook_owner(message)){message.hook_stage=1;message.hook_value=runtime_.clock_ticks;}
     // 滑鼠先經過可重入的 NCHITTEST／MOUSEACTIVATE；較晚的鍵盤已入列時，
     // 仍須將較早的滑鼠放回原順序，否則放開會被按鍵超越，拖曳尚未結束。
     const auto position=message.queue_priority==1?std::find_if(gui_.queue.begin(),gui_.queue.end(),[&](const auto& queued){return queued.queue_priority==1 && queued.input_order>message.input_order;}):gui_.queue.end();
@@ -205,6 +206,19 @@ std::optional<std::uint64_t> WindowsServices::default_gui_control(GuestMemory& m
        message.message==0x317 || message.message==0x318)return std::nullopt;
     return gui_control_message(memory,message,window.unicode);
 }
+// 可在協調者本地啟動的 DispatchMessage：訊息屬於這條執行緒的一般客體視窗，視窗程序是客體程式碼且編碼相同，直接呼叫一次就返回。
+// 繪製（先送非工作區與背景清除）、系統選單、內建控制項、MDI、ANSI／Unicode 轉換、工具提示轉送與送出訊息的掛勾仍走完整路徑。
+bool WindowsServices::local_dispatch_ready(const GuestState& state,const GuestMemory& memory,const GuiMessage& message,bool wide) const {
+    if(message.message==15 || message.message==0x1000a)return false;
+    if(message.message==0x113 && message.lparam)return local_callback_ready(state,memory,message.lparam);
+    const auto found=gui_.windows.find(message.window);if(found==gui_.windows.end())return false;
+    const auto& window=found->second;const auto procedure=window.procedure;
+    if(window.thread!=threads_.current || window.builtin || window.mdi || window.mdi_child || window.modal || !window.control_class.empty() || window.unicode!=wide ||
+       !procedure || handles(GuestAddress{procedure}) || !stock_gui_class(procedure).empty() || gui_procedure_references_.contains(procedure))return false;
+    if(!gui_.hooks.empty() && (gui_hook_installed(4) || gui_hook_installed(12)))return false;
+    if(std::any_of(gui_.windows.begin(),gui_.windows.end(),[](const auto& item){return bool(item.second.tooltip);}))return false;
+    return local_callback_ready(state,memory,procedure);
+}
 std::optional<std::uint32_t> WindowsServices::invoke_stock_gui(GuestState& state,GuestMemory& memory){
     const auto cls=stock_gui_class(state.rip.value);const bool wide=((state.rip.value-stock_base)/16)%2!=0;const WindowsCall call(state,memory,4);
     const auto window=gui_.windows.find(call(0));
@@ -221,8 +235,22 @@ void WindowsServices::set_native_gui_backend(std::shared_ptr<NativeGui> backend)
     gui_area_cached_ = {}; // 螢幕清單與工作區改向新後端查詢，不沿用初始化時的預設值。
     if(native_gui_)native_gui_->raw_input_policy(!raw_legacy_enabled(true),!raw_legacy_enabled(false),false);
 }
-void WindowsServices::invalidate_window(std::uint64_t handle) {
+void* WindowsServices::claim_graphics_view(std::uint64_t handle){
+    if(!native_gui_)return nullptr;
+    if(const auto found=gui_.windows.find(handle);found!=gui_.windows.end() && !found->second.graphics_target){
+        auto& window=found->second;window.graphics_target=true;window.paint_erase=false;
+        if(window.background_raster){
+            window.background_raster=false;rasters_.erase(dc_base+handle);raster_shared_.erase(dc_base+handle);
+            native_gui_->graphics_surface(handle,{});
+        }
+    }
+    return native_gui_->graphics_view(handle);
+}
+void WindowsServices::invalidate_window(std::uint64_t handle,bool erase) {
     auto& window = gui_.windows.at(handle); window.invalid = true;window.update_region.reset();
+    // X64ARM_GUI_SHOW_ERASE=0：顯示與改變大小時不送 WM_ERASEBKGND（對照用）。
+    static const bool show_erase=[]{const auto* value=std::getenv("X64ARM_GUI_SHOW_ERASE");return !value || std::string_view(value)!="0";}();
+    if(erase && show_erase && !window.builtin && !window.graphics_target && window.layered_pixels.empty())window.paint_erase=true;
     if (window.visible && std::none_of(gui_.queue.begin(), gui_.queue.end(), [&](const auto& msg) { return msg.window == handle && msg.message == 15; }))
         { GuiMessage msg{handle,0,0,15};msg.queue_priority=2;enqueue_gui_message(std::move(msg)); }
 }
@@ -237,7 +265,7 @@ void WindowsServices::update_window_region(std::uint64_t handle,GuiRegion region
 }
 void WindowsServices::finish_gui_erase_callback(const CallbackFrame& frame,std::uint64_t result) {
     const auto found=gui_.windows.find(frame.gui_erase_window);if(found==gui_.windows.end())return;
-    auto& dc=gui_.contexts[0x10000000+frame.gui_erase_window];dc.paint_clip=frame.gui_erase_clip;gui_refresh_dc_clip(dc);
+    auto& dc=gui_.contexts[0x10000000+frame.gui_erase_window];dc.paint_clip=frame.gui_erase_clip;gui_refresh_dc_clip(dc);found->second.erasing=false;
     if(!result && found->second.invalid)found->second.paint_erase=true;
 }
 void WindowsServices::erase_window(std::uint64_t handle,bool destroy_menus) {
@@ -424,8 +452,10 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
     trace.next("clipboard");
     // 明確的 Clipboard API 仍立即同步；事件輪詢僅為已登錄的監聽視窗查詢宿主。
     if((!gui_.clipboard_listeners.empty() || !gui_.clipboard_viewers.empty()) && runtime_.clock_ticks>=gui_.clipboard_poll_deadline){
-        if(local_plain_service_)throw LocalServiceRefused{};
+        // 監聽視窗的更新通知只排入訊息佇列，協調者本地即可完成；剪貼簿檢視鏈要同步送出訊息，在取出任何訊息前交回完整路徑。
+        if(local_plain_service_ && !gui_.clipboard_viewers.empty())throw LocalServiceRefused{};
         gui_.clipboard_poll_deadline=runtime_.clock_ticks+160000;refresh_clipboard();
+        if(local_plain_service_ && !gui_.clipboard_notifications.empty())throw LocalServiceRefused{};
     }
     trace.next("remote_frames");poll_remote_frames();
     trace.next("window_events");poll_window_events();
@@ -692,17 +722,18 @@ void WindowsServices::pump_gui(GuestMemory& memory, bool wait,std::uint64_t wait
                     if(gui_.sent_messages.size()>=8192)throw HostCallFault("視窗狀態通知佇列超過上限");
                     GuiSentMessage request;request.rpc=std::move(call);request.receiver=w.thread;gui_.sent_messages.emplace(gui_.next_object++,std::move(request));
                 }
-                if(next!=2)invalidate_window(msg.window);continue;
+                if(next!=2)invalidate_window(msg.window,true);continue;
             }
             if(old_x!=w.x || old_y!=w.y)enqueue_gui_message({msg.window,0,gui_move_lparam(w),3});
             if(old_state!=next || old_width!=w.width || old_height!=w.height)enqueue_gui_message({msg.window,msg.wparam,next==2?0:msg.lparam,5});
-            if(next!=2)invalidate_window(msg.window);continue;
+            if(next!=2)invalidate_window(msg.window,old_state!=next || old_width!=w.width || old_height!=w.height);continue;
         }
         if (msg.message == 5 && msg.wparam!=1) {
             if(gui_geometry_trace_enabled())std::fprintf(stderr,"[gui-geometry] pid=%u hwnd=%llx op=native-size old=%ux%u size=%llux%llu\n",process_id(),
                 static_cast<unsigned long long>(msg.window),found->second.width,found->second.height,static_cast<unsigned long long>(msg.lparam&65535),static_cast<unsigned long long>((msg.lparam>>16)&65535));
+            const auto resized=found->second.width!=(msg.lparam&65535) || found->second.height!=((msg.lparam>>16)&65535);
             found->second.width = static_cast<std::uint32_t>(msg.lparam & 65535); found->second.height = static_cast<std::uint32_t>((msg.lparam >> 16) & 65535);
-            invalidate_window(msg.window);
+            invalidate_window(msg.window,resized);
         }
         if (gui_.queue.size() >= 10000) throw HostCallFault("GUI 訊息佇列超過上限");
         enqueue_gui_message(msg);
@@ -783,14 +814,14 @@ std::optional<std::uint32_t> WindowsServices::resume_gui(GuestState& state, Gues
         // 非模態對話框（WM_INITDIALOG 之後）等已帶 WS_VISIBLE 的視窗；CreateWindowEx 建立中的視窗此時樣式不含 WS_VISIBLE。
         gui_.windows.at(handle).visible = true;
         if (native_gui_) show_native_window(handle, true);
-        invalidate_window(handle);
+        invalidate_window(handle,true);
     }
     // WS_VISIBLE 在 WM_SIZE／WM_MOVE 之後才套用（CreateWindowEx 最後的 ShowWindow）；建立期間 IsWindowVisible 為 FALSE。
     const auto show_created=[&](std::uint64_t window_handle){
         auto& window=gui_.windows.at(window_handle);if(!window.show_after_create)return;
         window.show_after_create=false;window.style|=0x10000000U;window.visible=true;
         if(native_gui_)show_native_window(window_handle,true);
-        invalidate_window(window_handle);
+        invalidate_window(window_handle,true);
     };
     if(frame.continuation==Continuation::GuiCreateShow){show_created(handle);complete_call(state,memory,result);return std::nullopt;}
     if(frame.continuation==Continuation::GuiCreate){auto& window=gui_.windows.at(handle);const auto proc=window.procedure;
@@ -1156,10 +1187,18 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                     if(gui_message_matches(*it,threads_.current,arg(1),dword(2),dword(3)) && selected(*it) &&
                        (found==gui_.queue.end() || gui_retrieval_priority(it->queue_priority)<gui_retrieval_priority(found->queue_priority)))found=it;
                 if (found != gui_.queue.end()) {
-                    // 協調者本地的 Peek／GetMessage：取出訊息後要執行 GETMESSAGE hook（WM_QUEUESYNC 另有 CBT hook），回呼不能在本地啟動。
-                    // 在改動佇列與輸入狀態前交回完整路徑重做；沒有符合的訊息時 Windows 不呼叫這些 hook，照常本地完成（見 run_plain_local）。
-                    if(local_plain_service_ && std::any_of(gui_.hooks.begin(),gui_.hooks.end(),[](const auto& item){return item.second.type==3 || item.second.type==5;}))
-                        throw LocalServiceRefused{};
+                    // 協調者本地的 Peek／GetMessage：這條執行緒的鍵盤、滑鼠掛勾與 WM_QUEUESYNC 的 CBT hook 要反覆進出回呼，在改動佇列與
+                    // 輸入狀態前交回完整路徑重做。GETMESSAGE hook 在取出後只呼叫一次，確認目標與堆疊可用後直接在本地啟動。
+                    // 裝在其他執行緒的掛勾不會執行；沒有符合的訊息時 Windows 不呼叫這些 hook，照常本地完成（見 run_plain_local）。
+                    if(local_plain_service_ && !gui_.hooks.empty()){
+                        const auto input=found->hook_stage==3?0:gui_input_hook_type(*found,false);
+                        if((input && gui_hook_installed(input)) || (remove && found->message==0x23 && gui_hook_installed(5)))throw LocalServiceRefused{};
+                        if(const auto retrieved=gui_hook_procedure(3);retrieved && !local_callback_ready(state,memory,retrieved))throw LocalServiceRefused{};
+                    }
+                    // 鍵盤與滑鼠掛勾先於取出：非零結果丟棄這筆輸入；通過後重新執行本 API 才交給呼叫端。
+                    if(!gui_.hooks.empty() && found->hook_stage!=3)
+                        if(const auto type=gui_input_hook_type(*found,false);type && start_gui_input_hook(state,memory,*found,type,remove))return std::nullopt;
+                    found->hook_stage=0;foreground_idle_notified_.erase(threads_.current);
                     if(remove){
                         consume_gui_input(*found);consume_shell_message(*found);
                     }
@@ -1171,6 +1210,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                     result = peek || found->message != 18 ? 1 : 0;
                     const bool queuesync=found->message==0x23 && remove;
                     if (remove) gui_.queue.erase(found);
+                    local_callback_start_=local_callback_frames_; // 已在移出佇列前確認可啟動。
                     if(start_gui_hooks(state,memory,3,0,remove?1U:0U,arg(0),Continuation::GuiRetrievedMessage,result|(queuesync?2U:0U),wide))return std::nullopt;
                     if(queuesync && start_gui_hooks(state,memory,5,2,0,0,Continuation::Return,result))return std::nullopt;
                     break;
@@ -1180,6 +1220,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                 if (peek) {gui_peek_idle_until_=detail::monotonic_ticks()+10000;break;}
                 // 協調者本地的 GetMessage 不能阻塞：尚未取走任何訊息，交回完整路徑登記 GUI 等待。
                 if(local_plain_service_)throw LocalServiceRefused{};
+                // 前景執行緒即將閒置；掛勾返回後重新執行本 API，沒有新訊息才真正等待。
+                if(!gui_.hooks.empty() && gui_hook_installed(11) && !foreground_idle_notified_.contains(threads_.current)){
+                    const auto active=gui_.windows.find(gui_.active);
+                    if(active!=gui_.windows.end() && active->second.thread==threads_.current){
+                        foreground_idle_notified_.insert(threads_.current);
+                        if(start_gui_hooks(state,memory,11,0,0,0,Continuation::GuiInputHook))return std::nullopt;
+                    }
+                }
                 ThreadWait wait;wait.gui_window=arg(1);wait.gui_min=dword(2);wait.gui_max=dword(3);
                 wait_gui_input(state,memory,std::move(wait));return std::nullopt;
             }
@@ -1191,6 +1239,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
         else if(gui_.queue.size()>=9998)fail(1816);else result=translate_gui_key(msg,flags)?1:0;
     } else if (symbol.starts_with("DispatchMessage")) {
         auto msg = gui_read_message(memory, arg(0));
+        if(local_plain_service_){
+            if(!local_dispatch_ready(state,memory,msg,wide))throw LocalServiceRefused{};
+            local_callback_start_=true;
+        }
         trace_gui_input(trace_services_,"dispatch",msg,threads_.current,runtime_.clock_ticks);
         // VK_PACKET 的 MSG 高字承載 UTF-16；傳給 WNDPROC 時恢復正常按鍵旗標。
         if(msg.wparam==0xe7 && (msg.message==0x100 || msg.message==0x101 || msg.message==0x104 || msg.message==0x105))msg.lparam=(msg.lparam&65535U)|((msg.message==0x104 || msg.message==0x105)?0x20000000U:0)|((msg.message==0x101 || msg.message==0x105)?0xc0000000U:0);
@@ -1200,7 +1252,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
             GuestCallback callback{msg.lparam,{msg.window,0x113,msg.wparam,static_cast<std::uint32_t>(runtime_.clock_ticks/10000)}};
             callback.user_mode_callback=true;start_callbacks(state,memory,{std::move(callback)},Continuation::Return,0);return std::nullopt;
         }
-        if (gui_.windows.contains(msg.window)) { dispatch(msg); return std::nullopt; }
+        if (gui_.windows.contains(msg.window)) { const UnhookedMessage posted(*this,msg.message);dispatch(msg); return std::nullopt; }
         if(msg.window)fail(1400);
     } else if(symbol.starts_with("PostThreadMessage")) {
         const auto id=thread_from_identifier(dword(0));const auto thread=threads_.items.find(id);
@@ -1315,7 +1367,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                     window.show_command=next;window.visible=command!=0;
                     window.style=(window.style&~0x31000000U)|(window.visible?0x10000000U:0U)|(next==2?0x20000000U:next==3?0x01000000U:0U);
                     present_gui(handle);if(native_gui_)show_native_window(handle,window.visible,command!=4 && command!=7 && command!=8);
-                    if(window.visible && next!=2)invalidate_window(handle);
+                    if(window.visible && next!=2)invalidate_window(handle,next!=previous || result==0);
                     // 第一次顯示時 WM_SIZE／WM_MOVE 由 ShowWindow 直接送出，WINDOWPOS 不再重複帶大小與位置。
                     const bool initial_size=window.visible && window.initial_size_pending;window.initial_size_pending=false;
                     const bool shown=(result!=0)!=window.visible;
@@ -1431,7 +1483,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                 if(dc.window_frame){if(icm_profiles_)icm_profiles_->release_dc(dc_base+handle);dc=GuiDc{};gui_.dc_objects[dc_base+handle]=0xb011;}
                 dc.application_clip.reset();dc.meta_clip.reset();dc.paint_clip=region;gui_refresh_dc_clip(dc);
                 std::erase_if(gui_.queue,[&](const auto& msg){return msg.window==handle && msg.message==15;});result=dc_base+handle;
-                if(erase && window.procedure){start_callbacks(state,memory,{{window.procedure,{handle,0x14,result,0}}},Continuation::GuiBeginPaint,arg(1));return std::nullopt;}
+                if(erase && window.procedure){window.erasing=true;start_callbacks(state,memory,{{window.procedure,{handle,0x14,result,0}}},Continuation::GuiBeginPaint,arg(1));return std::nullopt;}
             } else if (symbol == "EndPaint") {
                 detail::trace_gui_lifecycle(symbol,gui_,process_id(),threads_.current,handle);
                 memory.check(GuestAddress{arg(1)}, x86_?64:72, Access::Read);

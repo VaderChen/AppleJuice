@@ -186,10 +186,10 @@ if(name=="SetIpTTL" || name=="SetIpStatistics" || name=="SetIpStatisticsEx"){
             auto wanted=read_utf16(memory,GuestAddress{arg(0)},512);for(auto& c:wanted)if(c>=u'a' && c<=u'z')c=static_cast<char16_t>(c-32);
             if(wanted.starts_with(u"\\DEVICE\\TCPIP_"))wanted.erase(0,14);
             const auto c=config();if(!c)return finish(232);
-            // 名稱可為介面 GUID 或 GetAdaptersInfo 回報的 AdapterName（宿主介面名稱），皆不分大小寫。
+            // 名稱是 AdapterName（介面 GUID）；也接受宿主介面名稱。皆不分大小寫。
             for(const auto& item:c->interfaces){
                 auto adapter=utf8_to_utf16_lossy(item.name);for(auto& ch:adapter)if(ch>=u'a' && ch<=u'z')ch=static_cast<char16_t>(ch-32);
-                if(guid_text(interface_guid(item))==wanted || adapter==wanted){memory.store(GuestAddress{arg(1)},32,item.index);return finish(0);}
+                if(utf8_to_utf16_lossy(network_adapter_name(item.name))==wanted || adapter==wanted){memory.store(GuestAddress{arg(1)},32,item.index);return finish(0);}
             }
             return finish(87);
         }

@@ -60,6 +60,8 @@ void WindowsServices::await_registry_io(GuestState& state,GuestMemory& memory,co
             threads_.context_saved?1U:0U,static_cast<unsigned long long>(state.rip.value),runtime_.callbacks.size());
     };
     trace("enter");
+    // 協調者本地服務不能停駐等待 I/O：交易尚未改動狀態，還原後由完整路徑重做。
+    if(local_plain_service_)throw LocalServiceRefused{};
     if(registry_io_busy_)throw HostCallFault("登錄 I/O 不得在未完成的交易內重入");
     // 初始化、沒有客體排程器的獨立單元測試仍使用原本的同步契約。
     if(!has_nested_runner() || threads_.items.empty() || threads_.context_saved ||

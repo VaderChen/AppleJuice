@@ -17,6 +17,19 @@ inline std::string_view builtin_module_redirect(std::string_view name){
     return enabled?"xaudio2_9.dll":name;
 }
 
+// 應用程式自帶的升頻元件（FidelityFX、XeSS）：D3D12 升頻改由內建的硬體實作承接，不執行自帶版本的通用運算著色器。
+// 回傳承接的內建模組名稱，不攔截時為空。畫面生成專用的元件（framegeneration、libxess_fg）與 D3D11 版不在此列，匯出維持原樣。
+inline std::string_view builtin_upscaler_override(std::string_view name){
+    const bool fidelityfx=name=="amd_fidelityfx_loader_dx12.dll" || name=="amd_fidelityfx_upscaler_dx12.dll" || name=="amd_fidelityfx_dx12.dll";
+    if(!fidelityfx && name!="libxess.dll")return {};
+    // X64ARM_BUILTIN_UPSCALER=0 沿用自帶版本，供對照。
+    static const bool enabled=[] {
+        const auto* value=std::getenv("X64ARM_BUILTIN_UPSCALER");
+        return !value || std::string_view(value)!="0";
+    }();
+    return !enabled?std::string_view{}:fidelityfx?"amd_fidelityfx_loader_dx12.dll":"libxess.dll";
+}
+
 // D3DX9 的版本 DLL 共用已實作的匯出 ABI；不載入系統目錄的可再散布二進位。
 // 只辨識正式的兩位數 SDK 版本，其他名稱仍交既有載入規則。
 constexpr std::string_view builtin_provider_family(std::string_view name){

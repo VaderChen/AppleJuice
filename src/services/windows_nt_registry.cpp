@@ -33,8 +33,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_nt_registry(GuestState& sta
            runtime_.process_thread_handles.erase(arg(0))){
             runtime_.thread_handle_access.erase(arg(0));runtime_.handle_flags.erase(arg(0));return finish(0);
         }
-        // 登錄 handle 的關閉會處理變更通知（設定事件）：協調者本地完成時交回完整路徑。
-        if(local_plain_service_ && registry.handles.contains(arg(0)))throw LocalServiceRefused{};
+        // 登錄 handle 的關閉會處理變更通知（設定事件）、應用程式 hive 與交易：有任何一項時協調者本地完成交回完整路徑。
+        if(local_plain_service_ && registry.handles.contains(arg(0)) &&
+           (!registry_notifications_.empty() || !app_hives_.empty() || transactions_ || printer_form_notifications_waiting()))throw LocalServiceRefused{};
         if(registry.handles.erase(arg(0))){close_registry_ktm(arg(0));runtime_.handle_flags.erase(arg(0));if(!app_hives_.empty())release_app_hives();poll_registry_notifications(false,{},0,&memory);return finish(0);}
         // 其他 handle 直接以共用的同步關閉完成（與 CloseHandle 同一份，不再經 internal-nt-file 的客體回呼，也不改呼叫者的 LastError）；
         // 只有核心裝置 handle 仍經回呼關閉。協調者本地模式只收 local_close_eligible 的種類，其他交回完整路徑。

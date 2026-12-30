@@ -24,6 +24,48 @@
             if(std::getenv("X64ARM_TRACE_GRAPHICS_COMMANDS"))std::fprintf(stderr,"[d3d11_commands] execute context=%llx type=%u list=%llx commands=%zu restore=%u\n",static_cast<unsigned long long>(context->root),context->context_type,static_cast<unsigned long long>(list->root),list->commands.size(),u32(2));
             for(const auto& command:list->commands)submit(context,command);
             if(!u32(2))clear_bindings(context);
+        }else if(!graphics_handled && symbol=="CreateDeviceContextState"){
+            // 整組管線狀態的容器，初值與新建立的裝置內容相同。引擎只有一種繪圖介面，EmulatedInterface 僅核對是否合法。
+            graphics_handled=true;auto device=typed(arg(0),Kind::Device);if(arg(6))memory.check(GuestAddress{arg(6)},4,Access::Write);
+            if(arg(7)){output(7);write_pointer(arg(7),0);}
+            const auto guid=read_guid(memory,arg(5));const auto count=u32(3);
+            const bool interface_valid=guid==IID_ID3D11Device || guid==IID_ID3D11Device1 || guid==d3d10_guid::IID_ID3D10Device || guid==d3d10_guid::IID_ID3D10Device1;
+            std::uint32_t chosen=0;
+            // 選清單中第一個引擎支援的等級（D3D11 最高 11_0），與裝置建立時的等級無關。
+            if(arg(2) && count && count<=16)for(unsigned i=0;i<count && !chosen;++i){
+                const auto level=static_cast<std::uint32_t>(memory.load(GuestAddress{arg(2)+i*4},32));
+                for(const auto known:{0x9100U,0x9200U,0x9300U,0xa000U,0xa100U,0xb000U,0xb100U})if(level==known && level<=0xb000U)chosen=level;
+            }
+            if(u32(1)>1 || (!(u32(1)&1) && (device->creation_flags&1)) || u32(4)!=7 || !interface_valid || !chosen){if(arg(6))memory.store(GuestAddress{arg(6)},32,0);result=invalid;}
+            else{
+                if(arg(6))memory.store(GuestAddress{arg(6)},32,chosen);
+                if(!arg(7))result=1;
+                else{auto value=create(Kind::ContextState,device->root);value->feature_level=chosen;write_pointer(arg(7),value->root);}
+            }
+        }else if(!graphics_handled && symbol=="SwapDeviceContextState"){
+            graphics_handled=true;auto context=typed(arg(0),Kind::Context);
+            if(arg(2)){output(2);write_pointer(arg(2),0);}
+            if(context->context_type)bridge.last_error="SwapDeviceContextState 不可用於延遲內容";
+            else if(arg(1)){
+                auto next=typed(arg(1),Kind::ContextState);require(next->device==context->device);
+                if(!context->active_state)context->active_state=create(Kind::ContextState,context->device)->root;
+                const auto previous=context->active_state;
+                if(previous!=next->root){
+                    auto saved=typed(previous,Kind::ContextState);hold(next->root);
+                    // 使用中的狀態就在內容本身：先移到原本的狀態物件，再取出新的。繫結持有的參照跟著移動，不必逐項增減。
+                    const auto exchange=[&](Identity& target){
+                        std::swap(context->bindings,target.bindings);std::swap(context->viewports,target.viewports);std::swap(context->scissors,target.scissors);
+                        std::swap(context->blend_factor,target.blend_factor);std::swap(context->topology,target.topology);std::swap(context->index_format,target.index_format);
+                        std::swap(context->index_offset,target.index_offset);std::swap(context->sample_mask,target.sample_mask);std::swap(context->stencil_reference,target.stencil_reference);
+                        std::swap(context->predicate_value,target.predicate_value);auto& a=*context->pipeline;auto& b=*target.pipeline;
+                        std::swap(a.strides,b.strides);std::swap(a.offsets,b.offsets);std::swap(a.stream_offsets,b.stream_offsets);std::swap(a.constant_first,b.constant_first);
+                        std::swap(a.constant_count,b.constant_count);std::swap(a.linkage_constants,b.linkage_constants);std::swap(a.linkage_keys,b.linkage_keys);
+                    };
+                    exchange(*saved);exchange(*next);context->fixed_bindings.reset();context->active_state=next->root;
+                    // 內容原本持有的參照轉給呼叫端；不取回時釋放。
+                    if(arg(2))write_pointer(arg(2),previous);else release(previous);
+                }else if(arg(2)){hold(previous);write_pointer(arg(2),previous);}
+            }
         }else if(!graphics_handled && (symbol=="GetContextType" || symbol=="GetContextFlags")){
             graphics_handled=true;const auto value=object(arg(0));require(value.kind==Kind::Context || (symbol=="GetContextFlags" && value.kind==Kind::CommandList));result=symbol=="GetContextType"?value.identity->context_type:0;
         }else if(!graphics_handled && (symbol=="Map" || symbol=="Unmap") && typed(arg(0),Kind::Context)->context_type){

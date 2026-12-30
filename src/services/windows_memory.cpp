@@ -415,6 +415,7 @@ std::uint32_t WindowsServices::local_memory_operation(GuestMemory& memory,std::u
                     memory.release_virtual_range(GuestAddress{begin},end-begin);regions.erase(found);
                     // 呼叫者可釋放其他執行緒的堆疊；後續 thread teardown 不得再釋放重用此位址的新配置。
                     for(auto& [id,thread]:threads_.items){(void)id;if(thread.owns_stack && thread.stack_base==begin && thread.stack_size==end-begin)thread.owns_stack=false;}
+                    for(auto& [id,fiber]:threads_.fibers){(void)id;if(fiber.owns_thread_stack && fiber.stack_base==begin && fiber.stack_size==end-begin)fiber.owns_thread_stack=false;}
                 }values[0]=begin;values[1]=end-begin;result=1;
             }
         }
@@ -604,6 +605,14 @@ std::uint32_t WindowsServices::process_working_set_ex(GuestMemory& memory,std::u
         for(std::uint64_t i=0;i<count;++i)memory.store(GuestAddress{buffer+i*stride+unit},bits,flags[static_cast<std::size_t>(i)]);
         return 0;
     }catch(const MemoryFault&){return 998;}catch(const std::bad_alloc&){return 8;}
+}
+// 目前登錄資料（路徑、值名稱與資料）的位元組數；GetSystemRegistryQuota 與 SystemRegistryQuotaInformation 共用。
+std::uint64_t WindowsServices::registry_quota_used(){
+    std::uint64_t bytes=0;
+    const auto measure=[&]{for(const auto& [path,values]:runtime_.registry.keys){bytes+=path.size()*2;for(const auto& [name,entry]:values)bytes+=name.size()*2+entry.bytes.size();}};
+    if(registry_file_.empty() || !runtime_.network.external_io)measure();
+    else {RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(!transaction.error)measure();}
+    return bytes;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_process_memory(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall call(state,memory,service);const auto saved_error=last_error_;const bool native=service.family=="ntdll.dll";
@@ -1035,13 +1044,10 @@ std::optional<std::uint32_t> WindowsServices::invoke_memory(GuestState& state,Gu
         call.return_to(state,result);return std::nullopt;
     }
     if(service.symbol=="GetSystemRegistryQuota"){
-        // 登錄配額已不強制：允許量回報為 DWORD 上限，使用量為目前登錄資料（路徑、值名稱與資料）的位元組數。
+        // 登錄配額已不強制：允許量回報為 DWORD 上限。
         std::uint64_t result=0;
         try{
-            std::uint64_t bytes=0;
-            const auto measure=[&]{for(const auto& [path,values]:runtime_.registry.keys){bytes+=path.size()*2;for(const auto& [name,entry]:values)bytes+=name.size()*2+entry.bytes.size();}};
-            if(registry_file_.empty() || !runtime_.network.external_io)measure();
-            else {RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(!transaction.error)measure();}
+            const auto bytes=registry_quota_used();
             if(call(0)){memory.check(GuestAddress{call(0)},4,Access::Write);memory.store(GuestAddress{call(0)},32,UINT32_MAX);}
             if(call(1)){memory.check(GuestAddress{call(1)},4,Access::Write);memory.store(GuestAddress{call(1)},32,std::min<std::uint64_t>(bytes,UINT32_MAX));}
             result=1;

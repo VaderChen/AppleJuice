@@ -495,7 +495,12 @@ void MetalGl::graphics_capture(const GraphicsDraw& draw){
     for(const auto& element:draw.layout)state<<"input "<<element.semantic<<element.index<<" format="<<element.format<<" slot="<<element.slot<<" offset="<<element.offset<<" classification="<<element.classification<<" step="<<element.step<<'\n';
     for(unsigned s=0;s<draw.stages.size();++s){const auto& stage=draw.stages[s];if(!stage.shader)continue;const auto tag="stage-"+std::to_string(s);const auto& shader=dynamic_cast<MetalShader&>(*stage.shader);std::ofstream code(prefix.string()+"-"+tag+".metal");code<<shader.text();
         for(const auto& binding:shader.bindings)state<<tag<<" binding type="<<binding.type<<" slot="<<binding.slot<<" native="<<binding.native_slot<<'\n';
-        for(unsigned i=0;i<stage.constants.size();++i)resource(tag+"-constant-"+std::to_string(i),GraphicsView{stage.constants[i]});
+        // 常數只寫出著色器看得到的範圍（起點位移起、最多 64 KiB）：D3D12 的常數檢視通常指向整塊上傳堆的中段。
+        for(unsigned i=0;i<stage.constants.size();++i)if(stage.constants[i]){
+            const auto name=tag+"-constant-"+std::to_string(i);const std::size_t begin=stage.constant_offsets[i];state<<name<<" offset="<<begin<<" width="<<stage.constants[i]->desc.width<<'\n';
+            try{const auto data=graphics_read(GraphicsView{stage.constants[i]});if(begin<data.size())bytes(name+".bin",std::span(data).subspan(begin,std::min<std::size_t>(65536,data.size()-begin)));}
+            catch(const std::exception& error){state<<name<<" read_error="<<error.what()<<'\n';}
+        }
         for(unsigned i=0;i<stage.resources.size();++i)resource(tag+"-resource-"+std::to_string(i),stage.resources[i]);
         for(unsigned i=0;i<stage.unordered.size();++i)resource(tag+"-unordered-"+std::to_string(i),stage.unordered[i]);
     }

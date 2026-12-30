@@ -4,7 +4,8 @@
    沿用 Winsock 位址轉換；Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation
    沿用虛擬 SMBIOS（GetSystemFirmwareTable）與電腦名稱；密碼雜湊與 CryptographicBuffer 見 guest_winrt_system_crypto.inc，
    系統設定類、Package 與 ThreadPool 見 guest_winrt_system_settings.inc，語音合成見 guest_winrt_speech.inc，
-   DispatcherQueue（含 coremessaging.dll 的 CreateDispatcherQueueController）見 guest_winrt_dispatcher_queue.inc。ABI 依 Windows SDK 的 WinRT 介面。 */
+   DispatcherQueue（含 coremessaging.dll 的 CreateDispatcherQueueController）見 guest_winrt_dispatcher_queue.inc，
+   d3d11.dll 的 WinRT 裝置／表面包裝見 guest_winrt_direct3d.inc。ABI 依 Windows SDK 的 WinRT 介面。 */
 #include "guest_winrt_system.h"
 #include "guest_winrt_ftm.h"
 
@@ -1649,6 +1650,7 @@ static const Binding eas_factory_bindings[] = {{&iid_activation, &eas_factory_vt
 #include "guest_winrt_system_settings.inc"
 #include "guest_winrt_speech.inc"
 #include "guest_winrt_dispatcher_queue.inc"
+#include "guest_winrt_direct3d.inc"
 
 /* ---- 匯出 ---- */
 typedef struct {
