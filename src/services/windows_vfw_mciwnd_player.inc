@@ -339,9 +339,16 @@
                         const auto which=message<=wnd_source_put?0x20000U:0x40000U;
                         clean();
                         std::array<std::uint8_t,16> rect{};
-                        if(put){m.read(GuestAddress{lp},rect);m.write(GuestAddress{block+unit},rect);}
+                        // MCIWnd 訊息使用一般 RECT；MCI_PUT／MCI_WHERE 的後兩個值是寬與高。
+                        const auto convert=[&](std::int64_t sign){
+                            for(const unsigned at:{0U,4U}){
+                                const auto origin=static_cast<std::int32_t>(query(unit+at)),extent=static_cast<std::int32_t>(query(unit+at+8));
+                                field(unit+at+8,32,static_cast<std::uint32_t>(std::int64_t{extent}+sign*origin));
+                            }
+                        };
+                        if(put){m.read(GuestAddress{lp},rect);m.write(GuestAddress{block+unit},rect);convert(-1);}
                         const auto code=co_await send(put?mci::video_put:mci::video_where,which|(put?0x10000U:0U));
-                        if(!code && !put){m.read(GuestAddress{block+unit},rect);m.write(GuestAddress{lp},rect);}
+                        if(!code && !put){convert(1);m.read(GuestAddress{block+unit},rect);m.write(GuestAddress{lp},rect);}
                         if(!code && put)(void)co_await paint();
                         co_return finish(co_await error(code));
                     }

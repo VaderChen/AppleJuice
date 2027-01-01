@@ -34,7 +34,9 @@
 #include <vulkan/vulkan_metal.h>
 #include "autorelease_scope.hpp"
 #include "vulkan_compact_objects.hpp"
+#include "vulkan_descriptor_ring.hpp"
 #endif
+namespace x64arm::detail {std::shared_ptr<void> host_anonymous_pages(std::size_t size);} // windows_mapping.cpp
 
 namespace x64arm {
 // 內建 vulkan-1.dll：客體呼叫轉給宿主 Vulkan loader（MoltenVK）。
@@ -147,6 +149,8 @@ struct VulkanState {
     std::unordered_map<VkPhysicalDevice,VkInstance> physical_instances;
     std::unordered_map<VkSurfaceKHR,Surface> surfaces;
     std::unordered_map<VkSwapchainKHR,Swapchain> swapchains;
+    // 描述元更新的客體錄製佇列；ring_sync 依命令索引標記執行前要先套用全部佇列者。
+    vulkan_detail::DescriptorRings rings;std::vector<std::uint8_t> ring_sync;std::atomic<std::uint32_t> ring_misses{};
 };
 namespace vulkan_detail {
 constexpr std::size_t host_page=16384,max_copy=std::size_t{256}<<20;
@@ -715,6 +719,9 @@ std::optional<std::uint32_t> custom_vkCreateDevice(VulkanCall& c) {
     if(result==VK_SUCCESS){
         vulkan.devices[reinterpret_cast<std::uintptr_t>(device)]={physical,listed(names,std::string_view{VK_KHR_DISPLAY_SWAPCHAIN_EXTENSION_NAME})};
         c.store_handle(c.arg(3),device);
+        // 分頁必須活得比客體映射久：驅動沒有這個命令時連映射都不建立。
+        if(!c.small() && vulkan.fn.vkUpdateDescriptorSets && DescriptorRings::enabled() && !vulkan.rings.ready())if(const auto pages=detail::host_anonymous_pages(DescriptorRings::bytes))
+            vulkan.rings.attach(pages,c.host().map(pages.get(),DescriptorRings::bytes),vulkan.fn.vkUpdateDescriptorSets);
     }
     return failure(c,result);
 }
@@ -727,6 +734,7 @@ void release_mapping(VulkanCall& c,std::uint64_t memory) {
 }
 std::optional<std::uint32_t> custom_vkDestroyDevice(VulkanCall& c) {
     auto& vulkan=c.vulkan();const auto device=reinterpret_cast<std::uintptr_t>(c.handle<VkDevice>(0));if(!device)return c.done(0);
+    vulkan.rings.reset();
     std::vector<std::uint64_t> memories;for(const auto& [memory,entry]:vulkan.mapped)if(entry.device==device)memories.push_back(memory);
     for(const auto memory:memories){release_mapping(c,memory);vulkan.allocations.erase(memory);}
     vulkan.fn.vkDestroyDevice(c.handle<VkDevice>(0),nullptr);
@@ -1054,9 +1062,9 @@ bool WindowsServices::vulkan_worker_ready() const noexcept {
 #endif
 }
 // vkUpdateDescriptorSets 的直通實作（x64，見 invoke_vulkan 與 worker 服務入口）：全部寫入都能借用受檢連續範圍時呼叫宿主並回 true。
-bool WindowsServices::vulkan_fast_descriptor_update(GuestMemory& memory,std::uint64_t device,std::uint32_t count,std::uint64_t pointer_writes) {
+bool WindowsServices::vulkan_fast_descriptor_update(GuestMemory& memory,std::uint64_t device,std::uint32_t count,std::uint64_t pointer_writes,std::uint64_t ring) {
 #if !defined(__APPLE__)
-    (void)memory;(void)device;(void)count;(void)pointer_writes;return false;
+    (void)memory;(void)device;(void)count;(void)pointer_writes;(void)ring;return false;
 #else
     using namespace vulkan_detail;
     if(!vulkan_ || !vulkan_->instance_loaded || !pointer_writes || !count || count>8)return false;
@@ -1097,17 +1105,53 @@ bool WindowsServices::vulkan_fast_descriptor_update(GuestMemory& memory,std::uin
             default:return false;
         }
     }
-    vulkan_->fn.vkUpdateDescriptorSets(reinterpret_cast<VkDevice>(static_cast<std::uintptr_t>(device)),count,writes.data(),0,nullptr);
+    const auto target=reinterpret_cast<VkDevice>(static_cast<std::uintptr_t>(device));
+    if(auto& rings=vulkan_->rings;rings.active()){
+        // 客體常式交回來的（換描述元集、佇列已滿）接著錄製；沒有佇列的執行緒直接更新，先套用這些描述元集較早的紀錄以維持次序。
+        const auto index=rings.index(ring);
+        if(index>=0 && !DescriptorRings::recording())rings.suspend(static_cast<unsigned>(index));
+        else if(index>=0 && std::all_of(writes.begin(),writes.begin()+count,DescriptorRings::recordable)){
+            rings.record(static_cast<unsigned>(index),target,std::span(writes).first(count));return true;
+        }
+        std::array<VkDescriptorSet,8> sets;for(std::uint32_t i=0;i<count;++i)sets[i]=writes[i].dstSet;
+        rings.flush(std::span(sets).first(count));
+    }
+    vulkan_->fn.vkUpdateDescriptorSets(target,count,writes.data(),0,nullptr);
     return true;
+#endif
+}
+// 目前執行緒的描述元錄製佇列：客體常式把位址放在 R10；第一次由這裡配置並寫進它的 TEB。沒有可用佇列時回 0。
+std::uint64_t WindowsServices::vulkan_descriptor_ring(GuestState& state,GuestMemory& memory) {
+#if !defined(__APPLE__)
+    (void)state;(void)memory;return 0;
+#else
+    auto& rings=vulkan_->rings;
+    if(!rings.ready() || !state.gs_base)return 0;
+    if(rings.index(state.reg(Gpr::R10))>=0)return state.reg(Gpr::R10);
+    const auto cell=[](std::uint64_t teb){return GuestAddress{teb+X64ARM_VULKAN_RING_X64_OFFSET};};
+    if(const auto known=memory.load(cell(state.gs_base),64);rings.index(known)>=0)return known;
+    const auto assigned=rings.assign(state.gs_base,[&](std::uint64_t teb,std::uint64_t address){
+        return memory.mapped(cell(teb)) && memory.load(cell(teb),64)==address;});
+    if(assigned<0)return 0;
+    const auto address=rings.address(static_cast<unsigned>(assigned));
+    memory.store(cell(state.gs_base),64,address);return address;
+#endif
+}
+// 純量入口沒有完整客體狀態，不能配置佇列：還沒有佇列的執行緒每 64 次有一次改走一般入口取得；很少更新的執行緒不占用佇列。
+bool WindowsServices::vulkan_ring_wanted(std::uint64_t ring) noexcept {
+#if !defined(__APPLE__)
+    (void)ring;return false;
+#else
+    return vulkan_->rings.ready() && vulkan_->rings.index(ring)<0 && (vulkan_->ring_misses.fetch_add(1,std::memory_order_relaxed)&63)==63;
 #endif
 }
 // 繪製命令的直通實作（x64，由 worker 服務入口以 stub 位址辨識後呼叫）：綁定管線／頂點與索引緩衝／描述元集、Draw 一族與模板狀態
 // 每幀各數千到上萬次（Detroit: Become Human 合計每秒約 30 萬次），參數只有 handle、純量與 handle／位移陣列，客體與宿主版面相同；
 // 直接取暫存器與堆疊引數呼叫宿主，不建立轉換物件（通用路徑每次要組 std::function 與查命令表，約 160～490 ns）。
 // kind 與 worker 入口的表一致；陣列跨頁、數量超出上限、管線尚未建立完成等情況回 false 交回通用路徑。
-bool WindowsServices::vulkan_fast_command(GuestMemory& memory,std::uint64_t rcx,std::uint64_t rdx,std::uint64_t r8,std::uint64_t r9,unsigned kind,const std::uint8_t* stack,std::size_t stack_size) {
+bool WindowsServices::vulkan_fast_command(GuestMemory& memory,std::uint64_t rcx,std::uint64_t rdx,std::uint64_t r8,std::uint64_t r9,unsigned kind,const std::uint8_t* stack,std::size_t stack_size,std::uint64_t ring) {
 #if !defined(__APPLE__)
-    (void)memory;(void)rcx;(void)rdx;(void)r8;(void)r9;(void)kind;(void)stack;(void)stack_size;return false;
+    (void)memory;(void)rcx;(void)rdx;(void)r8;(void)r9;(void)kind;(void)stack;(void)stack_size;(void)ring;return false;
 #else
     using namespace vulkan_detail;
     if(!vulkan_ || !vulkan_->instance_loaded)return false;
@@ -1115,7 +1159,7 @@ bool WindowsServices::vulkan_fast_command(GuestMemory& memory,std::uint64_t rcx,
     // vkUpdateDescriptorSets（kind 11，第一個引數是裝置）：沿用直通實作與其資格。
     if(kind==11){
         const auto count=static_cast<std::uint32_t>(rdx);
-        return count && count<=8 && !static_cast<std::uint32_t>(r9) && r8 && vulkan_fast_descriptor_update(memory,rcx,count,r8);
+        return count && count<=8 && !static_cast<std::uint32_t>(r9) && r8 && vulkan_fast_descriptor_update(memory,rcx,count,r8,ring);
     }
     const auto command=reinterpret_cast<VkCommandBuffer>(static_cast<std::uintptr_t>(rcx));
     if(!command)return false;
@@ -1175,6 +1219,7 @@ bool WindowsServices::vulkan_fast_command(GuestMemory& memory,std::uint64_t rcx,
             const auto* sets=static_cast<const VkDescriptorSet*>(array(sets_at,std::size_t{count}*8));
             const auto* dynamic=dynamic_count?static_cast<const std::uint32_t*>(array(dynamic_at,std::size_t{dynamic_count}*4)):nullptr;
             if(!sets || (dynamic_count && !dynamic))return false;
+            if(vulkan_->rings.active())vulkan_->rings.flush({sets,count});
             fn.vkCmdBindDescriptorSets(command,static_cast<VkPipelineBindPoint>(static_cast<std::uint32_t>(rdx)),handle.operator()<VkPipelineLayout>(r8),
                                        static_cast<std::uint32_t>(r9),count,sets,dynamic_count,dynamic);return true;
         }
@@ -1194,7 +1239,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
     using namespace vulkan_detail;
     if(!vulkan_){
         vulkan_=std::make_shared<VulkanState>();
-        for(const auto& entry:vulkan_command_names)vulkan_->commands.emplace(entry.name,entry.index);
+        for(const auto& entry:vulkan_command_names){
+            vulkan_->commands.emplace(entry.name,entry.index);
+            if(vulkan_->ring_sync.size()<=entry.index)vulkan_->ring_sync.resize(entry.index+1);
+            if(!DescriptorRings::deferrable(entry.name))vulkan_->ring_sync[entry.index]=1; // 別名共用索引時取較嚴格者
+        }
         for(int i=0;i<static_cast<int>(std::size(vulkan_structs));++i){
             vulkan_->by_name.emplace(vulkan_structs[i].name,i);
             if(vulkan_structs[i].stype!=VK_STRUCTURE_TYPE_MAX_ENUM)vulkan_->by_stype.emplace(static_cast<std::uint32_t>(vulkan_structs[i].stype),i);
@@ -1224,11 +1273,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_vulkan(GuestState& state,Gu
     if(!x86_ && vulkan.instance_loaded && service.symbol=="vkUpdateDescriptorSets"){
         static const bool fast=[]{const char* value=std::getenv("X64ARM_VULKAN_FAST_DESCRIPTOR_UPDATE");return (!value || std::string_view(value)!="0") && !std::getenv("X64ARM_TRACE_VULKAN");}();
         const auto count=static_cast<std::uint32_t>(arg(1));
+        const auto ring=vulkan_descriptor_ring(state,memory);
         if(fast && count && count<=8 && !static_cast<std::uint32_t>(arg(3)) && arg(2) &&
-           vulkan_fast_descriptor_update(memory,arg(0),count,arg(2))){arg.return_to(state,0);return std::optional<std::uint32_t>{};}
+           vulkan_fast_descriptor_update(memory,arg(0),count,arg(2),ring)){arg.return_to(state,0);return std::optional<std::uint32_t>{};}
     }
     const auto command=vulkan.commands.find(service.symbol);
     if(command==vulkan.commands.end()){arg.return_to(state,static_cast<std::uint32_t>(VK_ERROR_FEATURE_NOT_PRESENT));return std::optional<std::uint32_t>{};}
+    if(vulkan.rings.active() && vulkan.ring_sync[command->second])vulkan.rings.flush_all();
     VulkanCall::Host host;
     host.resolve=[this](std::string_view name){return resolve("vulkan-1.dll",name).value;};
     host.window=[this](std::uint64_t handle){

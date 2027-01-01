@@ -1777,6 +1777,8 @@ public:
     virtual std::optional<GuiDisplayMode> current_display_mode(){return {};}
     // 模式變更限定目前程序；離開全螢幕、銷毀視窗或 backend 時恢復原模式。
     virtual bool display_fullscreen(std::uint64_t,bool,const std::optional<GuiDisplayMode>& = {}){return false;}
+    // 本程序以 ChangeDisplaySettings 選定的桌面大小。小於實際桌面時不切換實體顯示器，由後端把視窗依比例放大；等於實際桌面即恢復原狀。
+    virtual void desktop_size(std::uint32_t,std::uint32_t) {}
     virtual std::optional<shell::Dock> shell_dock(){return {};}
     virtual std::uint32_t shell_reveal(std::span<const std::shared_ptr<HostFile>>,std::uint32_t){return 50;}
     virtual std::vector<shell::Application> shell_applications(const std::shared_ptr<HostFile>&,std::string_view){return {};}

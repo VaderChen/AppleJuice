@@ -47,7 +47,7 @@
                 std::uint32_t context_type=0;
                 if(arg(1)){const auto desc=read_bytes(memory,arg(1),12);context_type=word(desc,8);if(context_type>4)throw std::invalid_argument("無效的查詢 ContextType");adapt(1,temporary(std::span(desc).first(8)));}
                 const auto output_address=original_arg(2);
-                finish_adapter=[&,context_type,output_address]{if(output_address)if(const auto created=memory.load(GuestAddress{output_address},pointer_bits))object(created).identity->query_context=context_type;};
+                finish_adapter=[&,context_type,output_address]{if(output_address)if(const auto created=memory.load(GuestAddress{output_address},pointer_bits))object(created).identity->query_fields->query_context=context_type;};
                 symbol="CreateQuery";
             }else if(symbol=="CheckMultisampleQualityLevels1"){
                 // 只有 TILED_RESOURCE 旗標；不支援 tiled resources，因此回 0 個品質等級。

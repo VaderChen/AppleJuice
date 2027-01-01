@@ -35,7 +35,7 @@ public:
         std::uint64_t parallel_coordinated_services{},parallel_coordinated_semantics{};
         std::uint64_t parallel_mapping_batches{},parallel_mapping_requests{};
         std::uint64_t parallel_rebindings{},parallel_rebound_contexts{},parallel_local_runs{};
-        std::uint64_t parallel_preemptions{},parallel_preempt_idle{},parallel_preempt_fallbacks{};
+        std::uint64_t parallel_preemptions{},parallel_preempt_idle{},parallel_preempt_fallbacks{},parallel_slot_redeliveries{};
         std::uint64_t parallel_blocked_swaps{};
         std::uint64_t parallel_parked{},parallel_unparked{},parallel_parked_timeouts{},parallel_parked_swaps{},parallel_service_rebounds{},parallel_parked_stale{},parallel_parked_resolves{},parallel_timeout_resolves{};
         // 信箱逾時但不全停：沒有 runnable 在等 slot（idle）、或沒有新喚醒且距上次全體重排未滿時間片（deferred）。

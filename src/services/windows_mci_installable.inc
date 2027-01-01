@@ -25,6 +25,8 @@
                 if(bridge.devices.contains(driver) || bridge.videos.contains(driver) ||
                    bridge.sequences.contains(driver) || bridge.compact_discs.contains(driver)){
                     complete_mci_transport(driver,4);
+                    if(const auto video=bridge.videos.find(driver);video!=bridge.videos.end())
+                        release_video_window(wave_callbacks_,resolve("user32.dll","PostMessageW").value,*video->second);
                     bridge.devices.erase(driver);
                     bridge.videos.erase(driver);
                     bridge.sequences.erase(driver);

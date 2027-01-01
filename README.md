@@ -49,11 +49,11 @@ Recorded on Apple M4 Pro with 64 GiB of unified memory and macOS 27.2.1 at 1920 
 
 <!-- compatibility:start -->
 
-**Tested games · 62** (2026-12-30) · Tools listed separately · 5
+**Tested games · 66** (2027-01-02) · Tools listed separately · 5
 
-- <img src="docs/images/support-levels/good.png" width="16" alt=""> Works well · 48
-- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> Works well (MetalFX) · 5
-- <img src="docs/images/support-levels/playable.png" width="16" alt=""> Playable · 3
+- <img src="docs/images/support-levels/good.png" width="16" alt=""> Works well · 54
+- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> Works well (MetalFX) · 4
+- <img src="docs/images/support-levels/playable.png" width="16" alt=""> Playable · 2
 - <img src="docs/images/support-levels/slow.png" width="16" alt=""> Slow · 3
 - <img src="docs/images/support-levels/menu.png" width="16" alt=""> Launches · 2
 - <img src="docs/images/support-levels/none.png" width="16" alt=""> Not working (WIP) · 1

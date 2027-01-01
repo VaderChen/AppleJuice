@@ -56,6 +56,14 @@ inline std::uint32_t d3d_format_support2(NativeGraphics& native,std::uint32_t f,
     if(f==42 || f==43)value|=0x3fU; // R32_UINT／SINT 的原子加、位元、比較交換、交換與極值
     return value;
 }
+// FORMAT_INFO 的平面數：深度＋模板格式（含只看其中一個平面的檢視格式）為 2，影片格式依其平面配置，其餘色彩格式為 1；
+// 沒有這個 DXGI 格式時回傳 0。這是格式本身的性質，與裝置能否使用該格式無關。
+constexpr unsigned dxgi_format_plane_count(std::uint32_t f) noexcept {
+    if((f>=19 && f<=22) || (f>=44 && f<=47))return 2;
+    if((f>=103 && f<=106) || f==110 || f==130)return 2; // NV12、P010、P016、420_OPAQUE、NV11、P208。
+    if(f==131 || f==132)return 3; // V208、V408。
+    return f<=115 || (f>=189 && f<=191)?1:0;
+}
 struct D3D12FormatSupport {std::uint32_t support1{},support2{};};
 // D3D12 沒有 MIP_AUTOGEN 與 CPU_LOCKABLE；另外回報轉型、多重取樣讀取、比較取樣與磚狀資源。不支援的格式兩組都是 0。
 inline D3D12FormatSupport d3d12_format_support(NativeGraphics& native,std::uint32_t f) {

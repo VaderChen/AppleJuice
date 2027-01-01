@@ -20,6 +20,9 @@ struct GeometryStreamModule {
     std::vector<Interface> interface;
     std::vector<uint32_t> words;
     uint32_t input_vertices{},max_vertices{},input_registers{},output_registers{};
+    // GS 讀取 SV_PrimitiveID 時，每個圖元的輸入在最後一個頂點之後多一個 32 位元字（input_primitive_words 的最後一字）。
+    bool primitive_id{};
+    uint32_t input_primitive_words()const{return input_vertices*input_registers*4+(primitive_id?1U:0U);}
     spv::ExecutionMode output_topology{};
     uint32_t output_vertex_words()const{return 1+4*output_registers;}
     uint32_t output_primitive_words()const{return 2+(max_vertices+1)*output_vertex_words();}
@@ -57,6 +60,7 @@ inline GeometryStreamModule spirv_geometry_stream(const std::vector<uint32_t>& s
     std::map<uint32_t,uint32_t> constants;
     struct Field {uint32_t id,type,scalar,width,reg,component;bool input,position;uint32_t layer{};};
     std::vector<Field> fields;
+    uint32_t primitive_variable=0,primitive_type=0;
     // 輸入與輸出依 location 和 component 分開保存，支援多個語意共用暫存器。
     for(size_t at=5;at<source.size();){
         const auto* p=source.data()+at;const auto size=p[0]>>16;const auto op=Op(p[0]&0xffff);
@@ -69,6 +73,11 @@ inline GeometryStreamModule spirv_geometry_stream(const std::vector<uint32_t>& s
         if(op==OpVariable && (p[3]==StorageClassInput || p[3]==StorageClassOutput)){
             const auto id=p[2];const auto& t=reflect.get_type_from_variable(id);
             const bool input=p[3]==StorageClassInput;
+            // SV_PrimitiveID 是每個圖元一份的純量，不是逐頂點陣列。
+            if(input && t.array.empty() && t.columns==1 && t.width==32 && t.vecsize==1 &&
+               reflect.has_decoration(id,DecorationBuiltIn) && reflect.get_decoration(id,DecorationBuiltIn)==BuiltInPrimitiveId){
+                result.primitive_id=true;primitive_variable=id;primitive_type=reflect.get_type(p[1]).parent_type;at+=size;continue;
+            }
             if(t.columns!=1 || t.width!=32 || t.vecsize>4 ||
                (input?(t.array.size()!=1 || !t.array_size_literal[0] || t.array[0]!=result.input_vertices):!t.array.empty()))
             {
@@ -131,7 +140,7 @@ inline GeometryStreamModule spirv_geometry_stream(const std::vector<uint32_t>& s
     put(annotations,OpDecorate,{thread,DecorationBuiltIn,BuiltInGlobalInvocationId});
     const auto tid3=value(prologue,OpLoad,uint3,{thread});
     const auto tid=value(prologue,OpCompositeExtract,uint_type,{tid3,0});
-    const auto in_base=value(prologue,OpIMul,uint_type,{tid,constant(result.input_vertices*result.input_registers*4)});
+    const auto in_base=value(prologue,OpIMul,uint_type,{tid,constant(result.input_primitive_words())});
     const auto out_base=value(prologue,OpIMul,uint_type,{tid,constant(result.output_primitive_words())});
     auto address=[&](Words& dst,uint32_t object,uint32_t base,uint32_t offset){
         const auto index=value(dst,OpIAdd,uint_type,{base,constant(offset)});
@@ -159,6 +168,10 @@ inline GeometryStreamModule spirv_geometry_stream(const std::vector<uint32_t>& s
             const auto dest=value(prologue,OpAccessChain,it->second,{f.id,constant(v)});
             put(prologue,OpStore,{dest,packed});
         }
+    }
+    if(primitive_variable){
+        const auto bits=value(prologue,OpLoad,uint_type,{address(prologue,inputs,in_base,result.input_primitive_words()-1)});
+        put(prologue,OpStore,{primitive_variable,primitive_type==uint_type?bits:value(prologue,OpBitcast,primitive_type,{bits})});
     }
     auto emit=[&]{
         const auto n=value(body,OpLoad,uint_type,{counter});

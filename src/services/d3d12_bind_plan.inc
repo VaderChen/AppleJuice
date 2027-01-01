@@ -42,7 +42,7 @@ std::shared_ptr<const D3D12BindPlan> d3d12_make_bind_plan(const GraphicsStage& s
                 case 1:case 3:mark(used.t,b.slot);break;
                 case 2:mark(used.s,b.slot);break;
                 case 4:case 5:mark(used.u,b.slot);break;
-                case 6:case 7:case 8:case 9:case 13:case 14:case 15:break; // 13／14：取樣器縮減旗標（表鏡像／依取樣器槽的常數）、15：型別化緩衝範圍常數，不另需暫存器解析。
+                case 6:case 7:case 8:case 9:case 13:case 14:case 15:case 16:break; // 13／14：取樣器縮減旗標（表鏡像／依取樣器槽的常數）、15：型別化緩衝範圍常數、16：緩衝位址表，不另需暫存器解析。
                 default:used.all=true;
             }
         }

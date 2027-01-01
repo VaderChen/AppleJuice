@@ -247,6 +247,35 @@ std::optional<std::pair<std::uint32_t,std::uint32_t>> virtual_display_size(){
     }();
     return value;
 }
+// 客體把桌面切換成較小的顯示模式時的投影：客體桌面依比例放大並置中於實際桌面。width 為 0 表示沒有投影。
+// 只有切換模式的程序使用，其他程序的視窗維持原本大小與位置。
+struct DisplayFit {
+    CGFloat scale{1},left{},top{};
+    std::uint32_t width{},height{},desktop_width{},desktop_height{};
+    bool operator==(const DisplayFit&) const=default;
+};
+DisplayFit display_fit;
+CGFloat native_scale(){return x64arm::native_present_upscale()*display_fit.scale;}
+CGFloat native_left(std::int32_t x){return (display_fit.left+x*display_fit.scale)*x64arm::native_present_upscale();}
+CGFloat native_top(std::int32_t y){return (display_fit.top+y*display_fit.scale)*x64arm::native_present_upscale();}
+// 原生視窗左上角換算為客體桌面座標。
+std::array<std::int32_t,2> guest_window_origin(NSWindow* window){
+    const auto screen=coordinate_screen();
+    const auto x=window.frame.origin.x-(background_display()?screen.frame.origin.x:0),y=NSMaxY(screen.frame)-NSMaxY(window.frame);
+    // 2 倍放大時原生位置是客體座標的倍數。
+    const auto upscale=static_cast<std::int32_t>(x64arm::native_present_upscale());
+    if(!display_fit.width)return {static_cast<std::int32_t>(x)/upscale,static_cast<std::int32_t>(y)/upscale};
+    return {static_cast<std::int32_t>(std::lround((x/upscale-display_fit.left)/display_fit.scale)),
+        static_cast<std::int32_t>(std::lround((y/upscale-display_fit.top)/display_fit.scale))};
+}
+// 客戶區蓋滿客體桌面的頂層視窗（全螢幕遊戲）：原生視窗鋪滿整個桌面，比例不同時四周補黑。
+bool covers_display_mode(const x64arm::GuiWindow& model){
+    if(!display_fit.width || model.menu || model.window_region || model.owner || (model.parent && model.parent!=x64arm::gui_message_parent) ||
+       model.parent==x64arm::gui_message_parent || model.show_command==2 || (model.ex_style&(0x80000U|0x20U|0x08000000U|0x80U)))return false;
+    const auto inset=x64arm::gui_frame_insets(model);
+    const auto left=static_cast<std::int64_t>(model.x)+inset.left,top=static_cast<std::int64_t>(model.y)+inset.top;
+    return left<=0 && top<=0 && left+model.width>=display_fit.width && top+model.height>=display_fit.height;
+}
 // ICO 的 DIB 與 AND mask 各自以 DWORD 對齊；避免宿主解碼器把非 32 倍數寬度的遮罩錯位。
 NSImage* guest_icon_image(const std::vector<std::uint8_t>& bytes) {
     const auto fallback=[&](){return [[NSImage alloc] initWithData:[NSData dataWithBytes:bytes.data() length:bytes.size()]];};
@@ -881,6 +910,14 @@ static bool native_glass_window(NSWindow*);
 @implementation X64ArmMenuContainer
 - (BOOL)isFlipped {return YES;}
 @end
+// 全螢幕遊戲切換成較小顯示模式時的內容視圖：黑底鋪滿桌面，desktop 是依比例放大的客體桌面，客體視窗放在其中。
+@interface X64ArmDisplayCover : X64ArmMenuContainer
+@property(nonatomic,strong) X64ArmMenuContainer* desktop;
+@end
+@implementation X64ArmDisplayCover
+- (BOOL)isOpaque {return YES;}
+- (void)drawRect:(NSRect)rect {[NSColor.blackColor setFill];NSRectFill(rect);}
+@end
 @interface X64ArmMenuBar : X64ArmMenuContainer
 @end
 @implementation X64ArmMenuBar
@@ -892,6 +929,7 @@ static bool native_glass_window(NSWindow*);
 @property(nonatomic,strong) NSMenu* mainMenu;
 @property(nonatomic,strong) NSView* clientView;
 @property(nonatomic) BOOL updating;
+@property(nonatomic) BOOL covering; // 原生視窗鋪滿桌面，大小與位置不代表客體視窗
 @property(nonatomic) BOOL moving;
 @property(nonatomic) x64arm::GuiWindow* model;
 @property(nonatomic) bool* visibilityChanged;
@@ -906,12 +944,10 @@ static bool native_glass_window(NSWindow*);
 - (void)publishGeometry:(NSWindow*)window state:(unsigned)state {
     if(self.updating || !self.model)return;
     const auto size=self.clientView?self.clientView.bounds.size:window.contentView.bounds.size;
-    // y 以基準螢幕換算，不用視窗目前所在螢幕；否則副螢幕上的視窗會得到該螢幕的相對座標。
-    const auto screen=coordinate_screen();
+    if(self.covering && state!=1)return;
     x64arm::GuiMessage event{self.guestHandle,state,(static_cast<std::uint64_t>(coordinate_word(size.height))<<16)|coordinate_word(size.width),0x1000c};
-    // 2 倍放大時原生位置是客體座標的倍數（大小取自內容視圖的座標系，已是客體單位）。
-    const auto upscale=static_cast<std::int32_t>(x64arm::native_present_upscale());
-    event.has_point=true;event.point={static_cast<std::int32_t>(window.frame.origin.x-(background_display()?screen.frame.origin.x:0))/upscale,static_cast<std::int32_t>(NSMaxY(screen.frame)-NSMaxY(window.frame))/upscale};
+    // y 以基準螢幕換算，不用視窗目前所在螢幕；否則副螢幕上的視窗會得到該螢幕的相對座標。大小取自內容視圖的座標系，已是客體單位。
+    event.has_point=true;event.point=self.covering?std::array<std::int32_t,2>{self.model->x,self.model->y}:guest_window_origin(window);
     if(x64arm::gui_geometry_trace_enabled())std::fprintf(stderr,"[gui-geometry] pid=%d hwnd=%llx op=publish state=%u size=%.0fx%.0f point=%d,%d frame=%.0fx%.0f event=%ld\n",::getpid(),
         static_cast<unsigned long long>(self.guestHandle),state,size.width,size.height,event.point[0],event.point[1],window.frame.size.width,window.frame.size.height,static_cast<long>(NSApp.currentEvent.type));
     self.model->show_command=state==1?2:state==2?3:1;
@@ -923,15 +959,12 @@ static bool native_glass_window(NSWindow*);
 // 輔助使用介面、系統搬移或螢幕重新排列不一定先送 windowWillMove，也要回報客體；但引擎套用座標後
 // AppKit 可能在 updating 結束才送出通知，位置與客體模型相同時即為自身移動，不回報以免反覆同步造成閃爍。
 - (void)windowDidMove:(NSNotification*)notification {
-    NSWindow* window=notification.object;if(!self.model)return;
+    NSWindow* window=notification.object;if(!self.model || self.covering)return;
     const bool interactive=self.moving || NSApp.currentEvent.type==NSEventTypeLeftMouseDragged;
     if(!interactive){
         if(self.updating)return;
-        const auto screen=coordinate_screen();
-        const auto upscale=static_cast<std::int32_t>(x64arm::native_present_upscale());
-        const auto x=static_cast<std::int32_t>(window.frame.origin.x-(background_display()?screen.frame.origin.x:0))/upscale;
-        const auto y=static_cast<std::int32_t>(NSMaxY(screen.frame)-NSMaxY(window.frame))/upscale;
-        if(x==self.model->x && y==self.model->y)return;
+        const auto origin=guest_window_origin(window);
+        if(origin[0]==self.model->x && origin[1]==self.model->y)return;
     }
     [self publishGeometry:window state:[window isMiniaturized]?1:self.model->show_command==3?2:0];self.moving=NO;
 }
@@ -1557,6 +1590,7 @@ void post_gui_wake_event() noexcept {
     }
 }
 NSWindowStyleMask native_window_style(const GuiWindow& model) {
+    if(covers_display_mode(model))return NSWindowStyleMaskBorderless|((model.style&0x20000U)?NSWindowStyleMaskMiniaturizable:0);
     const auto inset=gui_frame_insets(model);
     // AppKit 只把含 Miniaturizable 的視窗收進 Dock，無邊框視窗也一樣。Windows 的 ShowWindow(SW_MINIMIZE) 不要求 WS_MINIMIZEBOX，
     // 因此已最小化的視窗一律帶上這個樣式；無邊框視窗沒有按鈕，不影響外觀。
@@ -1574,6 +1608,7 @@ struct Window {
     NSView* __strong view{};
     X64ArmMdiFrameView* __strong mdi_frame{};
     NSView* __strong menu_container{};NSView* __strong menu_bar{};
+    X64ArmDisplayCover* __strong display_cover{};
     X64ArmWindowDelegate* __strong delegate{};
     X64ArmControlTarget* __strong target{};
     X64ArmMainMenuTarget* __strong menu_target{};
@@ -1622,24 +1657,61 @@ void sync_native_frame(Window& w){
         w.menu_bar=[[X64ArmMenuBar alloc] initWithFrame:NSMakeRect(0,0,w.model.width,20)];w.menu_bar.autoresizingMask=NSViewWidthSizable;
         [w.view removeFromSuperview];w.native.contentView=w.menu_container;[w.menu_container addSubview:w.view];[w.menu_container addSubview:w.menu_bar];
     }else if(!menu_height && w.menu_container){[w.view removeFromSuperview];w.native.contentView=w.view;w.menu_container=nil;w.menu_bar=nil;}
+    const auto screen=coordinate_screen();
+    const auto screen_left=background_display()?screen.frame.origin.x:0;
+    const bool cover=covers_display_mode(w.model);
+    if(cover!=(w.display_cover!=nil)){
+        // 更換內容視圖會讓視圖離開視窗；保留原本的鍵盤焦點。
+        NSResponder* focus=w.native.firstResponder;
+        const bool inside=[focus isKindOfClass:NSView.class] && [(NSView*)focus isDescendantOf:w.view];
+        [w.view removeFromSuperview];
+        if(const auto mask=native_window_style(w.model);w.native.styleMask!=mask)w.native.styleMask=mask;
+        if(cover){
+            w.display_cover=[[X64ArmDisplayCover alloc] initWithFrame:NSMakeRect(0,0,1,1)];
+            w.display_cover.desktop=[[X64ArmMenuContainer alloc] initWithFrame:NSMakeRect(0,0,1,1)];
+            w.display_cover.desktop.wantsLayer=YES;w.display_cover.desktop.layer.masksToBounds=YES;
+            [w.display_cover addSubview:w.display_cover.desktop];
+            w.native.contentView=w.display_cover;[w.display_cover.desktop addSubview:w.view];
+        }else {w.native.contentView=w.view;w.display_cover=nil;}
+        if(inside)[w.native makeFirstResponder:focus];
+    }
+    w.delegate.covering=cover;
+    if(cover){
+        const CGFloat upscale=x64arm::native_present_upscale();const auto& fit=display_fit;
+        const auto frame=NSMakeRect(screen_left,NSMaxY(screen.frame)-fit.desktop_height*upscale,fit.desktop_width*upscale,fit.desktop_height*upscale);
+        if(!NSEqualRects(w.native.frame,frame))[w.native setFrame:frame display:YES];
+        X64ArmMenuContainer* desktop=w.display_cover.desktop;
+        const auto area=NSMakeRect(fit.left*upscale,fit.top*upscale,fit.width*fit.scale*upscale,fit.height*fit.scale*upscale);
+        if(!NSEqualRects(desktop.frame,area))desktop.frame=area;
+        if(!NSEqualSizes(desktop.bounds.size,NSMakeSize(fit.width,fit.height)))[desktop setBoundsSize:NSMakeSize(fit.width,fit.height)];
+        const auto inset=gui_frame_insets(w.model);
+        w.view.autoresizingMask=NSViewNotSizable;
+        w.view.frame=NSMakeRect(static_cast<CGFloat>(w.model.x)+inset.left,static_cast<CGFloat>(w.model.y)+inset.top,w.model.width,w.model.height);
+        // 切換模式前可能已依比例放大過自己的座標系；放大由 desktop 負責，這裡恢復一比一。
+        if(!NSEqualSizes(w.view.bounds.size,w.view.frame.size))[w.view setBoundsSize:w.view.frame.size];
+        w.delegate.clientView=w.view;w.delegate.updating=updating;
+        if(x64arm::gui_geometry_trace_enabled())std::fprintf(stderr,"[gui-geometry] pid=%d hwnd=%llx op=cover mode=%ux%u scale=%.4f native=%.0fx%.0f area=%.0f,%.0f %.0fx%.0f\n",::getpid(),
+            static_cast<unsigned long long>(w.delegate.guestHandle),fit.width,fit.height,fit.scale,w.native.frame.size.width,w.native.frame.size.height,area.origin.x,area.origin.y,area.size.width,area.size.height);
+        return;
+    }
     w.view.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     const auto size=NSMakeSize(w.model.width,w.model.height+menu_height);
-    if(const CGFloat upscale=x64arm::native_present_upscale();upscale>1){
+    if(const auto scale=native_scale();scale!=1){
         // 原生內容區是客體大小的倍數，內容視圖的座標系（bounds）維持客體單位：子視圖、滑鼠與重繪座標都不變。
-        const auto native_size=NSMakeSize(size.width*upscale,size.height*upscale);
+        const auto native_size=NSMakeSize(std::round(size.width*scale),std::round(size.height*scale));
         if(!NSEqualSizes(w.native.contentView.frame.size,native_size))[w.native setContentSize:native_size];
         if(!NSEqualSizes(w.native.contentView.bounds.size,size))[w.native.contentView setBoundsSize:size];
         if(w.view!=w.native.contentView)w.view.frame=NSMakeRect(0,menu_height,w.model.width,w.model.height);
     }else{
+        // 顯示模式恢復後，內容視圖的座標系回到與原生大小相同。
+        if(NSView* content=w.native.contentView;!NSEqualSizes(content.bounds.size,content.frame.size))[content setBoundsSize:content.frame.size];
         if(!NSEqualSizes(w.native.contentView.bounds.size,size))[w.native setContentSize:size];
         w.view.frame=NSMakeRect(0,menu_height,w.model.width,w.model.height);
     }
     if(w.menu_bar)w.menu_bar.frame=NSMakeRect(0,0,w.model.width,20);
     w.delegate.clientView=w.view;
-    const auto screen=coordinate_screen();
     // AppKit 的 frame 必須位於有號 32 位元矩形內；保留客體座標，只限制原生投影的原點。
-    const CGFloat origin_scale=x64arm::native_present_upscale();
-    const auto origin=NSMakePoint(std::clamp<CGFloat>(w.model.x*origin_scale+(background_display()?screen.frame.origin.x:0),INT32_MIN,static_cast<CGFloat>(INT32_MAX)-w.native.frame.size.width),std::clamp<CGFloat>(NSMaxY(screen.frame)-w.model.y*origin_scale-w.native.frame.size.height,INT32_MIN,static_cast<CGFloat>(INT32_MAX)-w.native.frame.size.height));
+    const auto origin=NSMakePoint(std::clamp<CGFloat>(std::round(native_left(w.model.x))+screen_left,INT32_MIN,static_cast<CGFloat>(INT32_MAX)-w.native.frame.size.width),std::clamp<CGFloat>(NSMaxY(screen.frame)-std::round(native_top(w.model.y))-w.native.frame.size.height,INT32_MIN,static_cast<CGFloat>(INT32_MAX)-w.native.frame.size.height));
     if(!NSEqualPoints(w.native.frame.origin,origin)){
         [w.native setFrameOrigin:origin];
         trace_native_pointer("frame",w,NSZeroPoint,NSMakePoint(w.model.x,w.model.y));
@@ -1847,7 +1919,7 @@ class CocoaGui final : public NativeGui, public DwmThumbnailPresenter {
         if(cover_dock_enabled() && !foreground_lost_)for(const auto h:z_order_){
             const auto f=windows_.find(h);if(f==windows_.end())continue;const auto& w=f->second;
             if(w.alias || !w.native || !w.native.visible || w.model.parent)continue;
-            if(!w.model.owner && !(w.model.ex_style&(0x80000U|0x20U|0x08000000U|0x80U))){if(w.fullscreen || covers_screen(w))covering=h;break;}
+            if(!w.model.owner && !(w.model.ex_style&(0x80000U|0x20U|0x08000000U|0x80U))){if(w.fullscreen || w.display_cover || covers_screen(w))covering=h;break;}
             above.push_back(h);
         }
         bool changed=false;
@@ -2639,6 +2711,22 @@ public:
         if(!original_display_mode_)original_display_mode_=CGDisplayModeRetain(current);
         written_display_mode_=display_mode_id(target?target:current);if(target)CGDisplayModeRelease(target);CGDisplayModeRelease(current);
         fullscreen_display_=display;fullscreen_window_=handle;window.fullscreen=true;apply_z_order(handle);return true;
+    }
+    void desktop_size(std::uint32_t width,std::uint32_t height) override {
+        // 不切換實體顯示器：較小的模式依比例放大到整個桌面。X64ARM_DISPLAY_FIT=0 維持原尺寸供對照。
+        static const bool enabled=[]{const char* value=std::getenv("X64ARM_DISPLAY_FIT");return !value || std::string_view(value)!="0";}();
+        if(!enabled || offline_render_enabled() || !width || !height)return;
+        @autoreleasepool {
+            DisplayFit next;
+            if(const auto desktop=current_display_mode()){
+                const auto scale=std::min(static_cast<CGFloat>(desktop->width)/width,static_cast<CGFloat>(desktop->height)/height);
+                if(scale>1)next={scale,std::round((desktop->width-width*scale)/2),std::round((desktop->height-height*scale)/2),width,height,desktop->width,desktop->height};
+            }
+            if(next==display_fit)return;
+            display_fit=next;
+            for(auto& [handle,w]:windows_){(void)handle;if(!w.alias && w.native){sync_native_frame(w);position_owned_table(w);[w.view setNeedsDisplay:YES];}}
+            levels_dirty_=true;dirty_=true;
+        }
     }
     std::array<std::int32_t,4> work_area() override {if(const auto size=virtual_display_size())return {0,0,static_cast<std::int32_t>(size->first),static_cast<std::int32_t>(size->second)};const auto screen=coordinate_screen();const auto frame=screen.visibleFrame;return {static_cast<std::int32_t>(frame.origin.x-screen.frame.origin.x),static_cast<std::int32_t>(NSMaxY(screen.frame)-NSMaxY(frame)),static_cast<std::int32_t>(frame.size.width),static_cast<std::int32_t>(frame.size.height)};}
     std::array<std::int32_t,4> screen_area() override {if(const auto size=virtual_display_size())return {0,0,static_cast<std::int32_t>(size->first),static_cast<std::int32_t>(size->second)};const auto r=coordinate_screen().frame;return {0,0,static_cast<std::int32_t>(r.size.width),static_cast<std::int32_t>(r.size.height)};}
@@ -3732,6 +3820,7 @@ public:
     std::vector<GuiDisplayMode> display_modes() override {return real("display_modes").display_modes();}
     std::optional<GuiDisplayMode> current_display_mode() override {return real("current_display_mode").current_display_mode();}
     bool display_fullscreen(std::uint64_t handle,bool enable,const std::optional<GuiDisplayMode>& mode) override {return real("display_fullscreen").display_fullscreen(handle,enable,mode);}
+    void desktop_size(std::uint32_t width,std::uint32_t height) override {real("desktop_size").desktop_size(width,height);}
     std::optional<shell::Dock> shell_dock() override {return real("shell_dock").shell_dock();}
     std::uint32_t shell_reveal(std::span<const std::shared_ptr<HostFile>> files,std::uint32_t flags) override {return real("shell_reveal").shell_reveal(files,flags);}
     std::vector<shell::Application> shell_applications(const std::shared_ptr<HostFile>& file,std::string_view verb) override {return real("shell_applications").shell_applications(file,verb);}

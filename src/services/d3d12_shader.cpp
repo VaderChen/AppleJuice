@@ -236,7 +236,7 @@ void rewrite_typed_buffers(GraphicsModernShader& result){
     unsigned next_slot=0;{static const std::regex slot(R"(\[\[\s*buffer\((\d+)\)\s*\]\])");for(auto it=std::sregex_iterator(params.begin(),params.end(),slot);it!=std::sregex_iterator();++it)next_slot=std::max(next_slot,static_cast<unsigned>(std::stoul((*it)[1]))+1);}
     if(result.buffer_sizes_slot!=UINT32_MAX)next_slot=std::max(next_slot,result.buffer_sizes_slot+1);
     for(const auto slot:result.tess_slots)if(slot!=UINT32_MAX)next_slot=std::max(next_slot,slot+1);
-    for(const auto& b:result.bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))next_slot=std::max(next_slot,b.native_slot+1);
+    for(const auto& b:result.bindings)if((b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=16)) && b.native_slot<graphics_spilled_buffer_base)next_slot=std::max(next_slot,b.native_slot+1);
     if(next_slot>30)return; // 沒有可用的 buffer 槽：維持原樣（與改寫前行為相同）
     // 由後往前改寫，前面的位置不受影響：本體開頭的包裝宣告 → 新增的入口參數 → 入口參數改名 → 輔助函式的參數型別。
     std::string wrapped="\n";
@@ -265,6 +265,33 @@ void rewrite_typed_buffers(GraphicsModernShader& result){
     }
     GraphicsBinding ranges{};ranges.type=15;ranges.native_slot=next_slot;ranges.count=limit;result.bindings.push_back(ranges);
 }
+// 階段的 buffer 槽不足：以位址表重新轉譯可以解決（見 rewrite_spilled_buffers）。
+struct BufferSlotOverflow:std::invalid_argument {using std::invalid_argument::invalid_argument;};
+// 一個階段的 buffer 槽超過 Metal 的 31 個時，超出的唯讀緩衝（獨立的 SRV 緩衝，不足再加常數緩衝）改由位址表讀取：入口參數換成
+// 一個結構（每欄是一個緩衝指標，種類 16，由後端以 GPU 位址填入），在函式本體開頭還原成同名參考，其餘程式碼不變。
+void rewrite_spilled_buffers(std::string& source,unsigned table_slot,const std::vector<unsigned>& spilled){
+    const auto entry=source.rfind(" xlatMtlMain(");if(entry==std::string::npos)throw std::invalid_argument("位址表改寫找不到著色器入口");
+    const auto params_open=source.find('(',entry),params_close=reduction_match(source,params_open);
+    const auto body=params_close==std::string::npos?params_close:source.find('{',params_close);if(body==std::string::npos)throw std::invalid_argument("位址表改寫找不到函式本體");
+    std::string params=source.substr(params_open+1,params_close-params_open-1),fields,restored;
+    static const std::regex form(R"(^\s*((?:const\s+)?(?:device|constant)\s+[\w:]+)\s*&\s*(\w+)\s*$)");
+    for(const auto slot:spilled){
+        const std::string attribute="[[buffer("+std::to_string(slot)+")]]";const auto at=params.find(attribute);
+        if(at==std::string::npos){fields+="    constant uint* spvUnused"+std::to_string(slot)+";\n";continue;} // 最佳化後未使用的緩衝沒有參數；欄位仍保留位置
+        const auto comma=params.rfind(',',at);const auto begin=comma==std::string::npos?0:comma+1;
+        std::smatch match;const auto text=params.substr(begin,at-begin);
+        if(!std::regex_match(text,match,form))throw std::invalid_argument("位址表改寫不支援的緩衝參數："+text);
+        fields+="    "+match[1].str()+"* "+match[2].str()+";\n";
+        restored+="\n    "+match[1].str()+"& "+match[2].str()+" = *spvSpilledTable."+match[2].str()+";";
+        auto end=at+attribute.size();
+        if(comma!=std::string::npos)params.erase(comma,end-comma);
+        else {while(end<params.size() && (params[end]==',' || params[end]==' '))++end;params.erase(0,end);}
+    }
+    if(!params.empty())params+=", ";
+    params+="constant spvSpilledBuffers& spvSpilledTable [[buffer("+std::to_string(table_slot)+")]]";
+    source.insert(body+1,restored);source.replace(params_open+1,params_close-params_open-1,params);
+    const auto line=source.rfind('\n',entry);source.insert(line==std::string::npos?0:line+1,"struct spvSpilledBuffers\n{\n"+fields+"};\n\n");
+}
 void rewrite_reduction_samples(GraphicsModernShader& result,std::uint32_t stage){
     // X64ARM_D3D12_SAMPLER_REDUCTION=0 關閉（對照）；預設模擬明確 LOD 的取樣（SampleLevel，Hi-Z 等 min/max 金字塔的用法）；
     // X64ARM_D3D12_SAMPLER_REDUCTION_IMPLICIT=1 另含像素著色器的隱含 LOD 取樣（對照用，待量測成本後決定預設）。
@@ -280,7 +307,7 @@ void rewrite_reduction_samples(GraphicsModernShader& result,std::uint32_t stage)
     // 已用的 buffer 槽：新增的旗標參數接在最大槽之後（不得超過 30）。
     unsigned next_slot=0;{static const std::regex slot(R"(\[\[\s*buffer\((\d+)\)\s*\]\])");for(auto it=std::sregex_iterator(params.begin(),params.end(),slot);it!=std::sregex_iterator();++it)next_slot=std::max(next_slot,static_cast<unsigned>(std::stoul((*it)[1]))+1);}
     if(result.buffer_sizes_slot!=UINT32_MAX)next_slot=std::max(next_slot,result.buffer_sizes_slot+1);
-    for(const auto& b:result.bindings)if(b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=15))next_slot=std::max(next_slot,b.native_slot+1);
+    for(const auto& b:result.bindings)if((b.type==0 || b.type==3 || b.type==4 || (b.type>=6 && b.type<=16)) && b.native_slot<graphics_spilled_buffer_base)next_slot=std::max(next_slot,b.native_slot+1);
     // 取樣器陣列：名稱 → 參數 buffer 槽（對應種類 11 的綁定）。
     struct ArraySampler {unsigned native{};std::string flags;};std::map<std::string,ArraySampler> arrays;
     // 函式本體內的兩種宣告都以固定字首開頭：先用字串搜尋找出字首，再從該位置做錨定比對（match_continuous），
@@ -348,12 +375,12 @@ void rewrite_reduction_samples(GraphicsModernShader& result,std::uint32_t stage)
     std::string extra;
     for(const auto& name:used_arrays){
         const auto& array=arrays.at(name);const auto binding=std::find_if(result.bindings.begin(),result.bindings.end(),[&](const auto& b){return b.type==11 && b.native_slot==array.native;});
-        if(binding==result.bindings.end() || next_slot>30)throw std::invalid_argument("取樣器縮減旗標缺少對應的取樣器表或 buffer 槽位");
+        if(binding==result.bindings.end() || next_slot>30)throw BufferSlotOverflow("取樣器縮減旗標缺少對應的取樣器表或 buffer 槽位");
         extra+=", device const uint4* spvSamplerFlags"+std::to_string(array.native)+" [[buffer("+std::to_string(next_slot)+")]]";
         auto flags=*binding;flags.type=13;flags.native_slot=next_slot++;result.bindings.push_back(flags);
     }
     if(used_discrete){
-        if(next_slot>30)throw std::invalid_argument("取樣器縮減旗標缺少 buffer 槽位");
+        if(next_slot>30)throw BufferSlotOverflow("取樣器縮減旗標缺少 buffer 槽位");
         discrete_slot=next_slot++;extra+=", constant uint4* spvSamplerSlotFlags [[buffer("+std::to_string(discrete_slot)+")]]";
         GraphicsBinding flags{};flags.type=14;flags.native_slot=discrete_slot;result.bindings.push_back(flags);
     }
@@ -411,7 +438,7 @@ static bool d3d12_buffer_bounds_enabled(){
     return enabled;
 }
 static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,bool point_capture=false,GraphicsGeometryStream* geometry=nullptr,const GraphicsModernTessellationLink* link=nullptr,
-                                                    std::vector<std::array<std::uint32_t,5>>* io_layout=nullptr,std::span<const GraphicsStaticSampler> statics={}){
+                                                    std::vector<std::array<std::uint32_t,5>>* io_layout=nullptr,std::span<const GraphicsStaticSampler> statics={},bool spill=false){
     // 每次轉譯使用獨立的 vkd3d／SPIRV-Cross 物件，不共用可變狀態，可由多條執行緒同時呼叫。
     if(!modern_source(bytes,link || io_layout))throw std::invalid_argument("著色器不是 DXIL 或 SM5.1 DXBC");
     if(const char* directory=std::getenv("X64ARM_DUMP_DXBC");directory && *directory){
@@ -560,6 +587,7 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         geometry->input_registers=stream.input_registers;
         geometry->output_registers=stream.output_registers;
         geometry->output_primitive_words=stream.output_primitive_words();
+        geometry->input_primitive_words=stream.input_primitive_words();geometry->primitive_id=stream.primitive_id;
         for(const auto& field:stream.interface){
             const auto& signature=field.input?scan.signatures.input:scan.signatures.output;
             const auto mask=((1U<<field.width)-1)<<field.component;
@@ -655,16 +683,24 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     // 管線建立失敗（Vertex attribute … is missing from the vertex descriptor）。非零分量的輸入各自改到未使用的 location，
     // 下方建立輸入清單時依原暫存器與分量找回語意，input layout 便能逐語意提供資料。
     std::map<std::uint32_t,std::array<std::uint32_t,2>> shared_inputs;
+    // 陣列型輸入（例如 float4 uv[2] : ATTRIBUTE4）一個變數佔連續多列，MSL 會逐列展開成各自的頂點屬性。
+    const auto input_rows=[&](const spirv_cross::Resource& item){
+        std::uint32_t rows=1;for(const auto size:compiler.get_type(item.type_id).array)rows*=std::max(1U,size);return rows;};
     if(!link && stage==0){
         const auto io=compiler.get_shader_resources();std::uint32_t used=0;
         for(const auto& item:io.stage_inputs)if(compiler.has_decoration(item.id,spv::DecorationLocation)){
-            const auto location=compiler.get_decoration(item.id,spv::DecorationLocation);if(location<31)used|=1U<<location;}
+            const auto location=compiler.get_decoration(item.id,spv::DecorationLocation),rows=input_rows(item);
+            for(std::uint32_t row=0;row<rows && location+row<31;++row)used|=1U<<(location+row);}
         for(const auto& item:io.stage_inputs){
             if(!compiler.has_decoration(item.id,spv::DecorationLocation) || !compiler.has_decoration(item.id,spv::DecorationComponent))continue;
             const auto component=compiler.get_decoration(item.id,spv::DecorationComponent);if(!component)continue;
-            std::uint32_t slot=0;while(slot<31 && ((used>>slot)&1U))++slot;
-            if(slot>=31)throw std::invalid_argument("現代頂點著色器的共用暫存器輸入沒有可用的屬性位置");
-            shared_inputs[slot]={compiler.get_decoration(item.id,spv::DecorationLocation),component};used|=1U<<slot;
+            const auto location=compiler.get_decoration(item.id,spv::DecorationLocation),rows=input_rows(item);
+            if(rows>=31)throw std::invalid_argument("現代頂點著色器的輸入陣列超出屬性位置");
+            const std::uint32_t span=(1U<<rows)-1U;
+            std::uint32_t slot=0;while(slot+rows<=31 && ((used>>slot)&span))++slot;
+            if(slot+rows>31)throw std::invalid_argument("現代頂點著色器的共用暫存器輸入沒有可用的屬性位置");
+            for(std::uint32_t row=0;row<rows;++row)shared_inputs[slot+row]={location+row,component};
+            used|=span<<slot;
             compiler.set_decoration(item.id,spv::DecorationLocation,slot);compiler.unset_decoration(item.id,spv::DecorationComponent);
         }
     }
@@ -740,6 +776,9 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     // typed buffer（Buffer<T>／RWBuffer<T>）用原生 texture_buffer，與執行期的 MTLTextureTypeTextureBuffer 檢視一致；
     // raw／structured 緩衝已由 vkd3d 改為 storage buffer（見 Vkd3dStorageBufferArrays.cmake）。
     msl.texture_buffer_native=true;
+    // 一維貼圖以高度 1 的二維貼圖儲存（Metal 的一維貼圖沒有 mip）：宣告、描述元陣列與描述元堆積、LOD、梯度與位移都由轉譯器產生二維形式。
+    // 只改寫一般宣告的文字替換（metal_texture1d.inc）認不得描述元陣列，型別不符時取樣固定落在第 0 個 texel。
+    msl.texture_1D_as_2D=true;
     const bool tess_vertex=stage==0 && link;
     msl.capture_output_to_buffer=point_capture || tess_vertex;
     msl.vertex_for_tessellation=point_capture || tess_vertex;
@@ -788,6 +827,29 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
     };
     // 依 SPIRV-Cross 反射的實際資源型別分配 Metal 索引，與宣告順序無關。
     unsigned next_buffer=0,next_texture=0,next_sampler=0;
+    const auto resources=compiler.get_shader_resources();
+    // 位址表（spill）：先算出需要的 buffer 槽數，選出要移入表中的唯讀緩衝。保留一個表槽與三個輔助表（緩衝大小、型別化緩衝範圍、
+    // 取樣器縮減旗標）；頂點著色器另外保留頂點緩衝的位置。表中的緩衝以 graphics_spilled_buffer_base 起的編號代表。
+    std::map<unsigned,unsigned> spilled_slots;
+    if(spill){
+        unsigned wanted=0;std::vector<unsigned> readable,constants;
+        const auto count=[&](const spirv_cross::SmallVector<spirv_cross::Resource>& list,unsigned group){
+            for(const auto& resource:list){
+                const auto binding=compiler.get_decoration(resource.id,spv::DecorationBinding);const auto found=by_binding.find(binding);
+                if(group==3 && constant_samplers.contains(binding))continue;
+                if(found==by_binding.end() || found->second.table){++wanted;continue;}
+                if(group>1)continue;
+                wanted+=found->second.count;
+                if(found->second.count==1 && found->second.type!=VKD3D_SHADER_DESCRIPTOR_TYPE_UAV)(group?readable:constants).push_back(binding);
+            }
+        };
+        count(resources.uniform_buffers,0);count(resources.storage_buffers,1);count(resources.separate_images,2);count(resources.storage_images,2);count(resources.separate_samplers,3);
+        const unsigned limit=stage==0?11U:27U;
+        for(auto* list:{&readable,&constants})while(wanted>limit && !list->empty() && spilled_slots.size()<graphics_spilled_buffer_limit){
+            spilled_slots.emplace(list->back(),0);list->pop_back();--wanted;
+        }
+        unsigned index=graphics_spilled_buffer_base;for(auto& [binding,slot]:spilled_slots)slot=index++;
+    }
     const auto assign=[&](const spirv_cross::SmallVector<spirv_cross::Resource>& resources,unsigned group){
         for(const auto& resource:resources){
             const auto binding=compiler.get_decoration(resource.id,spv::DecorationBinding);const auto found=by_binding.find(binding);
@@ -828,7 +890,8 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
                 result.bindings.push_back({type,d.register_index,native,UINT32_MAX,d.space,d.count});
                 continue;
             }
-            if(group==0){kind=0;native=next_buffer;next_buffer+=d.count;mapping.msl_buffer=native;}
+            if(const auto moved=group<2?spilled_slots.find(binding):spilled_slots.end();moved!=spilled_slots.end()){kind=group?3:0;native=moved->second;mapping.msl_buffer=native;}
+            else if(group==0){kind=0;native=next_buffer;next_buffer+=d.count;mapping.msl_buffer=native;}
             else if(group==1){kind=d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_UAV?4:3;native=next_buffer;next_buffer+=d.count;mapping.msl_buffer=native;}
             else if(group==2){kind=d.type==VKD3D_SHADER_DESCRIPTOR_TYPE_UAV?5:1;native=next_texture;next_texture+=d.count;mapping.msl_texture=native;}
             else {kind=2;native=next_sampler;next_sampler+=d.count;mapping.msl_sampler=native;}
@@ -846,14 +909,23 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
             }
         }
     };
-    const auto resources=compiler.get_shader_resources();
     assign(resources.uniform_buffers,0);assign(resources.storage_buffers,1);
     assign(resources.separate_images,2);assign(resources.storage_images,2);assign(resources.separate_samplers,3);
     for(auto& b:result.bindings)if(b.type==4){
         const auto reg=b.source!=UINT32_MAX?b.source:b.slot;
         if(const auto found=counter_native.find({b.space,reg});found!=counter_native.end())b.counter_slot=found->second;
     }
-    if(next_buffer>31 || next_texture>128 || next_sampler>16)throw std::invalid_argument("現代著色器資源超出 Metal 綁定上限");
+    if(next_buffer>31 || next_texture>128 || next_sampler>16){
+        std::array<unsigned,16> kinds{};for(const auto& b:result.bindings)if(b.type<kinds.size())++kinds[b.type];
+        std::string detail="現代著色器資源超出 Metal 綁定上限：buffer "+std::to_string(next_buffer)+"/31、貼圖 "+std::to_string(next_texture)+"/128、取樣器 "+std::to_string(next_sampler)+"/16（種類:數量";
+        for(unsigned i=0;i<kinds.size();++i)if(kinds[i])detail+=" "+std::to_string(i)+":"+std::to_string(kinds[i]);
+        if(next_texture<=128 && next_sampler<=16)throw BufferSlotOverflow(detail+"）");
+        throw std::invalid_argument(detail+"）");
+    }
+    const auto spill_table=next_buffer;
+    if(!spilled_slots.empty()){
+        GraphicsBinding table{};table.type=16;table.native_slot=next_buffer++;table.count=static_cast<std::uint32_t>(spilled_slots.size());result.bindings.push_back(table);
+    }
     const auto signatures=[&](const vkd3d_shader_signature& signature,std::vector<GraphicsShaderSemantic>& out){
         for(unsigned i=0;i<signature.element_count;++i){const auto& e=signature.elements[i];
             if(stage==2 && !geometry && e.sysval_semantic!=VKD3D_SHADER_SV_NONE)
@@ -876,9 +948,9 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         const auto first=result.signature_outputs.size();signatures(scan.signatures.patch_constant,result.signature_outputs);
         for(auto i=first;i<result.signature_outputs.size();++i)result.signature_outputs[i].location+=next;
     }
-    if(stage==0 || (stage==2 && !geometry))for(const auto& input:resources.stage_inputs){
-        // 頂點屬性位置即 D3D 輸入簽章暫存器；以語意供 input layout 對應。
-        const auto location=compiler.get_decoration(input.id,spv::DecorationLocation);
+    if(stage==0 || (stage==2 && !geometry))for(const auto& input:resources.stage_inputs)for(std::uint32_t row=0,rows=stage==0?input_rows(input):1U;row<rows;++row){
+        // 頂點屬性位置即 D3D 輸入簽章暫存器；以語意供 input layout 對應。簽章逐列列出陣列型輸入，這裡也逐列對應。
+        const auto location=compiler.get_decoration(input.id,spv::DecorationLocation)+row;
         const auto& signature=scan.signatures.input;
         // 共用暫存器時依分量（遮罩最低位）找對應的簽章元素；找不到分量相符者沿用該暫存器的第一個元素。
         const auto shared=shared_inputs.find(location);const auto reg=shared==shared_inputs.end()?location:shared->second[0],component=shared==shared_inputs.end()?0U:shared->second[1];
@@ -929,8 +1001,12 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
         result.tess_info=tess_info;
     }
     if(compiler.needs_buffer_size_buffer()){
-        if(next_buffer>=31)throw std::invalid_argument("現代著色器的緩衝大小表超出 Metal 綁定上限");
+        if(next_buffer>=31)throw BufferSlotOverflow("現代著色器的緩衝大小表超出 Metal 綁定上限");
         result.buffer_sizes_slot=next_buffer;
+    }
+    if(!spilled_slots.empty()){
+        std::vector<unsigned> order;for(unsigned i=0;i<spilled_slots.size();++i)order.push_back(graphics_spilled_buffer_base+i);
+        rewrite_spilled_buffers(result.source,spill_table,order);
     }
     rewrite_typed_buffer_arrays(result);
     rewrite_typed_buffers(result);
@@ -945,7 +1021,7 @@ static GraphicsModernShader translate_modern_shader(std::uint32_t stage,std::spa
 }
 namespace {
 // 跨程序快取的記錄格式（格式版本、MSL、入口、綁定、頂點輸入、執行緒群組大小）；欄位全部以小端 32 位元長度前綴。
-constexpr std::uint32_t modern_record_version=14; // 階段、輸入分量型別、細分槽位及網格資訊。
+constexpr std::uint32_t modern_record_version=15; // 階段、輸入分量型別、細分槽位、網格資訊及緩衝位址表。
 std::vector<std::uint8_t> encode_modern_shader(std::uint32_t stage,const GraphicsModernShader& shader,bool linked){
     std::vector<std::uint8_t> out;out.reserve(shader.source.size()+shader.bindings.size()*36+256);
     const auto put=[&](std::uint32_t value){const auto* bytes=reinterpret_cast<const std::uint8_t*>(&value);out.insert(out.end(),bytes,bytes+4);};
@@ -1095,7 +1171,12 @@ detail::ShaderCacheKey tessellation_key(std::uint32_t stage,std::span<const std:
 }
 GraphicsModernShader cached_modern_shader(std::uint32_t stage,std::span<const std::uint8_t> bytes,
         std::span<const GraphicsStaticSampler> statics,const GraphicsModernTessellationLink* link){
-    const auto translate=[&]{return translate_modern_shader(stage,bytes,false,nullptr,link,nullptr,statics);};
+    const auto translate=[&]{
+        // 細分階段的內部緩衝另有配置，不使用位址表。
+        if(link)return translate_modern_shader(stage,bytes,false,nullptr,link,nullptr,statics);
+        try{return translate_modern_shader(stage,bytes,false,nullptr,nullptr,nullptr,statics);}
+        catch(const BufferSlotOverflow&){return translate_modern_shader(stage,bytes,false,nullptr,nullptr,nullptr,statics,true);}
+    };
     // 診斷設定改變原文或綁定，沿用未快取的轉譯流程，不能讀取或污染預設結果。
     static const bool defaults=!std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION") && !std::getenv("X64ARM_D3D12_SAMPLER_REDUCTION_IMPLICIT")
         && !std::getenv("X64ARM_D3D12_TYPED_BUFFER_ARRAYS") && !std::getenv("X64ARM_D3D12_TYPED_BUFFER_RANGES") && d3d12_buffer_bounds_enabled() && d3d12_mesh_private_outputs_enabled();

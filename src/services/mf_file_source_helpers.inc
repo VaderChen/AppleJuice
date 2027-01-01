@@ -193,13 +193,11 @@ const auto resolve_file_media=[&](std::uint64_t url,std::uint32_t flags){
 };
 const auto reader_create=[&](std::uint64_t source_pointer,std::uint64_t options){
     auto source=object(source_pointer,mf::Source);require(!source->closed,shutdown);
-    // Reader 讀取單串流 PCM 與多串流 ASF（原生壓縮樣本）；MP4 由 Media Session 自行解多工與解碼。
-    require(!source->file_source || !source->file_source->movie ||
-            source->file_source->container==mf::SourceContainer::Mp3,0xc00d36c4U);
+    // 單串流的 PCM、MP3 與擷取來源使用同一組游標；ASF 與 MP4 為多串流，可要求未壓縮輸出。
     // 先驗證選項，再建立持有來源的物件，錯誤不洩漏來源引用。
     std::shared_ptr<Object> attributes;if(options){attributes=entry(options).object;const auto cb=attributes->attributes.find(mf::MF_SOURCE_READER_ASYNC_CALLBACK);if(cb!=attributes->attributes.end())require(cb->second.type==13,type_error);}
     const auto p=make(mf::Reader);auto reader=object(p,mf::Reader);reader->parent=source_pointer;hold(source_pointer);
-    if(source->file_source && source->file_source->asf){
+    if(source->file_source && source->file_source->reader_streams()){
         // 多串流來源：children 依串流索引保存各串流的目前輸出型別（初始為原生型別），選取狀態沿用來源的預設。
         const auto presentation=object(source->children.at(0),mf::Presentation);reader->selected=presentation->selected;asf_select(source->file_source,reader->selected);
         for(const auto descriptor:presentation->children){const auto type=object(descriptor,mf::Stream)->children.at(0);hold(type);reader->children.push_back(type);}

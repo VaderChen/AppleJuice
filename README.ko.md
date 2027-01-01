@@ -49,11 +49,11 @@ Apple M4 Pro, 64 GiB 통합 메모리, macOS 27.2.1에서 1920 × 1080으로 녹
 
 <!-- compatibility:start -->
 
-**테스트한 게임 · 62** (2026-12-30) · 별도 집계 도구 · 5
+**테스트한 게임 · 66** (2027-01-02) · 별도 집계 도구 · 5
 
-- <img src="docs/images/support-levels/good.png" width="16" alt=""> 원활 · 48
-- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 원활 (MetalFX) · 5
-- <img src="docs/images/support-levels/playable.png" width="16" alt=""> 플레이 가능 · 3
+- <img src="docs/images/support-levels/good.png" width="16" alt=""> 원활 · 54
+- <img src="docs/images/support-levels/metalfx.png" width="16" alt=""> 원활 (MetalFX) · 4
+- <img src="docs/images/support-levels/playable.png" width="16" alt=""> 플레이 가능 · 2
 - <img src="docs/images/support-levels/slow.png" width="16" alt=""> 저효율 · 3
 - <img src="docs/images/support-levels/menu.png" width="16" alt=""> 실행 가능 · 2
 - <img src="docs/images/support-levels/none.png" width="16" alt=""> 미작동·작업 중 · 1

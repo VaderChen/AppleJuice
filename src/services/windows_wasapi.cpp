@@ -518,7 +518,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wasapi(GuestState& state,Gu
             else if(cls!=wasapi::clsid)result=0x80040154U;
             else if(!dll && !(d(factory_object?1:2)&1U))result=0x80040154U;
             else if(!factory_object && arg(1))result=0x80040110U;
-            else if(!factory_object && (!gui_.com_initializations.contains(threads_.current) || gui_.com_initializations.at(threads_.current)<16))result=0x800401f0U;
+            else if(!factory_object && !com_apartment(threads_.current))result=0x800401f0U;
             else if(iid!=unknown && iid!=interfaces[factory_object?Factory:Enumerator])result=no_interface;
             else put(arg(output),make(factory_object?Factory:Enumerator),bits);
         }else{

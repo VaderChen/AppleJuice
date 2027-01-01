@@ -112,7 +112,10 @@ std::uint64_t WindowsServices::com_agile_owner(std::uint64_t context,std::uint64
             !found->second.forced_stop && apartment && *apartment==entry->owner;};
     if(live(threads_.current))return threads_.current;
     if(live(preferred))return preferred;
-    if(!entry->owner)for(const auto& [thread,value]:threads_.items){(void)value;if(live(thread))return thread;}
+    // 另外挑選 MTA 成員時只用明確初始化的執行緒；隱含成員不會等待 COM 呼叫。
+    if(!entry->owner)for(const auto& [thread,value]:threads_.items){(void)value;
+        const auto initialized=gui_.com_initializations.find(thread);
+        if(initialized!=gui_.com_initializations.end() && initialized->second>=16 && live(thread))return thread;}
     return 0;
 }
 

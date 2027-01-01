@@ -24,8 +24,17 @@
                 return true;
             };
             const auto ex_device=[&](std::uint64_t device){
+                // 方法表的項目可能是常駐入口，不能以函式位址判斷裝置種類；直接查詢 IDirect3DDevice9Ex。
                 if(!device)return false;
-                return method(device,0)==resolve("internal-d3d9","DeviceEx.QueryInterface").value;
+                const auto scratch=allocate_heap(memory,24);if(!scratch)throw std::bad_alloc{};
+                bool supported=false;
+                try {
+                    memory.write(GuestAddress{scratch},guid(0xb18b10ce,0x2649,0x405a,{0x87,0x0f,0x95,0xf7,0x77,0xd4,0x31,0x3a}));
+                    supported=!d3d("DeviceEx.QueryInterface",{device,scratch,scratch+16});
+                    if(supported)d3d("DeviceEx.Release",{device});
+                }catch(...){(void)free_heap(memory,scratch,state);throw;}
+                (void)free_heap(memory,scratch,state);
+                return supported;
             };
             const auto table_for_hd=[&](bool processor){
                 auto& image=runtime_.builtin_images.at(runtime_.modules.at("dxva2.dll"));

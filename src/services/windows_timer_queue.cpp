@@ -2,12 +2,16 @@
 #include <algorithm>
 
 namespace x64arm {
+namespace detail { extern thread_local bool registered_poll_resident; }
 std::uint64_t WindowsServices::acquire_wait_worker(const GuestState& state,GuestMemory& memory,std::uint64_t stack){
     const auto idle=std::find_if(wait_workers_.begin(),wait_workers_.end(),[&](const auto& entry){
         const auto& thread=threads_.items.at(entry.first);
         return !entry.second && !threadpool_worker_reserved(entry.first) && thread.status!=ThreadStatus::Exited && thread.stack_size>=stack;
     });
     if(idle!=wait_workers_.end())return idle->first;
+    // 常駐派送只重用閒置執行緒；本地完成中的服務不能建立執行緒，交回完整路徑。
+    if(detail::registered_poll_resident)return 0;
+    if(local_plain_service_)throw LocalServiceRefused{};
     const auto handle=create_guest_thread(state,memory,resolve("internal-threadpool","WaitDispatch").value,0,stack,0);
     if(!handle)return 0;
     const auto worker=thread_id(handle);runtime_.process_thread_handles.erase(handle);return worker;
@@ -32,7 +36,8 @@ void WindowsServices::collect_timer_queues(){
     });
 }
 void WindowsServices::poll_timer_queues(GuestMemory& memory){
-    timer_workers_exhausted_=false;
+    const bool reuse_only=detail::registered_poll_resident;
+    if(!reuse_only)timer_workers_exhausted_=false;
     if(queue_timers_.empty())return;
     const auto saved_error=last_error_;
     // 以每次到期為獨立工作，允許前一次 callback 等待期間繼續派送。
@@ -40,6 +45,7 @@ void WindowsServices::poll_timer_queues(GuestMemory& memory){
     for(auto& [handle,timer]:queue_timers_){
         if(timer.closing || timer.expired || timer.deadline>runtime_.clock_ticks)continue;
         if(timer.multimedia && (timer.flags&0x30U)){
+            if(reuse_only)continue; // 發訊的多媒體計時器由完整排程推進。
             if(const auto event=runtime_.wait_objects.find(timer.callback);event!=runtime_.wait_objects.end()){
                 event->second.set_signal(true);
                 if(timer.flags&0x20U)multimedia_pulses_.insert(timer.callback);
@@ -48,9 +54,9 @@ void WindowsServices::poll_timer_queues(GuestMemory& memory){
             else {timer.expired=true;timer.closing=true;}
             continue;
         }
-        if(pool_workers_full()){timer_workers_exhausted_=true;break;}
+        if(pool_workers_full()){if(!reuse_only)timer_workers_exhausted_=true;break;}
         const auto worker=acquire_wait_worker(threads_.items.at(threads_.current).context,memory,std::max(UINT64_C(65536),runtime_.image.stack_size));
-        if(!worker){timer_workers_exhausted_=true;break;}
+        if(!worker){if(!reuse_only)timer_workers_exhausted_=true;break;}
         RegisteredWait work;work.callback=timer.callback;work.parameter=timer.parameter;work.worker=worker;
         work.timer_owner=handle;work.armed=false;work.ready=true;work.closing=true;work.timed_out=true;
         if(timer.multimedia)work.callback_batch={{timer.callback,{handle,0,timer.parameter,0,0}}};
@@ -64,6 +70,7 @@ void WindowsServices::poll_timer_queues(GuestMemory& memory){
     last_error_=saved_error;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_timer_queue(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
+    callback_wake_.checked=0;callback_poll_hint_=true; // 期限可能提前，協調者下次重算。
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const auto finish=[&](std::uint64_t result,std::uint32_t error=0){if(error)last_error_=error;arg.return_to(state,result);return std::optional<std::uint32_t>{};};
     const auto u32=[&](unsigned n){return static_cast<std::uint32_t>(arg(n));};

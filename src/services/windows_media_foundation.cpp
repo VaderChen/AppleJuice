@@ -19,6 +19,7 @@
 #include "mf_opm_trust_anchors.hpp"
 #include "registry_text_view.hpp"
 #include "mf_source_formats.hpp"
+#include "mf_mp4_reader.hpp"
 #include "x64arm/windows_guid.hpp"
 #include "x64arm/security_descriptor.hpp"
 #include "x64arm/media_decode.hpp"
@@ -241,6 +242,30 @@ struct FileSourceState {
     std::shared_ptr<const mf::Mp4Movie> movie; // 非空時為 MP4 來源，wave 不使用。
     // 非空時為 ASF 來源，wave 不使用；demux 是整個來源共用的封包解多工狀態（Reader 與 MediaStream 都由此取樣）。
     std::shared_ptr<const mf::AsfMovie> asf;std::shared_ptr<mf::AsfDemux> demux;
+    std::shared_ptr<mf::Mp4Demux> tracks; // MP4 來源供 Source Reader 使用的游標；MediaStream 各自保存位置。
+    // Source Reader 以多串流流程讀取的容器。串流編號是解多工使用的識別，索引是 presentation 內的位置。
+    bool reader_streams()const{return asf || tracks;}
+    std::size_t stream_count()const{return asf?asf->streams.size():movie->tracks.size();}
+    bool stream_video(std::size_t index)const{return asf?asf->streams.at(index).video:movie->tracks.at(index).video;}
+    bool stream_audio(std::size_t index)const{return asf?asf->streams.at(index).audio:movie->tracks.at(index).audio;}
+    std::uint64_t stream_frame_time(std::size_t index)const{return asf && asf->streams.at(index).video?asf->streams[index].frame_time:0;}
+    std::uint8_t stream_number(std::size_t index)const{return asf?asf->streams.at(index).number:static_cast<std::uint8_t>(index+1);}
+    std::size_t stream_index(std::uint8_t number)const{
+        if(!asf)return std::size_t{number}-1;
+        return static_cast<std::size_t>(std::find_if(asf->streams.begin(),asf->streams.end(),[&](const mf::AsfStream& item){return item.number==number;})-asf->streams.begin());
+    }
+    template<class Read> service_callback::Task<std::optional<mf::AsfObject>> next_async(std::uint8_t stream,Read read)const{
+        if(asf)return mf::asf_next_object_async(*asf,*demux,stream,std::move(read));
+        return mf::mp4_next_object_async(*movie,*tracks,stream,std::move(read));
+    }
+    template<class Read> service_callback::Task<bool> seek_async(std::int64_t time,Read read)const{
+        if(asf)return mf::asf_seek_async(*asf,*demux,time,std::move(read));
+        return mp4_seek(movie,tracks,time);
+    }
+    static service_callback::Task<bool> mp4_seek(std::shared_ptr<const mf::Mp4Movie> movie,std::shared_ptr<mf::Mp4Demux> tracks,std::int64_t time){
+        if(tracks->busy)throw mf::AsfBusy{};
+        tracks->seek(*movie,time);co_return true;
+    }
 };
 #include "mf_guest_bytestream.hpp"
 #include "mf_session_state.hpp"
@@ -1410,6 +1435,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         release(item->parent);release(item->state);release(item->callback);release(item->result_object);release(item->current_type);
         for(const auto child:item->children)release(child);for(const auto event:item->events)release(event);
         for(const auto stream:item->media_streams)release(stream);
+        if(item->asf_decode)for(const auto& [stream,transform]:item->asf_decode->transforms){(void)stream;release(transform);}
+        if(item->asf_decode)for(const auto& [stream,pool]:item->asf_decode->pools){(void)stream;release(pool);}
         // ASF 內容資訊的編碼設定存放區：儲存格裡的客體 IPropertyStore 由本物件持有一個參照。
         if(item->asf)for(const auto& [number,cell]:item->asf->stores){
             (void)number;if(const auto store=memory.load(GuestAddress{cell},bits))release(store);
@@ -1497,6 +1524,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
         // IMFVideoMediaType：主要型別為視訊時同一個物件（GetVideoFormat 與 GetAudioFormat 佔同一個方法位置，之後是 GetVideoRepresentation）。
         // DMO IMediaBuffer 包裝：建立時給了樣本則可查出 IMFSample。
         else if(item->kind==mf::LegacyBuffer && iid==mf::iid(mf::Sample) && item->state)pointer=item->state;
+        else if(item->kind==mf::Reader && iid==mf::iid_ReaderEx)pointer=item->pointers.at(mf::Reader);
         else if(item->kind==mf::PluginControl && iid==mf::iid_PluginControl)pointer=item->pointers.at(mf::PluginControl);
         else if(item->evr_sample && iid==mf::iid_DesiredSample)pointer=create(item,mf::DesiredSample);
         else if(item->kind==mf::Sample && item->tracked && iid==mf::iid_TrackedSample)pointer=create(item,mf::TrackedSample);
@@ -1669,12 +1697,13 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
     };
     #include "mf_guest_bytestream_helpers.inc"
     #include "mf_pipeline_helpers.inc"
+    #include "mf_format_helpers.inc"
+    #include "mf_sample_pool_helpers.inc"
     #include "mf_sink_helpers.inc"
     #include "mf_asf_source_helpers.inc"
     #include "mf_session_source_helpers.inc"
     #include "mf_file_source_helpers.inc"
     #include "mf_session_helpers.inc"
-    #include "mf_format_helpers.inc"
     #include "mf_asf_profile_helpers.inc"
     #include "mf_media_encoder_helpers.inc"
     std::uint64_t result=0;
@@ -2026,20 +2055,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                     auto [idle,type]=bridge.retire_sample_pool(pool);
                     for(const auto sample:idle)release(sample);
                     release(type);};
-                const auto new_sample=[&]{
-                    std::uint64_t buffer=0;
-                    if(pool.manager){
-                        const auto device=object(pool.manager,mf::Manager)->parent;require(device!=0,0xc00d6d76U);
-                        GuestScratch scratch(*this,memory,state);const auto desc=scratch.allocate(44),slot=scratch.allocate(8);require(desc && slot,0x8007000eU);
-                        const std::array<std::uint32_t,11> words{pool.width,pool.height,1,1,pool.format,1,0,pool.usage,pool.bind,0,pool.misc};
-                        for(unsigned i=0;i<11;++i)memory.store(GuestAddress{desc+4*i},32,words[i]);
-                        const auto status=static_cast<std::uint32_t>(nested_service(state,memory,"internal-d3d11","CreateTexture2D",{device,desc,0,slot}));require(!status,status);
-                        const auto texture=memory.load(GuestAddress{slot},bits);auto surface=media_graphics_surface(texture,0);
-                        if(!surface){release(texture);throw Failure{0xc00d6d76U};}
-                        buffer=make(mf::Buffer);auto target=object(buffer,mf::Buffer);target->surface=std::move(surface);target->parent=texture;target->maximum=target->length=target->surface->size;
-                    }else buffer=buffer_2d(pool.width,pool.height,pool.code,pool.bottom_up);
-                    std::uint64_t sample=0;try{sample=make(mf::Sample);}catch(...){release(buffer);throw;}
-                    auto created=object(sample,mf::Sample);created->children.push_back(buffer);created->pool_owner=allocator;pool.owned.insert(sample);return sample;};
                 if(name=="SA_SetDirectXManager"){
                     if(arg(1)){require(bridge.objects.contains(arg(1)) && entry(arg(1)).object->kind==mf::Manager,0xc00d6d76U);}
                     if(arg(1)!=pool.manager){uninitialize();hold(arg(1));release(pool.manager);pool.manager=arg(1);}
@@ -2049,21 +2064,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
                     const bool extended=name.ends_with("Ex");const auto initial=d(1),maximum=extended?d(2):d(1);const auto attributes=extended?arg(3):0,type_pointer=arg(extended?4:2);
                     require(maximum && initial<=maximum && maximum<=4096);auto type=object(type_pointer,mf::MediaType);require_video(*type);
                     const auto frame=attribute_scalar(*type,mf::MF_MT_FRAME_SIZE);const auto code=media_code(subtype_of(*type));require(frame>>32 && (frame&UINT32_MAX) && code,invalid_media_type);
-                    std::uint32_t format=0;for(const auto& [dx9,dxgi_format]:dxgi)if(dx9==code){format=dxgi_format;break;}
-                    std::uint32_t bind=8,usage=0,misc=0;
-                    if(attributes){auto store=entry(attributes).object;require(mf::attributes(store->kind),no_interface);
-                        const Guid bind_key=mf::guid(0xeacf97ad,0x065c,0x4408,{0xbe,0xe3,0xfd,0xcb,0xfd,0x12,0x8b,0xe2}),usage_key=mf::guid(0xe85fe442,0x2ca3,0x486e,{0xa9,0xc7,0x10,0x9d,0xda,0x60,0x98,0x80}),
-                            shared_key=mf::guid(0x7b8f32c3,0x6d96,0x4b89,{0x92,0x03,0xdd,0x38,0xb6,0x14,0x14,0xf3});
-                        bind=static_cast<std::uint32_t>(attribute_scalar(*store,bind_key,bind));usage=static_cast<std::uint32_t>(attribute_scalar(*store,usage_key,usage));if(attribute_scalar(*store,shared_key))misc|=2;}
+                    const auto format=pool_format(code);SamplePool options;options.bind=8;
+                    if(attributes){auto store=entry(attributes).object;require(mf::attributes(store->kind),no_interface);pool_options(options,*store);}
                     if(pool.manager)require(format!=0,0xc00d6d76U);
-                    uninitialize();pool.width=static_cast<std::uint32_t>(frame>>32);pool.height=static_cast<std::uint32_t>(frame);pool.code=code;pool.format=format;pool.bind=bind;pool.usage=usage;pool.misc=misc;
+                    uninitialize();pool.width=static_cast<std::uint32_t>(frame>>32);pool.height=static_cast<std::uint32_t>(frame);pool.code=code;pool.format=format;pool.bind=options.bind;pool.usage=options.usage;pool.misc=options.misc;
                     pool.bottom_up=static_cast<std::int32_t>(attribute_scalar(*type,mf::MF_MT_DEFAULT_STRIDE,1))<0;pool.maximum=maximum;hold(type_pointer);pool.type=type_pointer;pool.initialized=true;
-                    try{for(std::uint32_t i=0;i<initial;++i){const auto sample=new_sample();object(sample,mf::Sample)->refs=0;pool.free.push_back(sample);}}catch(...){uninitialize();throw;}
+                    try{for(std::uint32_t i=0;i<initial;++i){const auto sample=pool_create_sample(pool,allocator);object(sample,mf::Sample)->refs=0;pool.free.push_back(sample);}}catch(...){uninitialize();throw;}
                 }else if(name=="SA_AllocateSample"){
-                    out(arg(1));require(pool.initialized,not_initialized);std::uint64_t sample=0;
-                    if(!pool.free.empty()){sample=pool.free.back();pool.free.pop_back();object(sample,mf::Sample)->refs=1;}
-                    else {require(pool.owned.size()<pool.maximum,0xc00d4a3eU);sample=new_sample();}
-                    put(arg(1),sample,bits);
+                    out(arg(1));require(pool.initialized,not_initialized);put(arg(1),pool_take_sample(pool,allocator),bits);
                 }else if(name=="SC_SetCallback"){if(arg(1))(void)foreign_method(arg(1),3);hold(arg(1));release(pool.notify);pool.notify=arg(1);}
                 else if(name=="SC_GetFreeSampleCount"){require(arg(1)!=0,pointer_error);put(arg(1),static_cast<std::uint32_t>(pool.free.size()));}
             }else if(name.starts_with("PC_")){
@@ -2248,7 +2256,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_media_foundation(GuestState
     }catch(const Failure& error){result=error.code;}catch(const MemoryFault&){result=pointer_error;}catch(const std::bad_alloc&){result=0x8007000eU;}catch(const std::invalid_argument&){result=invalid;}catch(const std::logic_error&){result=0xc00d36b2U;}catch(const std::runtime_error&){result=0x80004005U;}
     // 診斷：X64ARM_TRACE_MEDIA_ERRORS=1 時列出回傳失敗 HRESULT 的 Media Foundation 匯出與方法（不改變行為）。
     if((result&0x80000000U) && name!="MFGetSystemTime" && name!="T_GetAudioFormat" && mf_trace_errors_enabled())
-        std::fprintf(stderr,"[media-foundation] %.*s 失敗 hr=0x%08x\n",static_cast<int>(name.size()),name.data(),static_cast<unsigned>(result));
+    {
+        std::string detail;
+        if(name=="QueryInterface" || name.starts_with("A_Get"))try{const auto id=guid(arg(1));detail=" id=";for(const auto byte:id){char text[3];std::snprintf(text,sizeof text,"%02x",byte);detail+=text;}}catch(const std::exception&){}
+        std::fprintf(stderr,"[media-foundation] %.*s 失敗 hr=0x%08x%s\n",static_cast<int>(name.size()),name.data(),static_cast<unsigned>(result),detail.c_str());
+    }
     if(!callbacks.empty()){start_callbacks(state,memory,std::move(callbacks),Continuation::Return,result);return std::nullopt;}
     arg.return_to(state,result,name=="MFGetSystemTime" || name=="T_GetAudioFormat" || name=="MFllMulDiv");return std::nullopt;
 }

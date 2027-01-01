@@ -19,6 +19,8 @@ struct ProgramCompatibility {
     std::string_view gpu_driver_version{}; // 與 gpu_vendor 一起回報的驅動版本 "a.b.c.d"（X64ARM_GPU_DRIVER_VERSION；空＝本引擎的版本）
     std::string_view guest_environment{};  // 加入程序初始環境的變數 "NAME=VALUE"（多筆以 \n 分隔；經 X64ARM_GUEST_ENVIRONMENT 傳入，見 services/guest_environment_request.hpp；明確設定的同名變數優先）
     unsigned d3d12_feature_level{}; // D3D12CreateDevice 接受的最高特性等級（X64ARM_D3D12_FEATURE_LEVEL；0＝不改，實際支援的 12_1；明確設定環境變數時以設定為準）
+    bool visible_inherited{true};   // visible_processors 是否由子程序沿用；false＝只影響這個程序本身
+    bool typed_uav_load{};          // 回報支援額外格式的型別化 UAV 讀取（X64ARM_METAL_TYPED_UAV_LOAD；功能一律可用，預設不回報；明確設定環境變數時以設定為準）
 };
 inline constexpr ProgramCompatibility program_compatibility[]{
     // Forza Horizon 6：邏輯處理器少於 5 個即顯示 FH101 並只能結束。預設使用六個實際 vCPU。
@@ -29,6 +31,10 @@ inline constexpr ProgramCompatibility program_compatibility[]{
     //「Invalid Gaming Services Detected」無法繼續；遊戲本身支援的另一條路徑是 Steam Deck：ISteamUtils::IsSteamRunningOnSteamDeck()
     //（steamclient64.dll 讀程序環境變數 SteamDeck）為真時略過該檢查、存檔改用行程內上傳。因此只對 FH6 加上這個環境變數。
     {"forzahorizon6.exe", 6, 6, 2, 0, {}, "SteamDeck=1"},
+    // Steam 用戶端以「邏輯處理器數 − 2，至少 1」決定下載內容的解密與解壓縮執行緒數。兩個 vCPU 時只有一條執行緒，單核滿載成為
+    // 下載速度的上限，另一個 vCPU 卻大半閒置。回報四個邏輯處理器（vCPU 數不變）使其開出兩條；只影響用戶端本身，
+    // 網頁程序與遊戲仍依各自的 vCPU 數配置執行緒。
+    {"steam.exe", 0, 4, 0, 0, {}, {}, 0, false},
     // Steam 的 Chromium（CEF）在 Windows 上只對名單內的顯示卡廠商開啟 GPU 柵格化；回報 Apple（0x106B）時整個介面
     // 改在 CPU 柵格化後逐塊上傳，影片也走不到可用的上傳路徑（商店預告片顯示成全白），已影響正常使用。
     // 因此只對這支程式改報 AMD 的廠商編號，其子程序（GPU／renderer 程序）沿用；其他程式看到的顯示卡不變。
@@ -38,6 +44,9 @@ inline constexpr ProgramCompatibility program_compatibility[]{
     // FINAL FANTASY VII REBIRTH：以最低特性等級 12_2 建立裝置，失敗就顯示「DX12 is not supported on your system」並結束。實際用到的只有
     // 網格著色器（已支援）；12_2 另外包含的光線追蹤、VRS 與 sampler feedback 照常由 CheckFeatureSupport 回報未支援，遊戲依此不使用。
     {"ff7rebirth_.exe", 0, 0, 0, 0, {}, {}, 0xc200},
+    // FINAL FANTASY XVI DEMO：啟動時要求 R16G16_FLOAT、R11G11B10_FLOAT、R10G10B10A2_UNORM 的型別化 UAV 讀取，沒有就顯示
+    //「Graphics card is not supported」並結束。
+    {"ffxvi_demo.exe", 0, 0, 0, 0, {}, {}, 0, true, true},
 };
 inline std::string program_compatibility_image_name(std::string_view image) {
     auto name = std::filesystem::path(std::string(image)).filename().string();

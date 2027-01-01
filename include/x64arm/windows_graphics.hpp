@@ -54,7 +54,7 @@ struct GraphicsResourceAllocation {std::uint64_t size{},alignment{};};
 struct GraphicsTileMapping {std::uint32_t level{},slice{};std::array<std::uint32_t,3> origin{},size{1,1,1};std::uint64_t heap_tile{};bool map{};};
 // 分塊資源的磚形狀（緩衝為 65536×1×1 位元組）與 mip 尾段：first_tail_level 起的 mip 合併成每層 tail_bytes 的尾段。
 struct GraphicsTiling {std::array<std::uint32_t,3> shape{};std::uint32_t first_tail_level{};std::uint64_t tail_bytes{};};
-struct GraphicsResource:GraphicsObject {
+struct GraphicsResource:GraphicsObject,std::enable_shared_from_this<GraphicsResource> {
     GraphicsResourceDesc desc;
     // GPU 端唯讀（D3D12 UPLOAD 堆積的緩衝：只能由 CPU 寫入，不能當 UAV、串流輸出或複製目的）。建立後、第一次使用前設定。
     // 後端判斷「這個輸入是否可能被先前的 GPU 工作寫過」時，這類緩衝不必因為有 UAV 寫入就保守視為已寫。
@@ -69,7 +69,11 @@ struct GraphicsResource:GraphicsObject {
 // 散落項目的寫入：第 i 筆資料（stride 位元組，4 的倍數）寫到緩衝的第 indices[i] 項。
 struct GraphicsScatter {std::shared_ptr<GraphicsResource> destination;std::span<const std::uint8_t> data;std::uint32_t stride{};};
 struct GraphicsIndirectCountMask {std::shared_ptr<GraphicsResource> arguments;std::uint32_t offset{},stride{},words{},maximum{};
-    std::shared_ptr<GraphicsResource> count;std::uint32_t count_offset{},target_offset{};bool dispatch{};};
+    std::shared_ptr<GraphicsResource> count;std::uint32_t count_offset{},target_offset{};bool dispatch{};
+    std::vector<std::uint32_t> literal{};}; // arguments 為空時改用這裡的參數（maximum×words 個字，緊密排列）
+// 由 GPU 述詞決定是否執行的緩衝寫入：source 非空時從 source_offset 複製，否則以 pattern（16 位元組）重複填滿。位移與長度皆為 4 的倍數。
+struct GraphicsPredicatedWrite {std::shared_ptr<GraphicsResource> target;std::uint32_t target_offset{},bytes{};
+    std::shared_ptr<GraphicsResource> source;std::uint32_t source_offset{};std::array<std::uint8_t,16> pattern{};};
 struct GraphicsStreamElement {std::string semantic;std::uint32_t index{},first{},count{},slot{},stream{};};
 struct GraphicsStreamStatistics {std::uint64_t written{},needed{};};
 // D3D11_QUERY_DATA_PIPELINE_STATISTICS 的 11 個計數（順序與欄位相同）。由後端在命令執行緒依提交順序累加；
@@ -81,6 +85,8 @@ struct GraphicsPipelineStatistics {std::uint64_t ia_vertices{},ia_primitives{},v
 // source：D3D12 離散資源的非零 space／高編號暫存器改用未占用 slot，這裡保存原始暫存器（UINT32_MAX 表示未重新對應）。
 // dimension：著色器宣告的貼圖維度（數值同 D3D_SRV_DIMENSION，0 表示未知）。
 // typed_array：種類 6／7 的描述元陣列元素是型別化緩衝（texture_buffer）；表項每筆 16 位元組（資源 ID、殘餘元素位移、元素數），見 rewrite_typed_buffer_arrays。
+// 種類 16：緩衝位址表。種類 0／3 的 native_slot 自 graphics_spilled_buffer_base 起表示不占原生槽位，而是該表的第幾筆（8 位元組 GPU 位址）。
+inline constexpr std::uint32_t graphics_spilled_buffer_base=32,graphics_spilled_buffer_limit=64;
 struct GraphicsBinding {std::uint32_t type{},slot{},native_slot{},counter_slot{UINT32_MAX},space{},count{},source{UINT32_MAX},dimension{},typed_array{};};
 struct GraphicsInput {std::string semantic;std::uint32_t index{},attribute{},component{};}; // component：0 浮點、1 無號、2 有號。
 struct GraphicsLegacyShader {std::string source,entry;std::vector<GraphicsBinding> bindings;std::vector<GraphicsInput> inputs;};
@@ -443,6 +449,11 @@ public:
     virtual std::shared_ptr<const GraphicsTimestampFuture> graphics_timestamp_future(){auto future=std::make_shared<GraphicsTimestampFuture>();future->value=graphics_timestamp();future->done.store(true,std::memory_order_release);return future;}
     virtual void graphics_write(const GraphicsView&,std::span<const std::uint8_t>,std::uint32_t,std::uint32_t){throw std::runtime_error("後端缺少資源寫入");}
     virtual void graphics_write_discard(const GraphicsView& view,std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image){graphics_write(view,data,row,image);}
+    // 寫入整個資源（第 0 層、第 0 片）的內容，列距由格式決定；discard：舊內容作廢。語義與上面兩個相同，只需要資源本身，不必先組出檢視。
+    virtual void graphics_write_bytes(const std::shared_ptr<GraphicsResource>& resource,std::span<const std::uint8_t> data,bool discard){
+        GraphicsView view;view.resource=resource;view.format=resource->desc.format;
+        if(discard)graphics_write_discard(view,data,0,0);else graphics_write(view,data,0,0);
+    }
     // WRITE_NO_OVERWRITE 的整個資源上傳：呼叫端保證 GPU 使用中的範圍與上次上傳的位元組相同，後端可直接寫入而不等待。
     virtual void graphics_write_no_overwrite(const GraphicsView& view,std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image){graphics_write(view,data,row,image);}
     // 緩衝範圍寫入，呼叫端保證這個範圍尚未被任何已編碼的命令引用（暫存區每段只寫一次再綁定）：後端可直接寫入
@@ -488,6 +499,13 @@ public:
     // 依 count 資源 count_offset 處的計數遮罩後緊密寫入 target 的 target_offset——第 i≥min(計數, maximum) 筆的實例數（繪製）或三個群組數（dispatch）歸零。
     // 一批共用一個 compute 段落；任一項形狀不支援就回傳 false 且不排入任何命令，呼叫端改回讀計數。
     virtual bool graphics_indirect_count_masks(std::span<const GraphicsIndirectCountMask>,const std::shared_ptr<GraphicsResource>&){return false;}
+    // D3D12 SetPredication（依命令順序、不經 CPU）：讀 source 的 64 位元值（offset 對齊 8），要略過時在 target 開頭寫 0，要執行時寫 0xFFFFFFFF。
+    // skip_when_zero 對應 D3D12_PREDICATION_OP_EQUAL_ZERO。target 可直接作為 graphics_indirect_count_masks 的計數緩衝。
+    virtual bool graphics_predicate(const std::shared_ptr<GraphicsResource>&,std::uint32_t,bool,const std::shared_ptr<GraphicsResource>&){return false;}
+    // 述詞（graphics_predicate 的 target）為 0 時目的緩衝保持原值。形狀不支援時回傳 false 且不排入命令。
+    virtual bool graphics_predicated_write(const GraphicsPredicatedWrite&,const std::shared_ptr<GraphicsResource>&){return false;}
+    // 緩衝 UAV 清除的述詞版本，清除值的換算與 graphics_clear_unordered 相同。
+    virtual bool graphics_predicated_clear_unordered(const GraphicsView&,std::array<std::uint32_t,4>,bool,const std::shared_ptr<GraphicsResource>&){return false;}
     // 遮擋查詢解析（D3D12 ResolveQueryData）：每個查詢的 visibility 緩衝前 slots 個 64 位元計數相加，依序寫到 destination 的 offset 起
     //（binary 時非零寫 1）。在命令流中於 GPU 完成，不讓 CPU 等待；buffer 為空的查詢寫 0。後端不支援時回傳 false。
     virtual bool graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery>,const std::shared_ptr<GraphicsResource>&,std::uint64_t,bool){return false;}

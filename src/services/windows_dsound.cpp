@@ -286,7 +286,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dsound(GuestState& state,Gu
         }else if(name=="CoCreateInstance"){
             check_out(arg(4),unit);write(arg(4),0,bits);Guid cls{},iid{};memory.read(GuestAddress{arg(0)},cls);memory.read(GuestAddress{arg(3)},iid);
             if(arg(1))result=0x80040110U;else if(!(arg(2)&1))result=0x80040154U;
-            else if(!gui_.com_initializations.contains(threads_.current) || gui_.com_initializations.at(threads_.current)<16)result=0x800401f0U;
+            else if(!com_apartment(threads_.current))result=0x800401f0U;
             else {try{write(arg(4),instantiate(cls,iid,false),bits);}catch(const std::invalid_argument&){result=no_interface;}}
         }else if(name.starts_with("DirectSound") && name.find("Enumerate")!=name.npos){
             if(!arg(0))result=invalid;
@@ -568,7 +568,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_dsound(GuestState& state,Gu
                     if(!(o.flags&0x200))result=control_unavailable;
                     else if(pcm.playing || o.locked)result=invalid_call;
                     else if(arg(1)>64 || (!arg(1) && (arg(2) || arg(3))) || (arg(1) && !arg(2)))result=invalid;
-                    else if(!gui_.com_initializations.contains(threads_.current) || gui_.com_initializations.at(threads_.current)<16)result=0x800401f0U;
+                    else if(!com_apartment(threads_.current))result=0x800401f0U;
                     else {const auto count=static_cast<unsigned>(arg(1)),stride=x86_?32U:40U;if(arg(3))check_out(arg(3),count*4);std::vector<Object::EffectEntry> effects;std::vector<std::shared_ptr<audio::Effect>> processing;std::vector<std::uint32_t> codes;effects.reserve(count);processing.reserve(count);codes.reserve(count);bool unknown_effect=false,unallocated=false;
                         for(unsigned i=0;i<count;++i){const auto p=arg(2)+i*stride;const auto size=read(p,0),flags=read(p,4);Guid cls{};memory.read(GuestAddress{p+8},cls);if(size!=stride || flags&~UINT64_C(3) || flags==3 || read(p,24,bits) || read(p,x86_?28:32,bits))throw std::invalid_argument("DSEFFECTDESC 無效");const auto it=std::find(dsound::effect_classes.begin(),dsound::effect_classes.end(),cls);
                             if(it==dsound::effect_classes.end()){unknown_effect=true;codes.push_back(5);continue;}codes.push_back(0);const auto type=static_cast<audio::Effect::Type>(it-dsound::effect_classes.begin());auto effect=std::make_shared<audio::Effect>(type);const bool hardware=(flags&1)!=0,allocated=!hardware && !(o.flags&0x40000);effects.push_back({effect,0,allocated,hardware});if(allocated)processing.push_back(effect);else if(hardware && !(o.flags&0x40000))unallocated=true;}

@@ -6,16 +6,18 @@
         if(sized)enqueue_gui_message({hwnd,0,static_cast<std::uint64_t>(width)|(static_cast<std::uint64_t>(height)<<16),5});
     };
     const auto restore_graphics_fullscreen=[&](auto& id){
-        if(!id.fullscreen)return true;
+        auto& shape=fullscreen_fields(id); // 視窗化時的狀態：各圖形介面自己存放的位置不同
+        if(!shape.fullscreen)return true;
         if(native_gui_ && !native_gui_->display_fullscreen(id.window,false))return false;
         if(gui_.windows.contains(id.window)){
-            auto& window=gui_.windows.at(id.window);window.style=id.windowed_style;window.ex_style=id.windowed_ex_style;window.frame_insets=id.windowed_insets;
-            notify_swap_window(id.window,id.windowed_rect[0],id.windowed_rect[1],static_cast<std::uint32_t>(id.windowed_rect[2]),static_cast<std::uint32_t>(id.windowed_rect[3]));
+            auto& window=gui_.windows.at(id.window);window.style=shape.windowed_style;window.ex_style=shape.windowed_ex_style;window.frame_insets=shape.windowed_insets;
+            notify_swap_window(id.window,shape.windowed_rect[0],shape.windowed_rect[1],static_cast<std::uint32_t>(shape.windowed_rect[2]),static_cast<std::uint32_t>(shape.windowed_rect[3]));
         }
-        id.fullscreen=false;return true;
+        shape.fullscreen=false;return true;
     };
     const auto enter_graphics_fullscreen=[&](auto& id,const std::optional<GuiDisplayMode>& mode){
-        if(!id.fullscreen){
+        auto& shape=fullscreen_fields(id);
+        if(!shape.fullscreen){
             const auto directory=processes_ && runtime_.network.external_io?mapping_session():std::string{};
             if(vidpn_fse_block(directory,{},directory.empty() && local_vidpn_fse_block(dxcore_)))return false;
         }
@@ -37,7 +39,7 @@
             return false;
         }
         auto& window=found->second;
-        if(!id.fullscreen){id.windowed_rect={window.x,window.y,static_cast<std::int32_t>(window.width),static_cast<std::int32_t>(window.height)};id.windowed_style=window.style;id.windowed_ex_style=window.ex_style;id.windowed_insets=window.frame_insets;}
+        if(!shape.fullscreen){shape.windowed_rect={window.x,window.y,static_cast<std::int32_t>(window.width),static_cast<std::int32_t>(window.height)};shape.windowed_style=window.style;shape.windowed_ex_style=window.ex_style;shape.windowed_insets=window.frame_insets;}
         window.style=(window.style&~0x00cf0000U)|0x80000000U;window.frame_insets=std::array<std::uint32_t,4>{};
         // 全螢幕視窗蓋滿實際生效的顯示模式：切換實體模式後，螢幕框架要稍後才更新，直接用原生回報的目前模式尺寸
         //（客體自訂的 ChangeDisplaySettings 模式仍以螢幕範圍為準）。
@@ -45,5 +47,5 @@
         if(!gui_.display_mode && native_gui_)if(const auto actual=native_gui_->current_display_mode();actual && actual->width && actual->height){
             rect[2]=rect[0]+static_cast<std::int32_t>(actual->width);rect[3]=rect[1]+static_cast<std::int32_t>(actual->height);}
         notify_swap_window(id.window,rect[0],rect[1],static_cast<std::uint32_t>(rect[2]-rect[0]),static_cast<std::uint32_t>(rect[3]-rect[1]));
-        id.fullscreen=true;return true;
+        shape.fullscreen=true;return true;
     };

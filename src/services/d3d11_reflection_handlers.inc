@@ -18,31 +18,31 @@
             require(arg(0)!=0 && arg(1)>0 && arg(1)<=16U*1024U*1024U);
             auto reflection=std::make_shared<dxbc::Reflection>(read_bytes(memory,arg(0),static_cast<std::size_t>(arg(1))));
             require(reflection->version!=0);
-            auto id=create(Kind::Reflection);id->reflection=std::move(reflection);id->reflection_owner=id->root;
+            auto id=create(Kind::Reflection);id->reflection_fields->reflection=std::move(reflection);id->reflection_fields->reflection_owner=id->root;
             id->sequence=abi;
             try{
                 const auto pointer=iid==d3d10_guid::IID_ID3D10ShaderReflection1?interface(id,Kind::Reflection10_1):id->root;
                 write_pointer(arg(out),pointer);
             }catch(...){release(id->root);throw;}
         }else if(symbol.starts_with("Reflect")){
-            graphics_handled=true;auto id=object(arg(0)).identity;require(bool(id->reflection));
-            auto root=typed(id->reflection_owner,Kind::Reflection);const auto& r=*id->reflection;
+            graphics_handled=true;auto id=object(arg(0)).identity;require(bool(id->reflection_fields->reflection));
+            auto root=typed(id->reflection_fields->reflection_owner,Kind::Reflection);const auto& r=*id->reflection_fields->reflection;
             const auto string=[&](const std::string& text){
-                if(const auto it=root->reflection_strings.find(text);it!=root->reflection_strings.end())return it->second;
+                if(const auto it=root->reflection_fields->reflection_strings.find(text);it!=root->reflection_fields->reflection_strings.end())return it->second;
                 const auto address=allocate_heap(memory,text.size()+1);if(!address)throw std::bad_alloc{};
                 root->allocations.push_back(address);memory.write(GuestAddress{address},std::span(reinterpret_cast<const std::uint8_t*>(text.c_str()),text.size()+1));
-                root->reflection_strings.emplace(text,address);return address;
+                root->reflection_fields->reflection_strings.emplace(text,address);return address;
             };
             const auto sub=[&](Kind kind,unsigned buffer,unsigned variable,const dxbc::Type* type,unsigned offset)->std::uint64_t{
                 for(const auto pointer:root->bindings["ReflectionChildren"]){
-                    auto old=object(pointer).identity;if(old->kind==kind && old->reflection_buffer==buffer && old->reflection_variable==variable && old->reflection_type==type && old->reflection_offset==offset)return pointer;
+                    auto old=object(pointer).identity;if(old->kind==kind && old->reflection_fields->reflection_buffer==buffer && old->reflection_fields->reflection_variable==variable && old->reflection_fields->reflection_type==type && old->reflection_fields->reflection_offset==offset)return pointer;
                 }
-                auto child_id=create(kind);child_id->reflection=id->reflection;child_id->reflection_owner=root->root;
-                child_id->reflection_buffer=buffer;child_id->reflection_variable=variable;child_id->reflection_type=type;child_id->reflection_offset=offset;
+                auto child_id=create(kind);child_id->reflection_fields->reflection=id->reflection_fields->reflection;child_id->reflection_fields->reflection_owner=root->root;
+                child_id->reflection_fields->reflection_buffer=buffer;child_id->reflection_fields->reflection_variable=variable;child_id->reflection_fields->reflection_type=type;child_id->reflection_fields->reflection_offset=offset;
                 root->bindings["ReflectionChildren"].push_back(child_id->root);return child_id->root;
             };
-            const auto buffer=[&]()->const dxbc::Buffer*{return id->reflection_buffer<r.buffers.size()?&r.buffers[id->reflection_buffer]:nullptr;};
-            const auto variable=[&]()->const dxbc::Variable*{const auto b=buffer();return b && id->reflection_variable<b->variables.size()?&b->variables[id->reflection_variable]:nullptr;};
+            const auto buffer=[&]()->const dxbc::Buffer*{return id->reflection_fields->reflection_buffer<r.buffers.size()?&r.buffers[id->reflection_fields->reflection_buffer]:nullptr;};
+            const auto variable=[&]()->const dxbc::Variable*{const auto b=buffer();return b && id->reflection_fields->reflection_variable<b->variables.size()?&b->variables[id->reflection_fields->reflection_variable]:nullptr;};
             const auto stat=[&](unsigned index){return index<r.statistics.size()?r.statistics[index]:0U;};
             const auto words=[&](std::uint64_t out,std::span<const std::uint32_t> values){memory.check(GuestAddress{out},values.size()*4,Access::Write);for(std::size_t i=0;i<values.size();++i)memory.store(GuestAddress{out+i*4},32,values[i]);};
             // 反射會以子介面代表查無資料。應用程式經常用 GetDesc 探測選用欄位，
@@ -67,9 +67,9 @@
                 result=sub(Kind::ReflectionBuffer,index,UINT32_MAX,nullptr,0);
             }else if(symbol=="ReflectVariableByName" || symbol=="ReflectBufferVariableByName" || symbol=="ReflectBufferVariableByIndex"){
                 unsigned bi=UINT32_MAX,vi=UINT32_MAX;
-                if(symbol=="ReflectBufferVariableByIndex"){bi=id->reflection_buffer;vi=u32(1);}
+                if(symbol=="ReflectBufferVariableByIndex"){bi=id->reflection_fields->reflection_buffer;vi=u32(1);}
                 else {const auto name=arg(1)?read_ansi(memory,arg(1)):std::string{};
-                    for(unsigned b=0;b<r.buffers.size();++b){if(symbol=="ReflectBufferVariableByName" && b!=id->reflection_buffer)continue;
+                    for(unsigned b=0;b<r.buffers.size();++b){if(symbol=="ReflectBufferVariableByName" && b!=id->reflection_fields->reflection_buffer)continue;
                         for(unsigned v=0;v<r.buffers[b].variables.size();++v)if(r.buffers[b].variables[v].name==name){bi=b;vi=v;break;}
                         if(vi!=UINT32_MAX)break;
                     }
@@ -111,47 +111,47 @@
                     memory.fill(GuestAddress{arg(1)},0,short_desc?tail:tail+16);write_pointer(arg(1),string(v->name));const std::array values{v->offset,v->size,v->flags};words(arg(1)+pointer_size,values);
                     if(!v->initial.empty()){
                         // 預設值區塊屬於反射物件，同一變數每次回傳同一指標（原本每次 GetDesc 都配置新區塊，直到釋放反射物件才歸還）。
-                        const auto key=(std::uint64_t{id->reflection_buffer}<<32)|id->reflection_variable;
-                        auto cached=root->reflection_initials.find(key);
-                        if(cached==root->reflection_initials.end()){
+                        const auto key=(std::uint64_t{id->reflection_fields->reflection_buffer}<<32)|id->reflection_fields->reflection_variable;
+                        auto cached=root->reflection_fields->reflection_initials.find(key);
+                        if(cached==root->reflection_fields->reflection_initials.end()){
                             const auto address=allocate_heap(memory,v->initial.size());if(!address)throw std::bad_alloc{};root->allocations.push_back(address);
-                            memory.write(GuestAddress{address},v->initial);cached=root->reflection_initials.emplace(key,address).first;
+                            memory.write(GuestAddress{address},v->initial);cached=root->reflection_fields->reflection_initials.emplace(key,address).first;
                         }
                         write_pointer(arg(1)+value_at,cached->second);
                     }
                     if(!short_desc){const std::array bindings{v->texture,v->textures,v->sampler,v->samplers};words(arg(1)+tail,bindings);}
                 }
             }else if(symbol=="ReflectVariableType"){
-                const auto v=variable();result=sub(Kind::ReflectionType,id->reflection_buffer,id->reflection_variable,v?v->type.get():nullptr,0);
-            }else if(symbol=="ReflectVariableBuffer")result=sub(Kind::ReflectionBuffer,id->reflection_buffer,UINT32_MAX,nullptr,0);
+                const auto v=variable();result=sub(Kind::ReflectionType,id->reflection_fields->reflection_buffer,id->reflection_fields->reflection_variable,v?v->type.get():nullptr,0);
+            }else if(symbol=="ReflectVariableBuffer")result=sub(Kind::ReflectionBuffer,id->reflection_fields->reflection_buffer,UINT32_MAX,nullptr,0);
             else if(symbol=="ReflectInterfaceSlot"){
                 const auto v=variable();result=UINT32_MAX;
                 if(v && buffer()->type==2 && u32(1)<std::max(1U,v->type->elements))result=v->offset+u32(1);
             }else if(symbol=="ReflectTypeDesc"){
-                const auto t=id->reflection_type;
+                const auto t=id->reflection_fields->reflection_type;
                 if(!t || !arg(1))missing_descriptor();
                 else{
                     const unsigned name_at=x86_?28U:32U;
                     const bool short_desc=root->sequence<40; // D3D10_SHADER_TYPE_DESC 沒有 Name
-                    memory.fill(GuestAddress{arg(1)},0,short_desc?28U:name_at+pointer_size);const std::array values{t->classification,t->base,t->rows,t->columns,t->elements,static_cast<unsigned>(t->members.size()),id->reflection_offset};words(arg(1),values);
+                    memory.fill(GuestAddress{arg(1)},0,short_desc?28U:name_at+pointer_size);const std::array values{t->classification,t->base,t->rows,t->columns,t->elements,static_cast<unsigned>(t->members.size()),id->reflection_fields->reflection_offset};words(arg(1),values);
                     if(!short_desc && !t->name.empty())write_pointer(arg(1)+name_at,string(t->name));
                 }
             }else if(symbol=="ReflectMemberByIndex" || symbol=="ReflectMemberByName" || symbol=="ReflectMemberName"){
-                const auto t=id->reflection_type;unsigned index=u32(1);
+                const auto t=id->reflection_fields->reflection_type;unsigned index=u32(1);
                 if(symbol=="ReflectMemberByName"){const auto name=arg(1)?read_ansi(memory,arg(1)):std::string{};index=UINT32_MAX;if(t)for(unsigned i=0;i<t->members.size();++i)if(t->members[i].name==name){index=i;break;}}
                 const auto m=t && index<t->members.size()?&t->members[index]:nullptr;
                 if(symbol=="ReflectMemberName")result=m?string(m->name):0;
-                else result=sub(Kind::ReflectionType,id->reflection_buffer,id->reflection_variable,m?m->type.get():nullptr,m?m->offset:0);
+                else result=sub(Kind::ReflectionType,id->reflection_fields->reflection_buffer,id->reflection_fields->reflection_variable,m?m->type.get():nullptr,m?m->offset:0);
             }else if(symbol=="ReflectSubType" || symbol=="ReflectBaseClass" || symbol=="ReflectTypeInterface" || symbol=="ReflectTypeInterfaces"){
-                const auto t=id->reflection_type;
+                const auto t=id->reflection_fields->reflection_type;
                 if(symbol=="ReflectTypeInterfaces")result=t?t->interfaces.size():0;
                 else {
                     const dxbc::Type* target=nullptr;
                     if(t){if(symbol=="ReflectSubType")target=t->subtype.get();else if(symbol=="ReflectBaseClass")target=t->parent.get();else if(u32(1)<t->interfaces.size())target=t->interfaces[u32(1)].get();}
-                    result=sub(Kind::ReflectionType,id->reflection_buffer,id->reflection_variable,target,0);
+                    result=sub(Kind::ReflectionType,id->reflection_fields->reflection_buffer,id->reflection_fields->reflection_variable,target,0);
                 }
             }else if(symbol=="ReflectTypeEqual" || symbol=="ReflectIsOfType" || symbol=="ReflectImplements"){
-                require(id->reflection_type);const auto other=arg(1)?typed(arg(1),Kind::ReflectionType)->reflection_type:nullptr;
+                require(id->reflection_fields->reflection_type);const auto other=arg(1)?typed(arg(1),Kind::ReflectionType)->reflection_fields->reflection_type:nullptr;
                 const auto equal=[&](auto&& self,const dxbc::Type* a,const dxbc::Type* b,unsigned depth)->bool{
                     if(!a || !b)return a==b;if(a==b)return true;if(depth>64)return false;
                     if(std::tie(a->name,a->classification,a->base,a->rows,a->columns,a->elements)!=std::tie(b->name,b->classification,b->base,b->rows,b->columns,b->elements) || a->members.size()!=b->members.size() || a->interfaces.size()!=b->interfaces.size())return false;
@@ -162,8 +162,8 @@
                 };
                 bool match=false;
                 if(other){
-                    if(symbol=="ReflectTypeEqual")match=equal(equal,id->reflection_type,other,0);
-                    else for(auto t=id->reflection_type;t && !match;t=t->parent.get()){
+                    if(symbol=="ReflectTypeEqual")match=equal(equal,id->reflection_fields->reflection_type,other,0);
+                    else for(auto t=id->reflection_fields->reflection_type;t && !match;t=t->parent.get()){
                         if(symbol=="ReflectIsOfType")match=equal(equal,t,other,0);
                         else for(const auto& implemented:t->interfaces)if(equal(equal,implemented.get(),other,0)){match=true;break;}
                     }

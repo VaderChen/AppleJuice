@@ -56,7 +56,7 @@
         const auto clear_tracking=[&](const auto& context,const GraphicsView& view)->std::uint32_t{
             constexpr auto shared_or_tiled=0x2U|0x100U|0x800U|0x40000U;
             if(!view.resource || view.resource->desc.dimension==1 || (view.resource->desc.misc&shared_or_tiled) ||
-               !object(context->device).identity->on12_refs.empty())return 0;
+               !object(context->device).identity->swap_fields->on12_refs.empty())return 0;
             return graphics_clear_implicit;
         };
         const auto view_of=[&](std::uint64_t pointer){if(!pointer)return GraphicsView{};auto id=object(pointer).identity;require(bool(id->resource) || bool(id->graphics_view.resource));return id->graphics_view.resource?id->graphics_view:GraphicsView{id->resource,id->resource->desc.format,0,id->resource->desc.levels,0,id->resource->desc.layers};};
@@ -66,8 +66,8 @@
             if(predicable)if(const auto pointer=binding(context,"Predicate")){
                 const auto query=object(pointer).identity;const auto expected=context->predicate_value;
                 auto execute=std::move(command.execute);command.execute=[query,expected,execute=std::move(execute)](auto& native){
-                    if(!query->query_ready)throw std::invalid_argument("predicate 尚無已完成的查詢結果");
-                    const bool value=word(query->query_data,0)!=0;
+                    if(!query->query_fields->query_ready)throw std::invalid_argument("predicate 尚無已完成的查詢結果");
+                    const bool value=word(query->query_fields->query_data,0)!=0;
                     if(std::getenv("X64ARM_TRACE_PREDICATION"))std::fprintf(stderr,"[predication] value=%u expected=%u execute=%u\n",static_cast<unsigned>(value),static_cast<unsigned>(expected),static_cast<unsigned>(value!=expected));
                     if(value!=expected)execute(native);
                 };
@@ -119,10 +119,10 @@
         // 清零與繪製走同一個提交順序；已清零位元組數在提交執行時更新，延遲 context 亦同。
         const auto visibility_zero=[&](const std::shared_ptr<Identity>& context,const std::shared_ptr<Identity>& query,const GraphicsView& view,std::uint32_t offset){
             static const std::vector<std::uint8_t> zero(4096);
-            const auto first=query->visibility_planned;
+            const auto first=query->query_fields->visibility_planned;
             if(offset<first || first>=65536)return;
             const auto count=static_cast<std::uint32_t>(std::min<std::uint64_t>(zero.size(),65536-first));
-            query->visibility_planned=first+count;
+            query->query_fields->visibility_planned=first+count;
             auto chunk=view;chunk.first=first;chunk.count=count;
             submit(context,{[chunk](auto& native){native.graphics_write(chunk,std::span<const std::uint8_t>(zero.data(),chunk.count),0,0);}},false);
         };
@@ -131,7 +131,7 @@
         const auto assign_visibility=[&](const std::shared_ptr<Identity>& context,GraphicsDraw& draw){
             if(const auto pointer=binding(context,"Visibility")){
                 auto query=object(pointer).identity;require(query->sequence<8192);
-                if(query->visibility_pooled)d3d11_pooled_visibility(bridge,*context,*query,draw);
+                if(query->query_fields->visibility_pooled)d3d11_pooled_visibility(bridge,*context,*query,draw);
                 else{const auto slot=static_cast<std::uint32_t>(query->sequence++*8);visibility_zero(context,query,view_of(pointer),slot);
                     draw.visibility=query->resource;draw.visibility_offset=slot;}
             }
@@ -141,8 +141,8 @@
             if(!draw.visibility && !context->context_type && d3d11_visibility_pool_enabled())d3d11_pooled_slot(bridge,*context,draw);
             for(auto it=context->pipeline->pipeline_queries.begin();it!=context->pipeline->pipeline_queries.end();){
                 const auto found=bridge.objects.find_fast(*it);
-                if(found==bridge.objects.end() || !found->second.identity || !found->second.identity->query_active){it=context->pipeline->pipeline_queries.erase(it);continue;}
-                if(draw.visibility && draw.visibility==context->visibility_pool)d3d11_visibility_append(*found->second.identity,draw);
+                if(found==bridge.objects.end() || !found->second.identity || !found->second.identity->query_fields->query_active){it=context->pipeline->pipeline_queries.erase(it);continue;}
+                if(draw.visibility && draw.visibility==context->query_fields->visibility_pool)d3d11_visibility_append(*found->second.identity,draw);
                 ++it;
             }
         };
@@ -159,53 +159,54 @@
         else if(symbol=="Begin" || symbol=="End" || symbol=="GetData"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context),query=object(arg(1)).identity;require(query->device==context->device && query->query_size);const auto type=word(query->desc,0);
             if(symbol=="Begin"){
-                require(binding(context,"Predicate")!=arg(1));require(type!=0 && type!=2 && !query->query_active);query->query_active=true;query->query_ready=false;query->sequence=0;
+                require(binding(context,"Predicate")!=arg(1));require(type!=0 && type!=2 && !query->query_fields->query_active);query->query_fields->query_active=true;query->query_fields->query_ready=false;query->sequence=0;
                 if(type==4){
                     // 管線統計：Begin 時在命令執行緒取計數快照；像素著色器呼叫數由之後每次繪製的可見度槽位加總。
-                    auto stats=context->pipeline->pipeline_statistics;query->visibility_segments.clear();
-                    submit(context,{[query,stats](auto& native){native.graphics_post([query,stats](auto&){query->query_statistics->begin=*stats;});}},false);
+                    auto stats=context->pipeline->pipeline_statistics;query->query_fields->visibility_segments.clear();
+                    submit(context,{[query,stats](auto& native){native.graphics_post([query,stats](auto&){query->query_fields->query_statistics->begin=*stats;});}},false);
                     context->pipeline->pipeline_queries.push_back(arg(1));}
-                if(type>=6){auto stats=context->pipeline->stream_statistics;submit(context,{[query,stats](auto& native){native.graphics_post([query,stats](auto&){query->stream_begin=*stats;});}},false);}
-                if(type==1 || type==5){require(!binding(context,"Visibility"));submit(context,{[query](auto&){query->query_ready=false;}},false);
-                    query->visibility_pooled=type==1 && !context->context_type && d3d11_visibility_pool_enabled();query->visibility_segments.clear();
-                    // 立即內容 OCCLUSION 改用共用池，建立時不再配置每查詢緩衝；延遲內容等其他用途在第一次 Begin 時補配置。
-                    if(!query->visibility_pooled && !query->resource){GraphicsResourceDesc resource;resource.width=65536;query->resource=context->native->graphics_resource(resource);}
-                    if(!query->visibility_pooled){const auto view=view_of(arg(1));query->visibility_planned=0;visibility_zero(context,query,view,0);}
+                if(type>=6){auto stats=context->pipeline->stream_statistics;submit(context,{[query,stats](auto& native){native.graphics_post([query,stats](auto&){query->query_fields->stream_begin=*stats;});}},false);}
+                if(type==1 || type==5){require(!binding(context,"Visibility"));submit(context,{[query](auto&){query->query_fields->query_ready=false;}},false);
+                    query->query_fields->visibility_pooled=!context->context_type && d3d11_visibility_pool_enabled();query->query_fields->visibility_segments.clear();
+                    // 立即內容的遮蔽查詢與遮蔽判定述詞都用共用池（結果只由 GetData 讀取），建立時不配置每查詢緩衝；有的引擎一次建立數萬個述詞，
+                    // 每個 64 KiB 就是 GB 等級。延遲內容等其他用途在第一次 Begin 時補配置。
+                    if(!query->query_fields->visibility_pooled && !query->resource){GraphicsResourceDesc resource;resource.width=65536;query->resource=context->native->graphics_resource(resource);}
+                    if(!query->query_fields->visibility_pooled){const auto view=view_of(arg(1));query->query_fields->visibility_planned=0;visibility_zero(context,query,view,0);}
                     bind_one(context,"Visibility",arg(1));}
             }else if(symbol=="End"){
-                require(binding(context,"Predicate")!=arg(1));require(type==0 || type==2 || query->query_active);query->query_active=false;query->query_ready=false;query->query_issued=true;query->query_fence.reset();query->query_timestamp.reset();query->query_polls=0;query->query_end_ticket=0;const auto sequence=query->sequence;
+                require(binding(context,"Predicate")!=arg(1));require(type==0 || type==2 || query->query_fields->query_active);query->query_fields->query_active=false;query->query_fields->query_ready=false;query->query_fields->query_issued=true;query->query_fields->query_fence.reset();query->query_fields->query_timestamp.reset();query->query_fields->query_polls=0;query->query_fields->query_end_ticket=0;const auto sequence=query->sequence;
                 // 事件查詢：提交後取完成旗標，GetData 輪詢旗標。Chromium／ANGLE 以此當 fence，每幀數十次；
                 // 同步等待 GPU 閒置會把 GPU 程序卡在每次 End（Steam 實測每次約 0.4 ms）。
                 static const bool trace_state=std::getenv("X64ARM_TRACE_GRAPHICS_STATE")!=nullptr;
                 if(trace_state){static std::array<std::uint32_t,8> ends{};if(type<ends.size() && ++ends[type]%500==1)std::fprintf(stderr,"[d3d11_query_end] type=%u count=%u\n",type,ends[type]);}
                 // End 的命令序號在執行端記錄：延遲內容的 End 於 ExecuteCommandList 重播時才排入立即內容的命令佇列。
-                if(type==0){submit(context,{[query](auto& native){std::fill(query->query_data.begin(),query->query_data.end(),0);put_word(query->query_data,0,1);query->query_fence=native.graphics_fence_pending();query->query_end_ticket=native.graphics_ticket();}},false);}
+                if(type==0){submit(context,{[query](auto& native){std::fill(query->query_fields->query_data.begin(),query->query_fields->query_data.end(),0);put_word(query->query_fields->query_data,0,1);query->query_fields->query_fence=native.graphics_fence_pending();query->query_fields->query_end_ticket=native.graphics_ticket();}},false);}
                 // 時間戳與 disjoint：在提交點記錄 GPU 時間戳，GetData 輪詢完成旗標後填入。
-                else if(type==2 || type==3){submit(context,{[query](auto& native){std::fill(query->query_data.begin(),query->query_data.end(),0);query->query_timestamp=native.graphics_timestamp_future();query->query_end_ticket=native.graphics_ticket();}},false);}
+                else if(type==2 || type==3){submit(context,{[query](auto& native){std::fill(query->query_fields->query_data.begin(),query->query_fields->query_data.end(),0);query->query_fields->query_timestamp=native.graphics_timestamp_future();query->query_fields->query_end_ticket=native.graphics_ticket();}},false);}
                 // 遮蔽／遮蔽判定：原本在 End 同步 flush 並讀回（UE4 每秒上百次、每次等 GPU 約 0.4 ms），
                 // 改為提交後取完成旗標，GetData 看到旗標完成才讀回累加；型別 6／7 仍走同步統計。
-                else if(type==1 || type==5){submit(context,{[query,sequence](auto& native){std::fill(query->query_data.begin(),query->query_data.end(),0);query->query_pending_sequence=sequence;query->query_fence=native.graphics_fence_pending();query->query_end_ticket=native.graphics_ticket();}},false);}
+                else if(type==1 || type==5){submit(context,{[query,sequence](auto& native){std::fill(query->query_fields->query_data.begin(),query->query_fields->query_data.end(),0);query->query_fields->query_pending_sequence=sequence;query->query_fields->query_fence=native.graphics_fence_pending();query->query_fields->query_end_ticket=native.graphics_ticket();}},false);}
                 // 管線統計：End 的計數快照與可見度槽位都在提交順序內；GetData 看到完成旗標才加總，不同步等待 GPU。
                 else if(type==4){
                     std::erase(context->pipeline->pipeline_queries,arg(1));
-                    submit(context,{[query,stats=context->pipeline->pipeline_statistics](auto& native){native.graphics_post([query,stats](auto&){query->query_statistics->end=*stats;});
-                        std::fill(query->query_data.begin(),query->query_data.end(),0);query->query_fence=native.graphics_fence_pending();query->query_end_ticket=native.graphics_ticket();}},false);}
+                    submit(context,{[query,stats=context->pipeline->pipeline_statistics](auto& native){native.graphics_post([query,stats](auto&){query->query_fields->query_statistics->end=*stats;});
+                        std::fill(query->query_fields->query_data.begin(),query->query_fields->query_data.end(),0);query->query_fields->query_fence=native.graphics_fence_pending();query->query_fields->query_end_ticket=native.graphics_ticket();}},false);}
                 else submit(context,{[query,type,sequence,stats=context->pipeline->stream_statistics](auto& native){
-                    native.graphics_flush(true);std::fill(query->query_data.begin(),query->query_data.end(),0);
-                    if(type==2){const auto stamp=native.graphics_timestamp();std::memcpy(query->query_data.data(),&stamp.ticks,8);}
-                    else if(type==3){const auto stamp=native.graphics_timestamp();std::memcpy(query->query_data.data(),&stamp.frequency,8);put_word(query->query_data,8,stamp.disjoint?1U:0U);}
-                    else if(type==1 || type==5){const auto samples=native.graphics_read(GraphicsView{query->resource});std::uint64_t total=0;for(unsigned i=0;i<sequence;++i){std::uint64_t value=0;std::memcpy(&value,samples.data()+i*8,8);total+=value;}if(type==5)put_word(query->query_data,0,total?1:0);else std::memcpy(query->query_data.data(),&total,8);}
+                    native.graphics_flush(true);std::fill(query->query_fields->query_data.begin(),query->query_fields->query_data.end(),0);
+                    if(type==2){const auto stamp=native.graphics_timestamp();std::memcpy(query->query_fields->query_data.data(),&stamp.ticks,8);}
+                    else if(type==3){const auto stamp=native.graphics_timestamp();std::memcpy(query->query_fields->query_data.data(),&stamp.frequency,8);put_word(query->query_fields->query_data,8,stamp.disjoint?1U:0U);}
+                    else if(type==1 || type==5){const auto samples=native.graphics_read(GraphicsView{query->resource});std::uint64_t total=0;for(unsigned i=0;i<sequence;++i){std::uint64_t value=0;std::memcpy(&value,samples.data()+i*8,8);total+=value;}if(type==5)put_word(query->query_fields->query_data,0,total?1:0);else std::memcpy(query->query_fields->query_data.data(),&total,8);}
                     // 型別 6／7 與 8／12（串流 0）用同一組計數；串流輸出只支援串流 0（多串流在轉譯時拒絕），串流 1～3 的寫入與需求都是 0。
                     if(type>=6){const unsigned stream=type>=12?type-12:type>=8?type-8:0;const bool predicate=type==7 || type>=12;
-                        const auto written=stream?0:stats->written-query->stream_begin.written,needed=stream?0:stats->needed-query->stream_begin.needed;
-                        if(predicate)put_word(query->query_data,0,written<needed);else {std::memcpy(query->query_data.data(),&written,8);std::memcpy(query->query_data.data()+8,&needed,8);}}
-                    query->query_ready=true;
+                        const auto written=stream?0:stats->written-query->query_fields->stream_begin.written,needed=stream?0:stats->needed-query->query_fields->stream_begin.needed;
+                        if(predicate)put_word(query->query_fields->query_data,0,written<needed);else {std::memcpy(query->query_fields->query_data.data(),&written,8);std::memcpy(query->query_fields->query_data.data()+8,&needed,8);}}
+                    query->query_fields->query_ready=true;
                 }},false);
                 if(type==1 || type==5)bind_one(context,"Visibility",0);
             }else {require(!context->context_type);
                 // 尚未發出（建立後沒有 End 過）或仍在 Begin／End 之間的查詢沒有結果可等：回 DXGI_ERROR_INVALID_CALL，不是 S_FALSE。
                 // 仁王的渲染執行緒第一幀就輪詢前幾幀用的計時查詢（從未 End），以「回傳 S_FALSE 就再等」的迴圈等待；回 S_FALSE 會永遠等不到。
-                if(!query->query_issued || query->query_active){result=0x887a0001U;}
+                if(!query->query_fields->query_issued || query->query_fields->query_active){result=0x887a0001U;}
                 else result=d3d11_read_issued_query(memory,context,query,type,arg);
             }
         }
@@ -224,7 +225,7 @@
                     bind_one(context,name,arg(1));
                 }else{
                     const auto pointer=binding(context,name);if(arg(1)){if(pointer)hold(pointer);write_pointer(arg(1),pointer);}
-                    const auto shader=pointer?object(pointer).identity:std::shared_ptr<Identity>{};const auto count=shader && shader->reflection?shader->reflection->interface_slots:0U;
+                    const auto shader=pointer?object(pointer).identity:std::shared_ptr<Identity>{};const auto count=shader && shader->reflection_fields.peek().reflection?shader->reflection_fields.peek().reflection->interface_slots:0U;
                     if(arg(3)){const auto capacity=static_cast<unsigned>(memory.load(GuestAddress{arg(3)},32));if(arg(2))for(unsigned i=0;i<std::min(capacity,count);++i){const auto instance=binding(context,instances_name,i);if(instance)hold(instance);write_pointer(arg(2)+i*pointer_size,instance);}memory.store(GuestAddress{arg(3)},32,count);}
                 }
             }
@@ -250,7 +251,7 @@
                 const auto source=symbol=="CopyResource" || symbol=="CopySubresourceRegion"?object(arg(symbol=="CopyResource"?2:6)).identity:nullptr;
                 staging_fence.arm(context,resource,source);
             }
-            if(symbol=="CopyResource" || symbol=="CopySubresourceRegion" || symbol=="UpdateSubresource"){drop_persistent(resource);resource->pristine=false;}
+            if(symbol=="CopyResource" || symbol=="CopySubresourceRegion" || symbol=="UpdateSubresource"){drop_persistent(resource);resource->pristine=false;resource->repeated_update.forget();}
             if(symbol=="CopyResource" || symbol=="CopySubresourceRegion"){const bool full=symbol=="CopyResource";auto source=object(arg(full?2:6)).identity;require(source->device==context->device && bool(source->resource));const auto& d=resource->resource->desc;const auto& s=source->resource->desc;if(std::getenv("X64ARM_TRACE_GRAPHICS_STATE"))std::fprintf(stderr,"[d3d11_copy] %.*s dst=%u/%u/%u/%u/%u/%u/%u/%u src=%u/%u/%u/%u/%u/%u/%u/%u\n",static_cast<int>(symbol.size()),symbol.data(),d.dimension,d.width,d.height,d.depth,d.levels,d.layers,d.format,d.samples,s.dimension,s.width,s.height,s.depth,s.levels,s.layers,s.format,s.samples);require(d.dimension==s.dimension && d.samples==s.samples && copy_compatible(d.format,s.format));if(full){require(resource->subresource_maps.empty() && source->subresource_maps.empty());require(d.width==s.width && d.height==s.height && d.depth==s.depth && d.levels==s.levels && d.layers==s.layers);for(unsigned i=0;i<d.levels*d.layers;++i){const auto dst=subresource(resource,i),src=subresource(source,i);submit(context,{[dst,src](auto& native){native.graphics_copy(dst,src,{0,0,0},{});}});}}else{require(!resource->subresource_maps.contains(u32(2)) && !source->subresource_maps.contains(u32(7)));std::array<std::uint32_t,6> box{};if(arg(8)){const auto values=bytes32(arg(8),6);std::copy(values.begin(),values.end(),box.begin());}const auto dst=subresource(resource,u32(2)),src=subresource(source,u32(7));const std::array origin{u32(3),u32(4),u32(5)};submit(context,{[dst,src,origin,box](auto& native){native.graphics_copy(dst,src,origin,box);}});}}
             else if(symbol=="UpdateSubresource"){
                 require(!resource->subresource_maps.contains(u32(2)));auto view=subresource(resource,u32(2));const auto& d=resource->resource->desc;
@@ -446,7 +447,8 @@
         }
         else if(symbol=="OMSetRenderTargets" || symbol=="OMGetRenderTargets" || symbol=="OMSetRenderTargetsAndUnorderedAccessViews" || symbol=="OMGetRenderTargetsAndUnorderedAccessViews"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);const bool extended=symbol.find("Unordered")!=symbol.npos,set=symbol.starts_with("OMSet");
-            const auto rt_count=u32(1),start=extended?u32(4):rt_count,uav_count=extended?u32(5):0U;
+            // 沒有要設定的 UAV 時起始槽位不具意義（可小於 render target 數），也不會與既有 render target 重疊。
+            const auto rt_count=u32(1),uav_count=extended?u32(5):0U,start=uav_count?u32(4):8U;
             if(!set){require(rt_count<=8 && start<=8 && uav_count<=8-start);get_views(context,"Targets",0,rt_count,arg(2));get_views(context,"Depth",0,1,arg(3));if(extended)get_views(context,"PSUnorderedAccessViews",start,uav_count,arg(6));}
             else if((rt_count==UINT32_MAX || rt_count<=8) && (uav_count==UINT32_MAX || (start<=8 && uav_count<=8-start)) &&
                     (rt_count==UINT32_MAX || uav_count==UINT32_MAX || start>=rt_count)){
@@ -488,9 +490,9 @@
                 std::vector<std::uint8_t> value;const auto pointer=symbol=="SetPrivateDataInterface"?arg(2):0;
                 if(symbol=="SetPrivateData"){require(u32(2)<=1024*1024 && (!u32(2) || arg(3)));if(u32(2))value=read_bytes(memory,arg(3),u32(2));}
                 if(pointer){hold(pointer);try{id->private_interfaces.try_emplace(guid,0);}catch(...){release(pointer);throw;}}
-                if(symbol=="SetPrivateData" && guid==GUID_CompositionWindowBinding && id->kind==Kind::SwapChain && id->composition){
+                if(symbol=="SetPrivateData" && guid==GUID_CompositionWindowBinding && id->kind==Kind::SwapChain && id->swap_fields->composition){
                     std::uint64_t bound=0;if(!value.empty()){require(value.size()==pointer_size);std::memcpy(&bound,value.data(),pointer_size);require(gui_.windows.contains(bound));}
-                    id->window=bound;id->present_frame.reset();id->present_spare.reset();
+                    id->window=bound;id->swap_fields->present_frame.reset();id->swap_fields->present_spare.reset();
                     if(bound)id->native->drawable(native_gui_?claim_graphics_view(bound):nullptr,word(id->desc,0),word(id->desc,4));
                 }
                 if(!value.empty())id->private_data.insert_or_assign(guid,std::move(value));else id->private_data.erase(guid);
@@ -529,6 +531,7 @@
                 auto native=device->native->graphics_resource(d);++bridge.resource_creations[std::string(symbol)];if(!buffer && graphics_local())++bridge.worker_texture_creations;
                 auto id=create(buffer?Kind::BufferObject:one?Kind::Texture1D:three?Kind::Texture3D:Kind::Texture,device->root);
                 id->resource=std::move(native);id->desc=std::move(desc);id->pristine=pristine_staging_enabled && usage==3 && !arg(2);
+                if(buffer && !usage && !id->api10 && d.bind==4 && !d.misc && d.width<=D3D11RepeatedUpdate::limit && D3D11RepeatedUpdate::enabled())id->repeated_update.track(d.width);
                 if(!buffer && !one && !three)for(unsigned i=0;i<11;++i)id->texture_desc[i]=word(id->desc,4*i);
                 try{
                 if(buffer && guest_queries && !id->api10)publish_resource_query(memory,*id,*device);
@@ -561,10 +564,16 @@
                 catch(...){release(id->root);throw;}write_pointer(arg(3),id->root);}
         }else if(symbol=="OpenSharedResource"){
             graphics_handled=true;auto device=typed(arg(0),Kind::Device);output(3);write_pointer(arg(3),0);const auto guid=read_guid(memory,arg(2));
-            if(guid!=IID_ID3D11Texture2D && guid!=IID_ID3D11Resource && guid!=IID_IUnknown)result=no_interface;
+            // 與對開啟後的材質查詢介面相同：Direct3D 介面回傳材質本身，DXGI 資源／表面介面回傳同一身分的對應指標。
+            const bool resource_interface=guid==IID_IDXGIResource || guid==IID_IDXGIDeviceSubObject || guid==IID_IDXGIObject,surface_interface=guid==IID_IDXGISurface;
+            if(guid!=IID_ID3D11Texture2D && guid!=IID_ID3D11Texture2D1 && guid!=IID_ID3D11Resource && guid!=IID_ID3D11DeviceChild && guid!=IID_IUnknown && !resource_interface && !surface_interface){
+                if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS")){std::fprintf(stderr,"[d3d11] OpenSharedResource 不支援的介面 ");for(const auto byte:guid)std::fprintf(stderr,"%02x",byte);std::fprintf(stderr,"\n");}
+                result=no_interface;
+            }
             else{const auto found=bridge.shared_resource(arg(1));auto resource=found?found->resource.lock():std::shared_ptr<GraphicsResource>{};
                 if(!resource)result=0x887a0001U;
-                else{if(auto producer=found->producer.lock())producer->graphics_flush(true);auto id=create(Kind::Texture,device->root);id->resource=std::move(resource);id->desc=found->desc;for(unsigned i=0;i<11;++i)id->texture_desc[i]=word(id->desc,4*i);write_pointer(arg(3),id->root);}}
+                else{if(auto producer=found->producer.lock())producer->graphics_flush(true);auto id=create(Kind::Texture,device->root);id->resource=std::move(resource);id->desc=found->desc;for(unsigned i=0;i<11;++i)id->texture_desc[i]=word(id->desc,4*i);
+                    write_pointer(arg(3),resource_interface?interface(id,Kind::DxgiResource):surface_interface?interface(id,Kind::DxgiSurface):id->root);}}
         }else if(symbol=="BufferGetDesc" || symbol=="Texture1DGetDesc" || symbol=="Texture3DGetDesc" || symbol=="GraphicsGetDesc"){
             graphics_handled=true;auto id=object(arg(0)).identity;memory.write(GuestAddress{arg(1)},id->desc);
         }else if(symbol=="ResourceGetType" && object(arg(0)).identity->resource){graphics_handled=true;memory.store(GuestAddress{arg(1)},32,object(arg(0)).identity->resource->desc.dimension);}
@@ -601,7 +610,10 @@
                 require(v.level<d.levels);
                 if(v.levels==UINT32_MAX){v.levels=d.levels-v.level;put_word(desc,12,v.levels);}if(!v.levels)v.levels=1;
                 require(v.levels<=d.levels-v.level);
-                if(dimension==9 || dimension==10){require(srv && (d.misc&4) && d.dimension==3);v.slice=dimension==10?word(desc,16):0;const auto cubes=dimension==10?word(desc,20):1U;require(cubes && cubes<=d.layers/6 && !(v.slice%6));v.slices=cubes*6;}
+                if(dimension==9 || dimension==10){require(srv && (d.misc&4) && d.dimension==3);v.slice=dimension==10?word(desc,16):0;auto cubes=dimension==10?word(desc,20):1U;
+                    // NumCubes 為 UINT_MAX 表示從 First2DArrayFace 起的全部 Cube；GetDesc 回報實際數量。
+                    if(cubes==UINT32_MAX && v.slice<d.layers){cubes=(d.layers-v.slice)/6;put_word(desc,20,cubes);}
+                    require(cubes && cubes<=d.layers/6 && !(v.slice%6));v.slices=cubes*6;}
                 else if(array){const auto at=msaa?base:srv?16U:base+4;v.slice=word(desc,at);v.slices=word(desc,at+4);if(v.slices==UINT32_MAX && v.slice<d.layers){v.slices=d.layers-v.slice;put_word(desc,at+4,v.slices);}}
                 // 非陣列 view 只選取第一層；底層資源仍可有多層，不得擴成整個陣列。
                 else v.slices=1;
@@ -647,7 +659,7 @@
             if(ten){if(std::all_of(shader->stream_output.begin(),shader->stream_output.end(),[](const auto& e){return !e.slot;}))shader->stream_strides[0]=u32(5);}
             else {require(u32(6)<=4);for(unsigned i=0;i<u32(6);++i)shader->stream_strides[i]=static_cast<unsigned>(memory.load(GuestAddress{arg(5)+4*i},32));shader->rasterized_stream=u32(7);}
             stream_output::validate(*shader,*reflected);
-            if(!arg(out))result=1;else {auto id=create(Kind::GeometryShader,device->root);id->shader=std::move(shader);id->reflection=std::move(reflected);id->desc=bytes;write_pointer(arg(out),id->root);}
+            if(!arg(out))result=1;else {auto id=create(Kind::GeometryShader,device->root);id->shader=std::move(shader);if(reflected)id->reflection_fields->reflection=std::move(reflected);id->desc=bytes;write_pointer(arg(out),id->root);}
         }
         else if(symbol=="CreateVertexShader" || symbol=="CreatePixelShader" || symbol=="CreateComputeShader" || symbol=="CreateGeometryShader" || symbol=="CreateHullShader" || symbol=="CreateDomainShader"){
             graphics_handled=true;auto device=typed(arg(0),Kind::Device);if(arg(4)){output(4);write_pointer(arg(4),0);}require(arg(2)>0 && arg(2)<=16*1024*1024);if(arg(3))require(typed(arg(3),Kind::ClassLinkage)->device==device->root);const auto stage=symbol=="CreateVertexShader"?0U:symbol=="CreatePixelShader"?1U:symbol=="CreateComputeShader"?5U:symbol=="CreateGeometryShader"?2U:symbol=="CreateHullShader"?3U:4U;
@@ -683,7 +695,7 @@
                         schedule(state,memory);return std::nullopt;
                     }
                 }
-                auto shader=device->native->graphics_shader(stage,bytes);if(!arg(4))result=1;else {auto id=create(stage==0?Kind::VertexShader:stage==1?Kind::PixelShader:stage==2?Kind::GeometryShader:stage==3?Kind::HullShader:stage==4?Kind::DomainShader:Kind::ComputeShader,device->root);id->shader=std::move(shader);id->reflection=std::move(reflected);if(arg(3)){bind_one(id,"ClassLinkage",arg(3));typed(arg(3),Kind::ClassLinkage)->class_linkage->shaders.push_back(id->reflection);}write_pointer(arg(4),id->root);}}
+                auto shader=device->native->graphics_shader(stage,bytes);if(!arg(4))result=1;else {auto id=create(stage==0?Kind::VertexShader:stage==1?Kind::PixelShader:stage==2?Kind::GeometryShader:stage==3?Kind::HullShader:stage==4?Kind::DomainShader:Kind::ComputeShader,device->root);id->shader=std::move(shader);if(reflected)id->reflection_fields->reflection=std::move(reflected);if(arg(3)){bind_one(id,"ClassLinkage",arg(3));typed(arg(3),Kind::ClassLinkage)->effect_fields->class_linkage->shaders.push_back(id->reflection_fields->reflection);}write_pointer(arg(4),id->root);}}
         }else if(symbol=="CreateInputLayout"){
             graphics_handled=true;auto device=typed(arg(0),Kind::Device);if(arg(5)){output(5);write_pointer(arg(5),0);}require(u32(2)<=32 && arg(4)<=16*1024*1024);const dxbc::Reflection signature(read_bytes(memory,arg(3),static_cast<std::size_t>(arg(4))));std::vector<GraphicsElement> elements;std::array<std::uint32_t,32> ends{};
             // D3D11 規定：逐頂點元素的 InstanceDataStepRate 必須為 0；逐實例元素為 0 合法，代表所有實例共用同一筆資料（不前進）。
@@ -696,7 +708,7 @@
         }else if(symbol=="SetPredication" || symbol=="GetPredication"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);
             if(symbol=="SetPredication"){
-                if(arg(1)){const auto query=typed(arg(1),Kind::Predicate);require(query->device==context->device && !query->query_active && (context->context_type || query->query_ready));}
+                if(arg(1)){const auto query=typed(arg(1),Kind::Predicate);require(query->device==context->device && !query->query_fields->query_active && (context->context_type || query->query_fields->query_ready));}
                 bind_one(context,"Predicate",arg(1));context->predicate_value=u32(2)!=0;
             }else{
                 if(arg(1)){const auto pointer=binding(context,"Predicate");if(pointer)hold(pointer);write_pointer(arg(1),pointer);}
@@ -728,12 +740,12 @@
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);
             // 延遲內容：從快照池取一份快取物件，就地更新後直接交給命令清單（見 D3D11DeferredDrawPool）。
             std::unique_ptr<D3D11DrawCache> lease;
-            if(context->context_type && d3d11_deferred_draw_pool_enabled()){if(!context->deferred_draw_pool)context->deferred_draw_pool=std::make_shared<D3D11DeferredDrawPool>();lease=context->deferred_draw_pool->acquire();}
+            if(context->context_type && d3d11_deferred_draw_pool_enabled()){if(!context->context_fields->deferred_draw_pool)context->context_fields->deferred_draw_pool=std::make_shared<D3D11DeferredDrawPool>();lease=context->context_fields->deferred_draw_pool->acquire();}
             auto& draw=lease?d3d11_draw_state(bridge,context,d3d11_shared_stages(*context)?D3D11DrawScope::Graphics:D3D11DrawScope::All,symbol,lease.get()):draw_state(context);draw.count=u32(1);draw.indexed=symbol.find("Indexed")!=symbol.npos;const bool instanced=symbol.find("Instanced")!=symbol.npos;draw.instances=instanced?u32(2):1;draw.start=u32(instanced?3:2);if(draw.indexed)draw.base_vertex=static_cast<std::int32_t>(u32(instanced?4:3));if(instanced)draw.start_instance=u32(draw.indexed?5:4);assign_visibility(context,draw);
             // 立即模式且未設 predicate 時直接執行：submit 對立即 context 本來就同步呼叫，包成 std::function 只多一次
             // 63 KB 狀態的搬移與堆積配置（微基準每次約 3.9 µs）。延遲 context 與 predicate 仍走 submit。
             if(direct_submit(context)){context->native->graphics_draw_retained(draw);count_direct(context,1,0);}
-            else if(lease)submit(context,recorded_draw_pooled(context->deferred_draw_pool,std::move(lease)));
+            else if(lease)submit(context,recorded_draw_pooled(context->context_fields->deferred_draw_pool,std::move(lease)));
             else submit(context,recorded_draw(draw));
         }else if(symbol=="DrawIndexedInstancedIndirect" || symbol=="DrawInstancedIndirect" || symbol=="DispatchIndirect"){
             // 參數 buffer 須以 D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS 建立，offset 4 位元組對齊且整組參數在範圍內；
@@ -770,7 +782,7 @@
             graphics_handled=true;auto context=typed(arg(0),Kind::Context),destination=typed(arg(1),Kind::BufferObject),source=typed(arg(3),Kind::Unordered);const auto offset=u32(2);auto counter=source->graphics_view.counter;
             if(counter && destination->device==context->device && source->device==context->device && !(offset&3) && std::uint64_t{offset}+4<=destination->resource->desc.width){
                 // 目的可以是 STAGING 緩衝（讀回計數的常見寫法）：與 Copy* 相同，保留的 Map 區塊失效並更新完成旗標。
-                StagingFence staging_fence;staging_fence.arm(context,destination,nullptr);drop_persistent(destination);destination->pristine=false;
+                StagingFence staging_fence;staging_fence.arm(context,destination,nullptr);drop_persistent(destination);destination->pristine=false;destination->repeated_update.forget();
                 const GraphicsView dst{destination->resource},src{counter};submit(context,{[dst,src,offset](auto& native){native.graphics_copy(dst,src,{offset,0,0},{0,0,0,4,1,1});}});
             }
             else bridge.last_error="CopyStructureCount 的來源或目的範圍不合法";
@@ -837,7 +849,7 @@
             const auto dimension=word(desc,4);const unsigned keep=dimension==4?(srv?16U:12U):(srv?24U:20U);
             std::copy(desc.begin(),desc.begin()+keep,out.begin());memory.write(GuestAddress{arg(1)},out);
         }else if(symbol=="QueryGetDesc1"){
-            graphics_handled=true;auto id=typed(arg(0),Kind::Query);auto desc=id->desc;desc.resize(12);put_word(desc,8,id->query_context);memory.write(GuestAddress{arg(1)},desc);
+            graphics_handled=true;auto id=typed(arg(0),Kind::Query);auto desc=id->desc;desc.resize(12);put_word(desc,8,id->query_fields->query_context);memory.write(GuestAddress{arg(1)},desc);
         }else if(symbol=="CheckMultisampleQualityLevels1"){
             // TILED_RESOURCE 查詢：不支援 tiled resources，品質等級 0（一般查詢已轉接到 11.0）。
             graphics_handled=true;(void)typed(arg(0),Kind::Device);memory.check(GuestAddress{arg(4)},4,Access::Write);memory.store(GuestAddress{arg(4)},32,0);
@@ -865,14 +877,14 @@
             // D3D11_FENCE_FLAG：NONE＝0x1（與 D3D12 的 0 不同）、SHARED 0x2、SHARED_CROSS_ADAPTER 0x4、NON_MONITORED 0x8。
             else if(u32(2)&~9U)result=(u32(2)&6U) && !(u32(2)&~15U)?not_supported:invalid;
             else if(guid!=IID_ID3D11Fence && guid!=IID_IUnknown && guid!=IID_ID3D11DeviceChild)result=no_interface;
-            else{auto id=create(Kind::Fence,device->root);id->fence_value=arg(1);write_pointer(arg(out),id->root);}
+            else{auto id=create(Kind::Fence,device->root);id->query_fields->fence_value=arg(1);write_pointer(arg(out),id->root);}
         }else if(symbol=="FenceGetCompletedValue"){
-            graphics_handled=true;poll_gpu_signals(memory);const auto value=typed(arg(0),Kind::Fence)->fence_value;result=value;if(x86_)state.reg(Gpr::Rdx)=value>>32;
+            graphics_handled=true;poll_gpu_signals(memory);const auto value=typed(arg(0),Kind::Fence)->query_fields->fence_value;result=value;if(x86_)state.reg(Gpr::Rdx)=value>>32;
         }else if(symbol=="FenceSetEventOnCompletion"){
             graphics_handled=true;poll_gpu_signals(memory);auto fence=typed(arg(0),Kind::Fence);const auto value=arg(1),handle=arg(2);const auto event=runtime_.wait_objects.find(handle);
             if(event==runtime_.wait_objects.end() || event->second.kind!=WaitObject::Kind::Event)result=invalid;
-            else if(value<=fence->fence_value)event->second.set_signal(true);
-            else{require(fence->fence_events.size()<4096);fence->fence_events.emplace_back(value,handle);}
+            else if(value<=fence->query_fields->fence_value)event->second.set_signal(true);
+            else{require(fence->query_fields->fence_events.size()<4096);fence->query_fields->fence_events.emplace_back(value,handle);}
         }else if(symbol=="FenceCreateSharedHandle"){
             graphics_handled=true;(void)typed(arg(0),Kind::Fence);if(arg(4)){memory.check(GuestAddress{arg(4)},pointer_size,Access::Write);write_pointer(arg(4),0);}result=invalid;
         }else if(symbol=="Signal" || symbol=="Wait"){
@@ -881,10 +893,10 @@
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);auto fence=typed(arg(1),Kind::Fence);require(!context->context_type && fence->device==context->device);
             if(symbol=="Signal"){
                 queue_gpu_signal(memory,context->native->graphics_fence(),fence->device,[this,fence,value=arg(2)](GuestMemory&){
-                    fence->fence_value=value;
-                    std::erase_if(fence->fence_events,[&](const auto& item){if(item.first>fence->fence_value)return false;
-                        fence->fence_delivery.deliver(runtime_.wait_objects,item.second);return true;});
-                },true,true,[this,fence,value=arg(2)]{return gpu_event_undelivered(fence->fence_delivery,fence->fence_events,value);});
+                    fence->query_fields->fence_value=value;
+                    std::erase_if(fence->query_fields->fence_events,[&](const auto& item){if(item.first>fence->query_fields->fence_value)return false;
+                        fence->query_fields->fence_delivery.deliver(runtime_.wait_objects,item.second);return true;});
+                },true,true,[this,fence,value=arg(2)]{return gpu_event_undelivered(fence->query_fields->fence_delivery,fence->query_fields->fence_events,value);});
             }
         }else if(symbol=="DiscardResource" || symbol=="DiscardView" || symbol=="DiscardView1"){
             // 捨棄只允許內容變為未定義；保留原內容同樣符合語義（D3D11_OPTIONS 回報 DiscardAPIsSeenByDriver=FALSE）。
@@ -993,7 +1005,7 @@
                 // 只有管線統計查詢需保存兩份快照。在建立身分前配置，重播時不再配置或更換。
                 auto snapshots=type==4?std::make_unique<Identity::QueryStatistics>():nullptr;
                 auto id=create(symbol=="CreatePredicate"?Kind::Predicate:Kind::Query,device->root);
-                id->query_statistics=std::move(snapshots);id->desc=desc;id->query_size=type==0 || type==5 || type==7 || type>=12?4:type==3?16:type==4?88:type>=6?16:8;id->query_data.resize(id->query_size);if(type==5 || (type==1 && !d3d11_visibility_pool_enabled())){GraphicsResourceDesc resource;resource.width=65536;id->resource=device->native->graphics_resource(resource);++bridge.resource_creations[std::string(symbol)];}write_pointer(arg(2),id->root);}
+                id->query_fields->query_statistics=std::move(snapshots);id->desc=desc;id->query_size=type==0 || type==5 || type==7 || type>=12?4:type==3?16:type==4?88:type>=6?16:8;id->query_fields->query_data.resize(id->query_size);if((type==1 || type==5) && !d3d11_visibility_pool_enabled()){GraphicsResourceDesc resource;resource.width=65536;id->resource=device->native->graphics_resource(resource);++bridge.resource_creations[std::string(symbol)];}write_pointer(arg(2),id->root);}
         }else if(symbol=="GetDataSize"){graphics_handled=true;result=object(arg(0)).identity->query_size;}
                 else if(symbol=="DXGIGetDebugInterface1"){
             // 未安裝圖形工具（DXGI 除錯層）的 Windows 回 E_NOINTERFACE；Flags 保留須為 0。
@@ -1057,7 +1069,7 @@
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);std::vector<std::uint8_t> desc(48);put_word(desc,0,word(swap->desc,0));put_word(desc,4,word(swap->desc,4));put_word(desc,8,word(swap->desc,16));put_word(desc,16,word(swap->desc,28));put_word(desc,20,word(swap->desc,32));put_word(desc,24,word(swap->desc,36));put_word(desc,28,word(swap->desc,40));put_word(desc,36,word(swap->desc,x86_?52:60));put_word(desc,40,3);put_word(desc,44,word(swap->desc,x86_?56:64));memory.write(GuestAddress{arg(1)},desc);
         }else if(symbol=="ResizeBuffers"){
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);
-            if(bool(u32(5)&0x40U)!=swap->presentation->waitable)
+            if(bool(u32(5)&0x40U)!=swap->swap_fields->presentation->waitable)
                 throw WindowPresentationFault("ResizeBuffers 不得改變交換鏈的等待物件旗標");
             if(std::getenv("X64ARM_TRACE_DXGI_STATE")){
                 std::fprintf(stderr,"[dxgi] resize request count=%u size=%ux%u format=%u flags=%x window=%llx buffers=",u32(1),u32(2),u32(3),u32(4),u32(5),static_cast<unsigned long long>(swap->window));
@@ -1088,8 +1100,8 @@
                         throw WindowPresentationFault("ResizeBuffers 的後方緩衝檢視仍有外部引用");
                 }
             }
-            const bool detached=swap->composition && !gui_.windows.contains(swap->window);const auto remote=detached || gui_.windows.contains(swap->window)?std::nullopt:shared_gui_window(swap->window);require(detached || gui_.windows.contains(swap->window) || remote.has_value());const auto count=u32(1)?u32(1):word(swap->desc,40),width=u32(2)?u32(2):(detached?word(swap->desc,0):remote?remote->width:gui_.windows.at(swap->window).width),height=u32(3)?u32(3):(detached?word(swap->desc,4):remote?remote->height:gui_.windows.at(swap->window).height),format=u32(4)?u32(4):word(swap->desc,16);swap_buffers(swap,width,height,format,count,word(swap->desc,36),word(swap->desc,28));put_word(swap->desc,0,width);put_word(swap->desc,4,height);put_word(swap->desc,16,format);put_word(swap->desc,40,count);put_word(swap->desc,x86_?56:64,u32(5));
-        }else if(symbol=="GetHwnd"){graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);if(swap->composition){write_pointer(arg(1),0);result=0x887a0001U;}else write_pointer(arg(1),swap->window);}
+            const bool detached=swap->swap_fields->composition && !gui_.windows.contains(swap->window);const auto remote=detached || gui_.windows.contains(swap->window)?std::nullopt:shared_gui_window(swap->window);require(detached || gui_.windows.contains(swap->window) || remote.has_value());const auto count=u32(1)?u32(1):word(swap->desc,40),width=u32(2)?u32(2):(detached?word(swap->desc,0):remote?remote->width:gui_.windows.at(swap->window).width),height=u32(3)?u32(3):(detached?word(swap->desc,4):remote?remote->height:gui_.windows.at(swap->window).height),format=u32(4)?u32(4):word(swap->desc,16);swap_buffers(swap,width,height,format,count,word(swap->desc,36),word(swap->desc,28));put_word(swap->desc,0,width);put_word(swap->desc,4,height);put_word(swap->desc,16,format);put_word(swap->desc,40,count);put_word(swap->desc,x86_?56:64,u32(5));
+        }else if(symbol=="GetHwnd"){graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);if(swap->swap_fields->composition){write_pointer(arg(1),0);result=0x887a0001U;}else write_pointer(arg(1),swap->window);}
         else if(symbol=="GetLastPresentCount"){graphics_handled=true;memory.store(GuestAddress{arg(1)},32,typed(arg(0),Kind::SwapChain)->frames);}
         else if(symbol=="GetFrameStatistics"){
             // 依目前顯示模式的更新率，把最後一次 Present 對齊到其後的第一個 vblank；尚未呈現時統計不連續。
@@ -1099,11 +1111,7 @@
             else{
                 std::uint64_t numerator=60,denominator=1;
                 if(native_gui_)if(const auto mode=native_gui_->current_display_mode();mode && mode->refresh_numerator && mode->refresh_denominator){numerator=mode->refresh_numerator;denominator=mode->refresh_denominator;}
-                const auto period=static_cast<unsigned __int128>(denominator)*10000000U;
-                const auto refresh=static_cast<std::uint64_t>((static_cast<unsigned __int128>(swap->present_ticks)*numerator+period-1)/period);
-                const auto sync=static_cast<std::uint64_t>(static_cast<unsigned __int128>(refresh)*period/numerator);
-                std::vector<std::uint8_t> stats(32);put_word(stats,0,static_cast<std::uint32_t>(swap->frames));put_word(stats,4,static_cast<std::uint32_t>(refresh));put_word(stats,8,static_cast<std::uint32_t>(refresh));
-                for(unsigned i=0;i<8;++i)stats[16+i]=static_cast<std::uint8_t>(sync>>(8*i));
+                const auto stats=detail::dxgi_frame_statistics(swap->frames,swap->swap_fields->present_ticks,numerator,denominator);
                 memory.write(GuestAddress{arg(1)},stats);
             }
         }else if(symbol=="GetCoreWindow"){
@@ -1113,21 +1121,21 @@
         else if(symbol=="SetBackgroundColor" || symbol=="GetBackgroundColor"){
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);
             if(!arg(1))result=invalid;
-            else if(symbol=="SetBackgroundColor")memory.read(GuestAddress{arg(1)},swap->background_color);
-            else memory.write(GuestAddress{arg(1)},swap->background_color);
+            else if(symbol=="SetBackgroundColor")memory.read(GuestAddress{arg(1)},swap->swap_fields->background_color);
+            else memory.write(GuestAddress{arg(1)},swap->swap_fields->background_color);
         }else if(symbol=="SetRotation"){
             // 呈現路徑不旋轉輸出；只接受 IDENTITY，其他方向依不支援的交換鏈回 DXGI_ERROR_INVALID_CALL。
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);
-            if(!u32(1) || u32(1)>4)result=invalid;else if(u32(1)!=1)result=0x887a0001U;else swap->rotation=1;
+            if(!u32(1) || u32(1)>4)result=invalid;else if(u32(1)!=1)result=0x887a0001U;else swap->swap_fields->rotation=1;
         }else if(symbol=="GetRotation"){
-            graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);if(!arg(1))result=invalid;else memory.store(GuestAddress{arg(1)},32,swap->rotation);
+            graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);if(!arg(1))result=invalid;else memory.store(GuestAddress{arg(1)},32,swap->swap_fields->rotation);
         }
         else if(symbol=="SetSourceSize" || symbol=="GetSourceSize" || symbol=="SwapSetMaximumFrameLatency" ||
                 symbol=="SwapGetMaximumFrameLatency" || symbol=="GetFrameLatencyWaitableObject" ||
                 symbol=="SetMatrixTransform" || symbol=="GetMatrixTransform"){
             graphics_handled=true;
             const auto swap=typed(arg(0),Kind::SwapChain);
-            auto& area=*swap->presentation;
+            auto& area=*swap->swap_fields->presentation;
             if(symbol=="SetSourceSize"){
                 const auto width=u32(1),height=u32(2);
                 require(width && height && width<=word(swap->desc,0) && height<=word(swap->desc,4));
@@ -1135,7 +1143,7 @@
                     // 一般視窗只縮放實際呈現的區域，保留完整的後方緩衝及 Present1 歷史。
                     // 合成交換鏈的裁切和縮放在視覺樹提交時由同一張材質完成。
                     std::shared_ptr<GraphicsResource> cropped;
-                    if(!swap->composition){
+                    if(!swap->swap_fields->composition){
                         if(width!=word(swap->desc,0) || height!=word(swap->desc,4)){
                             auto desc=view_of(swap->bindings.at("Backbuffers")[0]).resource->desc;
                             desc.width=width;desc.height=height;desc.samples=1;desc.levels=desc.layers=1;desc.bind=0x28;
@@ -1153,7 +1161,7 @@
                 memory.store(GuestAddress{arg(1)},32,area.width);
                 memory.store(GuestAddress{arg(2)},32,area.height);
             }else if(symbol=="SetMatrixTransform" || symbol=="GetMatrixTransform"){
-                if(!swap->composition)result=0x887a0001U;
+                if(!swap->swap_fields->composition)result=0x887a0001U;
                 else if(!arg(1))result=invalid;
                 else if(symbol=="SetMatrixTransform"){
                     std::array<float,6> m{};
@@ -1228,8 +1236,8 @@
                 require(found!=bridge.objects.end() && found->second.kind==Kind::Effect10);
                 const auto& effect=*found->second.identity;
                 const auto flags=symbol=="D3DX10DisassembleEffect"?static_cast<unsigned>(u32(1)!=0):u32(1);
-                const auto* pool=effect.effect_pool?object(effect.effect_pool).identity->effect.get():nullptr;
-                auto text=fx10::disassemble(*effect.effect,pool,flags);
+                const auto* pool=effect.effect_fields->effect_pool?object(effect.effect_fields->effect_pool).identity->effect_fields->effect.get():nullptr;
+                auto text=fx10::disassemble(*effect.effect_fields->effect,pool,flags);
                 text.push_back(0);
                 write_pointer(arg(2),blob(std::span(reinterpret_cast<const std::uint8_t*>(text.data()),text.size())));
             }

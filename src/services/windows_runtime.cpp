@@ -50,6 +50,7 @@ namespace x64arm::detail {const WindowsServiceDescriptor* runtime_stub_descripto
 #include "x64arm/windows_pointer.hpp"
 #include "x64arm/windows_icon.hpp"
 #include "x64arm/windows_default_environment.hpp"
+#include "processor_environment.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/network_registry.hpp"
@@ -1104,6 +1105,7 @@ void WindowsServices::initialize_runtime(GuestMemory& memory, std::u16string_vie
     initialize_crt_timezone_names(memory);
     // 程序看到的是一致的 Windows 安裝位置；宿主路徑只由 filesystem 映射決定。
     runtime_.environment=guest_default_environment(true);
+    detail::add_processor_environment(runtime_.environment,x86_,visible_processors(runtime_.processor_count,x86_).count());
     // 啟動端指定的環境變數（guest_environment_request.hpp）：由宿主直接啟動的程序以指定值為準。
     (void)detail::add_requested_guest_environment(runtime_.environment,true);
     runtime_.crt_environment=runtime_.environment;

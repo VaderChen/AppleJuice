@@ -58,7 +58,7 @@
             else if(symbol=="CheckHardwareCompositionSupport"){require(arg(1));memory.store(GuestAddress{arg(1)},32,0);}
             else if(symbol=="DuplicateOutput" || symbol=="DuplicateOutput1"){const unsigned out=symbol=="DuplicateOutput"?2U:5U;require(arg(out));output(out);write_pointer(arg(out),0);result=unsupported;}
             else{
-                const bool fullscreen=std::any_of(bridge.objects.begin(),bridge.objects.end(),[](const auto& item){return item.second.kind==Kind::SwapChain && item.second.identity->fullscreen;});
+                const bool fullscreen=std::any_of(bridge.objects.begin(),bridge.objects.end(),[](const auto& item){return item.second.kind==Kind::SwapChain && item.second.identity->swap_fields->fullscreen;});
                 require(arg(1));if(!fullscreen)result=invalid_call;else result=unsupported;
             }
             (void)put_float;
@@ -69,7 +69,7 @@
             // 只在全螢幕時支援的方法以目前全螢幕交換鏈判定。垂直空白依目前顯示模式更新率與客體時鐘推算。
             graphics_handled=true;(void)typed(arg(0),Kind::Output);
             const auto fullscreen_swap=[&]()->std::shared_ptr<Identity>{
-                for(const auto& [pointer,item]:bridge.objects){(void)pointer;if(item.kind==Kind::SwapChain && item.identity->fullscreen)return item.identity;}
+                for(const auto& [pointer,item]:bridge.objects){(void)pointer;if(item.kind==Kind::SwapChain && item.identity->swap_fields->fullscreen)return item.identity;}
                 return {};
             };
             std::uint64_t numerator=60,denominator=1;
@@ -122,7 +122,7 @@
         }else if(!graphics_handled && symbol=="GetContainingOutput"){
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);require(arg(1));output(1);write_pointer(arg(1),0);
             if(!native_gui_ || !native_gui_->current_display_mode())result=not_found;
-            else if(swap->fullscreen_output){hold(swap->fullscreen_output);write_pointer(arg(1),swap->fullscreen_output);}
+            else if(swap->swap_fields->fullscreen_output){hold(swap->swap_fields->fullscreen_output);write_pointer(arg(1),swap->swap_fields->fullscreen_output);}
             else write_pointer(arg(1),create_output(swap_adapter(swap),window_output(swap->window)));
         }else if(!graphics_handled && symbol=="GetFullscreenState"){
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);
@@ -137,8 +137,8 @@
             require(word(desired,0) && word(desired,4) && word(desired,0)<=16384 && word(desired,4)<=16384 && (!word(desired,8) || word(desired,12)) && word(desired,20)<=3 && word(desired,24)<=2);
             if(!word(desired,16))put_word(desired,16,word(swap->desc,16));require(scanout_format(word(desired,16)));
             const auto window=gui_.windows.find(swap->window);if(window==gui_.windows.end())result=0x887a0001U;
-            else if(swap->fullscreen){const auto previous=swap->target_mode;swap->target_mode=desired;result=set_fullscreen(swap,true,swap->fullscreen_output);if(result)swap->target_mode=previous;}
-            else {swap->target_mode=desired;notify_swap_window(swap->window,window->second.x,window->second.y,word(desired,0),word(desired,4));}
+            else if(swap->swap_fields->fullscreen){const auto previous=swap->swap_fields->target_mode;swap->swap_fields->target_mode=desired;result=set_fullscreen(swap,true,swap->swap_fields->fullscreen_output);if(result)swap->swap_fields->target_mode=previous;}
+            else {swap->swap_fields->target_mode=desired;notify_swap_window(swap->window,window->second.x,window->second.y,word(desired,0),word(desired,4));}
         }else if(!graphics_handled && symbol=="GetRestrictToOutput"){
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);require(arg(1));output(1);const auto target=binding(swap,"RestrictOutput");if(target)hold(target);write_pointer(arg(1),target);
         }

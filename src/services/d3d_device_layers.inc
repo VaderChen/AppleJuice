@@ -33,9 +33,9 @@
         }else if(symbol=="DxgiAttachLayer"){
             graphics_handled=true;
             auto device=typed(arg(0),Kind::DxgiDevice);
-            require(!device->dxgi_layer && arg(1));
-            device->dxgi_layer=arg(1);
-            device->dxgi_layer_storage=arg(2);
+            require(!device->swap_fields->dxgi_layer && arg(1));
+            device->swap_fields->dxgi_layer=arg(1);
+            device->swap_fields->dxgi_layer_storage=arg(2);
         }else if(symbol=="DxgiFinishLayerRelease"){
             graphics_handled=true;
             release_object(release_object,arg(0),u32(1)!=0);

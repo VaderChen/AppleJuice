@@ -30,3 +30,14 @@ x64arm_vkd3d_patch("${X64ARM_VKD3D_LIFETIME}"
                 "External function '%s' is not a supported LLVM intrinsic.", name);
         return;
     }]=])
+# 區塊的排列順序不必等於支配順序：lifetime.end 可以引用位元碼中較晚才定義的指標（bitcast）。
+# 指標參數不是 SSA 數值，前向參照只記型別，由後面的定義填入；否則整個著色器會因「型別不是數值」被拒絕。
+x64arm_vkd3d_patch("${X64ARM_VKD3D_LIFETIME}"
+  [=[        if (!(operands[j] = sm6_parser_get_value_by_ref(sm6, record, type->u.function->param_types[j], &i)))
+            return;]=]
+  [=[        const struct sm6_type *param_type = type->u.function->param_types[j];
+
+        if (!(operands[j] = sm6_type_is_pointer(param_type)
+                ? sm6_parser_get_pointer_value_by_ref(sm6, record, param_type, &i)
+                : sm6_parser_get_value_by_ref(sm6, record, param_type, &i)))
+            return;]=])

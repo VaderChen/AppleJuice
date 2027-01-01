@@ -258,6 +258,9 @@ void WindowsServices::poll_wave_output(GuestMemory& memory){
     }
     (void)dispatch_wave_callbacks(memory,false);
 }
+bool WindowsServices::wave_dispatch_pending() const {
+    return !wave_callbacks_.empty() && (!wave_callback_registration_ || !registered_waits_.contains(wave_callback_registration_));
+}
 // 待派送的 wave／XAudio 回呼交給同一個通知派送器（工作執行緒）依序執行。reuse_only：只用既有的閒置工作執行緒（平行批次中不建立執行緒）。
 bool WindowsServices::dispatch_wave_callbacks(GuestMemory& memory,bool reuse_only){
     if(threads_.items.empty())return false;

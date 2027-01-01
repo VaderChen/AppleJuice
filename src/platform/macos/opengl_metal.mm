@@ -799,8 +799,9 @@ class MetalGl final:public NativeOpenGlContext {
     struct Flight {id<MTLCommandBuffer> command;std::vector<std::shared_ptr<GpuMemoryReservation>> leases;MetalPendingObjects objects;std::vector<Texture> textures;std::shared_ptr<std::atomic<bool>> done;std::shared_ptr<MetalFenceRelays> relays;std::vector<HangLabel> labels;
         const GraphicsObject* return_signal{};
         bool light{}; // 命令很少，不占在途名額（見 flights_full）
+        bool frame{}; // 這一批以呈現交接結尾＝一幀的最後一批
     };
-    std::deque<Flight> flights_;std::size_t heavy_flights_{};
+    std::deque<Flight> flights_;std::size_t heavy_flights_{},queued_frames_{};
     std::vector<HangLabel> hang_labels_;
     void hang_note(const std::string& name,id<MTLBuffer> buffer=nil,std::uint64_t offset=0,unsigned words=0){hang_labels_.push_back({name,buffer,offset,words});}
     static std::string hang_describe(const HangLabel& label){
@@ -843,6 +844,9 @@ class MetalGl final:public NativeOpenGlContext {
     // 不必為刪除整個同步等 GPU（D3D9 每次把第 0 層貼圖設為 NULL 都會刪除名稱 1）。X64ARM_METAL_DELETE_SYNC=1 恢復同步。
     std::vector<Texture> retired_textures_;
     std::size_t flight_limit_{3},flight_peak_{};bool flight_explicit_{};
+    // 在途名額的自動調整（見 tune_flights）；呼叫端或診斷指定固定值時不調整。
+    static constexpr std::size_t flight_base=3,flight_most=6;
+    bool flight_fixed_{};unsigned flight_window_{},flight_waited_{},flight_starved_{},flight_calm_{};
     unsigned retired_batches_{};
     std::uint64_t wait_count_{},wait_ns_{},resource_wait_count_{};
     std::uint64_t constant_upload_skips_{},constant_upload_saved_bytes_{};
@@ -898,6 +902,7 @@ class MetalGl final:public NativeOpenGlContext {
     std::map<std::string,id<MTLComputePipelineState>> stream_copy_pipelines_;
     std::uint64_t stream_gpu_draws_{},stream_gpu_bytes_{},geometry_mesh_draws_{};
     id<MTLComputePipelineState> indirect_count_pipeline_{};std::uint64_t indirect_count_masks_{},indirect_count_batches_{};
+    id<MTLComputePipelineState> predicate_pipeline_{},predicated_write_pipeline_{};
     id<MTLComputePipelineState> occlusion_resolve_pipeline_{};bool occlusion_resolve_failed_{};
     id<MTLComputePipelineState> scatter_pipeline_{};bool scatter_failed_{};
     std::map<std::string,std::shared_ptr<MetalTessellationPipeline>> tessellation_pipelines_;
@@ -1768,11 +1773,15 @@ private:
     std::uint32_t idle_commit_=[]{const auto* text=std::getenv("X64ARM_METAL_IDLE_COMMIT");return text?static_cast<std::uint32_t>(std::strtoul(text,nullptr,10)):16U;}();
     // 除了最後一批以外都已完成＝GPU 做完手上這批就沒事做。只讀完成旗標，不等待。
     bool gpu_running_dry()const{return flights_.size()<2 || (flights_[flights_.size()-2].done && flights_[flights_.size()-2].done->load(std::memory_order_acquire));}
-    // 診斷 X64ARM_METAL_LIVE_TUNE=<檔案>：內容「在途上限 提早提交門檻」，執行中每 64 次提交重讀一次，用於同一輪、同一畫面的開關對照。
+    // 診斷 X64ARM_METAL_LIVE_TUNE=<檔案>：內容「在途上限 提早提交門檻 [常數切片方式]」，執行中每 64 次提交重讀一次，用於同一輪、同一畫面的開關對照。
     void live_tune(){
         static const char* const path=std::getenv("X64ARM_METAL_LIVE_TUNE");
         if(!path || (submissions_&63U))return;
-        if(auto* file=std::fopen(path,"r")){unsigned limit=0,idle=0;if(std::fscanf(file,"%u %u",&limit,&idle)==2 && limit>=1 && limit<=32){flight_limit_=limit;idle_commit_=idle;}std::fclose(file);}
+        if(auto* file=std::fopen(path,"r")){unsigned limit=0,idle=0,constants=3;if(std::fscanf(file,"%u %u %u",&limit,&idle,&constants)>=2 && limit<=32){
+            metal_constant_modes().store(constants,std::memory_order_relaxed);
+            // 上限 0＝回到自動調整（只在原本是固定值時重設，避免每次重讀都從頭開始）。
+            if(limit){flight_limit_=limit;flight_fixed_=true;}else if(flight_fixed_){flight_limit_=flight_base;flight_fixed_=false;flight_window_=flight_waited_=flight_starved_=flight_calm_=0;}
+            idle_commit_=idle;}std::fclose(file);}
     }
     // 單一 pass 命令太多時仍要提交，否則 GPU 要等到 pass 結束才開工（大部分繪製都在同一個 pass 的程式，完全對齊時反而較慢）。
     // 但 GPU 手上還有排隊的工作時，提早送出不會讓它更早開工，切開只換來整組附件寫回再載回；這時等到 GPU 快做完、或命令數到
@@ -1844,7 +1853,7 @@ private:
     // 只看宣告的綁定：D3D12 的根簽章常把整組資源開放給所有階段，階段綁了卻沒宣告的資源（例如只有 PS 取樣的場景深度）不算輸入。
     unsigned stage_inputs_written(const GraphicsStage& stage,const GraphicsShader& shader){
         for(const auto& b:shader.bindings){
-            if(b.type==2 || b.type==14 || b.type==15)continue;
+            if(b.type==2 || (b.type>=14 && b.type<=16))continue;
             if(b.type>=4)return 3;
             if(b.type==0){if(b.slot<stage.constants.size() && written_in_main(stage.constants[b.slot]))return 1;}
             else if(b.slot<stage.resources.size() && written_in_main(stage.resources[b.slot].resource))return 2;
@@ -1852,7 +1861,9 @@ private:
         return 0;
     }
     static bool tessellation_coalesce() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_TESSELLATION_COALESCE");return !text || std::string_view(text)!="0";}();return value;}
-    static bool metal_encoder_commit() noexcept {static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_ENCODER_COMMIT");return text && std::string_view(text)=="1";}();return value;}
+    // trace：只在 X64ARM_METAL_PASS_TRACE 正在記錄的幀生效，其餘時間維持正常的提交方式與速度。
+    static bool metal_encoder_commit() noexcept {static const int value=[] {const auto* text=std::getenv("X64ARM_METAL_ENCODER_COMMIT");return !text?0:std::string_view(text)=="1"?1:std::string_view(text)=="trace"?2:0;}();
+        return value==1 || (value==2 && metal_pass_trace());}
     // 已知單一貼圖目的的寫入只需阻止讀取該貼圖的幾何展開與細分提早執行。
     // 有別名的 heap、稀疏或共用資源仍沿用整批保護。標記在可能的分批提交之後才記入。
     void begin_texture_write(const char* why,MetalResource& destination){
@@ -1947,9 +1958,27 @@ private:
         static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_LIGHT_FLIGHTS");return !value || std::string_view(value)!="0";}();
         const auto limit=flight_limit();
         if(flight_explicit_ || !MetalAlternate::instance().on("light",enabled))return flights_.size()>=limit;
+        // 名額多是為了讓一幀內的多次提交不必停下來等 GPU，不是多排幾幀：已有兩個完整的幀在排隊時，超過 3 個就等，
+        // 每幀只提交一兩次的程式操作延遲不會變長。
+        if(!flight_fixed_ && queued_frames_>=2 && heavy_flights_>=flight_base)return true;
         return heavy_flights_>=limit || flights_.size()>=limit*3;
     }
-    void pop_flight(){if(!flights_.front().light)--heavy_flights_;flights_.pop_front();}
+    // 名額太少時，繪製多的程式每幾次提交就停下來等 GPU，GPU 做完手上的又反過來等編碼，兩邊輪流空等；名額太多則只是排得更深，
+    // GPU 已經飽和的程式不會更快，暫存記憶體反而變大。每 48 次提交看一次：等過名額、GPU 也曾在提交前做完全部工作，兩者都占
+    // 八分之一以上才加一個名額；連續八個區間都在等名額而 GPU 從未空下來，就收回一個。
+    // X64ARM_METAL_FLIGHT_TUNING=0 固定為基本名額（同引擎對照）。
+    void tune_flights(bool waited,bool starved){
+        static const bool enabled=[] {const auto* value=std::getenv("X64ARM_METAL_FLIGHT_TUNING");return !value || std::string_view(value)!="0";}();
+        if(!enabled || flight_fixed_ || flight_explicit_)return;
+        flight_waited_+=waited;flight_starved_+=starved;
+        if(++flight_window_<48)return;
+        const bool waits=flight_waited_*8>=flight_window_;
+        if(waits && flight_starved_*8>=flight_window_){flight_calm_=0;if(flight_limit_<flight_most)++flight_limit_;}
+        else if(!waits || flight_starved_)flight_calm_=0;
+        else if(flight_limit_>flight_base && ++flight_calm_>=8){flight_calm_=0;--flight_limit_;}
+        flight_window_=flight_waited_=flight_starved_=0;
+    }
+    void pop_flight(){if(!flights_.front().light)--heavy_flights_;if(flights_.front().frame)--queued_frames_;flights_.pop_front();}
     void retire_front(bool wait){
         MetalStallScope timing("metal_flight_wait",0,UINT32_MAX,submissions_);
         auto command=flights_.front().command;
@@ -2007,7 +2036,7 @@ private:
         pop_flight();
         if((++retired_batches_&15U)==0){
             timing.next("metal_pool_retire");
-            discard_pool_->retire_batch_group();
+            discard_pool_->retire_batch_group();constant_ring_.retire_batch_group();
             geometry_shared_pool_->retire_batch_group();
             geometry_private_pool_->retire_batch_group();
         }
@@ -2030,10 +2059,15 @@ private:
         if(reset_.lost())return;
         if(commands_){
             timing.next("metal_limit");
-            while(!flights_.empty() && flights_full())retire_front(true);
+            // 幾乎空的提交不代表編碼跟不上，不計入調整。
+            const bool counted=pending_>=light_flight_commands;
+            const bool starved=flights_.empty() || (flights_.back().done && flights_.back().done->load(std::memory_order_acquire));
+            bool waited=false;
+            while(!flights_.empty() && flights_full()){waited=true;retire_front(true);}
+            if(counted)tune_flights(waited,starved);
             timing.next("metal_prepare");
             // 在 commit 之前配置追蹤節點；資源／額度保留至 GPU 完成，避免非同步重用。
-            flights_.emplace_back();auto& flight=flights_.back();flight.command=commands_;flight.light=pending_<light_flight_commands;if(!flight.light)++heavy_flights_;flight.labels=std::move(hang_labels_);hang_labels_.clear();
+            flights_.emplace_back();auto& flight=flights_.back();flight.command=commands_;flight.light=pending_<light_flight_commands;if(!flight.light)++heavy_flights_;flight.frame=why && !std::strcmp(why,"handoff");if(flight.frame)++queued_frames_;flight.labels=std::move(hang_labels_);hang_labels_.clear();
             flight.leases=std::move(pending_leases_);flight.objects=std::move(graphics_pending_);flight.textures=std::move(retired_textures_);retired_textures_.clear();
             // 完成旗標供 D3D11 事件查詢輪詢；回呼只寫旗標，不觸碰後端狀態。
             flight.done=commands_done_?std::move(commands_done_):std::make_shared<std::atomic<bool>>(false);commands_done_=nullptr;auto done=flight.done;
@@ -2216,6 +2250,18 @@ private:
         while(through--)retire_front(true);
     }
     bool graphics_upload_buffer(const std::shared_ptr<GraphicsResource>&,std::span<const std::uint8_t>,std::uint32_t);
+    // 小型常數緩衝的共用區塊（見 metal_constant_slices.inc）。
+    MetalConstantRing constant_ring_;
+    bool next_constant_chunk();bool write_constant_slice(const std::shared_ptr<GraphicsResource>&,std::span<const std::uint8_t>,std::uint32_t);
+    void fill_constant_slice(MetalResource&,std::span<const std::uint8_t>,std::uint32_t);
+public:
+    static bool constant_slice_allowed(const MetalResource&);
+    std::shared_ptr<MetalConstantChunk> lend_constant_chunk();
+    void close_constant_chunk(std::shared_ptr<MetalConstantChunk>);
+    bool adopt_constant_slice(GraphicsResource&,const std::shared_ptr<MetalConstantChunk>&,std::uint32_t at);
+    bool write_resident_constant(GraphicsResource&,std::span<const std::uint8_t>,std::uint32_t first,std::uint32_t count,bool in_place);
+private:
+    void settle_constant_slice(const std::shared_ptr<GraphicsResource>&);
     // 上傳暫存塊：小型緩衝上傳依序切分同一個共享緩衝當 blit 來源（原本每次上傳都新建 staging 緩衝，含核心配置與清零）。
     // 暫存塊隨使用它的命令列入 graphics_pending_，保留到 GPU 完成；用完就換新的，不回收重用。
     std::shared_ptr<GraphicsResource> upload_chunk_;std::uint32_t upload_chunk_used_{};
@@ -3253,11 +3299,12 @@ public:
         if(const auto* lane=upload_lane())uploads+=" metal_upload_lane_batches="+std::to_string(lane->submitted())+" metal_upload_lane_copies="+std::to_string(lane->copies())+" metal_upload_lane_orders="+std::to_string(upload_orders_);
         uploads+=" metal_input_plan_hits="+std::to_string(input_plan_hits_)+" metal_input_plan_misses="+std::to_string(input_plan_misses_)+" metal_input_plan_fallbacks="+std::to_string(input_plan_fallbacks_);
         uploads+=" metal_reduction_shaders="+std::to_string(reduction_shaders_)+" metal_reduction_uses="+std::to_string(reduction_uses_)+" metal_target_loads="+std::to_string(target_loads_)+"/"+std::to_string(target_loads_skipped_);
+        uploads+=constant_ring_.statistics();
         uploads+=" metal_bc_direct="+std::to_string(bc_direct_copies_)+" metal_bc_staged="+std::to_string(bc_staged_copies_)+" metal_bc_direct_bytes="+std::to_string(bc_direct_bytes_);
         // 裝置已配置的 GPU 記憶體（含堆積、緩衝、貼圖）與引擎各暫存池目前留存的位元組。
         const auto pooled=[](const std::shared_ptr<MetalBufferPool>& pool){const std::lock_guard lock(pool->mutex);return std::to_string(pool->bytes);};
         return "opengl_metal_allocated_bytes="+std::to_string(device_.currentAllocatedSize)+" opengl_metal_pool_bytes="+pooled(discard_pool_)+"/"+pooled(geometry_private_pool_)+"/"+pooled(geometry_shared_pool_)+
-            (MetalResourceCensus::instance()?MetalResourceCensus::instance()->text():std::string{})+" opengl_metal_interpolated="+std::to_string(interpolated_frames_.load())+"/"+std::to_string(interpolation_missed_.load())+" opengl_metal_tile_mappings="+std::to_string(tile_mappings_joined_)+"/"+std::to_string(tile_mappings_)+" opengl_metal_upload_kinds="+uploads+" opengl_metal_gpu_write_reasons="+reasons+" opengl_metal_tess_side="+std::to_string(side_computes_)+" opengl_metal_tess_main="+std::to_string(tess_main_[0])+"/"+std::to_string(tess_main_[1])+"/"+std::to_string(tess_main_[2])+"/"+std::to_string(tess_main_[3])+"/"+std::to_string(tess_main_[4])+" opengl_backend=metal opengl_metal_draws="+std::to_string(draws_)+" opengl_metal_submissions="+std::to_string(submissions_)+" opengl_metal_inflight="+std::to_string(flights_.size())+" opengl_metal_inflight_limit="+std::to_string(flight_limit_)+" opengl_metal_inflight_peak="+std::to_string(flight_peak_)+" opengl_metal_render_encoders="+std::to_string(render_encoders_)+" opengl_metal_encoder_breaks="+[&]{std::string text;for(const auto& [why,count]:encoder_breaks_)text+=why+":"+std::to_string(count)+",";return text.empty()?std::string("none"):text;}()+" opengl_metal_coalesced_draws="+std::to_string(coalesced_draws_)+" opengl_metal_reused_draws="+std::to_string(reused_draws_)+" opengl_metal_binds_moved="+std::to_string(binds_moved_)+" opengl_metal_uses_skipped="+std::to_string(uses_skipped_)+" metal_compute_encoders="+std::to_string(compute_encoders_)+" metal_coalesced_dispatches="+std::to_string(coalesced_dispatches_)+" metal_binds_skipped="+std::to_string(binds_skipped_)+" metal_binds_set="+std::to_string(binds_set_)+" metal_clears_folded="+std::to_string(clears_folded_)+" metal_clears_encoded="+std::to_string(clears_encoded_)+" metal_draw_timed="+std::to_string(draw_time_count_)+" metal_draw_ns="+[&]{std::string text;for(const auto value:draw_time_ns_)text+=std::to_string(value)+",";return text;}()+" opengl_metal_gpu_busy_ns="+std::to_string(gpu_times_->busy_ns.load(std::memory_order_relaxed))+" opengl_metal_gpu_missing="+std::to_string(gpu_times_->missing.load(std::memory_order_relaxed))+" opengl_metal_waits="+std::to_string(wait_count_)+" opengl_metal_wait_ns="+std::to_string(wait_ns_)+" glsl_compiles="+std::to_string(gl_.compiles)+" glsl_links="+std::to_string(gl_.links)+" glsl_compile_ns="+std::to_string(gl_.compile_ns)+" glsl_link_ns="+std::to_string(gl_.link_ns)+" opengl_metal_resource_waits="+std::to_string(resource_wait_count_)+" gl_native_bc_uploads="+std::to_string(gl_native_bc_uploads_)+" gl_decoded_bc_uploads="+std::to_string(gl_decoded_bc_uploads_)+" gl_texture_buffer_direct="+std::to_string(gl_texture_buffer_direct_)+" gl_texture_buffer_expanded="+std::to_string(gl_texture_buffer_expanded_)+" gl_native_indirect_arrays="+std::to_string(gl_native_indirect_draws_[0])+" gl_native_indirect_elements="+std::to_string(gl_native_indirect_draws_[1])+" gl_buffer_uploads="+std::to_string(gl_.buffer_uploads)+" gl_buffer_upload_bytes="+std::to_string(gl_.buffer_upload_bytes)+" gl_direct_vertex_bindings="+std::to_string(gl_.direct_vertex_bindings)+" gl_direct_index_draws="+std::to_string(gl_.direct_index_draws)+" gl_converted_vertices="+std::to_string(gl_.converted_vertices)+" gl_uniform_buffer_bindings="+std::to_string(gl_.uniform_buffer_bindings)+" gl_uniform_buffer_fallbacks="+std::to_string(gl_.uniform_buffer_fallbacks)+cache_statistics()+discard_pool_->statistics()+" metal_discard_in_place="+std::to_string(discard_in_place_)+" metal_discard_staged="+std::to_string(discard_staged_)+" metal_discard_stage_hits="+std::to_string(discard_stage_hits_.load(std::memory_order_relaxed))+" metal_discard_stage_misses="+std::to_string(discard_stage_misses_.load(std::memory_order_relaxed))+" metal_discard_alias="+std::to_string(discard_alias_.load(std::memory_order_relaxed))+" metal_stream_output_gpu_draws="+std::to_string(stream_gpu_draws_)+" metal_stream_output_gpu_bytes="+std::to_string(stream_gpu_bytes_)+" metal_geometry_mesh_draws="+std::to_string(geometry_mesh_draws_)+" metal_indirect_count_masks="+std::to_string(indirect_count_masks_)+" metal_indirect_count_batches="+std::to_string(indirect_count_batches_)+"\n";}
+            (MetalResourceCensus::instance()?MetalResourceCensus::instance()->text():std::string{})+" opengl_metal_interpolated="+std::to_string(interpolated_frames_.load())+"/"+std::to_string(interpolation_missed_.load())+" opengl_metal_tile_mappings="+std::to_string(tile_mappings_joined_)+"/"+std::to_string(tile_mappings_)+" opengl_metal_upload_kinds="+uploads+" opengl_metal_gpu_write_reasons="+reasons+" opengl_metal_tess_side="+std::to_string(side_computes_)+" opengl_metal_tess_main="+std::to_string(tess_main_[0])+"/"+std::to_string(tess_main_[1])+"/"+std::to_string(tess_main_[2])+"/"+std::to_string(tess_main_[3])+"/"+std::to_string(tess_main_[4])+" opengl_backend=metal opengl_metal_draws="+std::to_string(draws_)+" opengl_metal_submissions="+std::to_string(submissions_)+" opengl_metal_inflight="+std::to_string(flights_.size())+" opengl_metal_inflight_limit="+std::to_string(flight_limit_)+" opengl_metal_inflight_peak="+std::to_string(flight_peak_)+" opengl_metal_render_encoders="+std::to_string(render_encoders_)+" opengl_metal_encoder_breaks="+[&]{std::string text;for(const auto& [why,count]:encoder_breaks_)text+=why+":"+std::to_string(count)+",";return text.empty()?std::string("none"):text;}()+" opengl_metal_coalesced_draws="+std::to_string(coalesced_draws_)+" opengl_metal_reused_draws="+std::to_string(reused_draws_)+" opengl_metal_binds_moved="+std::to_string(binds_moved_)+" opengl_metal_uses_skipped="+std::to_string(uses_skipped_)+" metal_compute_encoders="+std::to_string(compute_encoders_)+" metal_coalesced_dispatches="+std::to_string(coalesced_dispatches_)+" metal_binds_skipped="+std::to_string(binds_skipped_)+" metal_binds_set="+std::to_string(binds_set_)+" metal_clears_folded="+std::to_string(clears_folded_)+" metal_clears_encoded="+std::to_string(clears_encoded_)+" metal_draw_timed="+std::to_string(draw_time_count_)+" metal_draw_ns="+[&]{std::string text;for(const auto value:draw_time_ns_)text+=std::to_string(value)+",";return text;}()+" opengl_metal_gpu_busy_ns="+std::to_string(gpu_times_->busy_ns.load(std::memory_order_relaxed))+" opengl_metal_gpu_missing="+std::to_string(gpu_times_->missing.load(std::memory_order_relaxed))+" opengl_metal_flight_limit="+std::to_string(flight_limit_)+" opengl_metal_waits="+std::to_string(wait_count_)+" opengl_metal_wait_ns="+std::to_string(wait_ns_)+" glsl_compiles="+std::to_string(gl_.compiles)+" glsl_links="+std::to_string(gl_.links)+" glsl_compile_ns="+std::to_string(gl_.compile_ns)+" glsl_link_ns="+std::to_string(gl_.link_ns)+" opengl_metal_resource_waits="+std::to_string(resource_wait_count_)+" gl_native_bc_uploads="+std::to_string(gl_native_bc_uploads_)+" gl_decoded_bc_uploads="+std::to_string(gl_decoded_bc_uploads_)+" gl_texture_buffer_direct="+std::to_string(gl_texture_buffer_direct_)+" gl_texture_buffer_expanded="+std::to_string(gl_texture_buffer_expanded_)+" gl_native_indirect_arrays="+std::to_string(gl_native_indirect_draws_[0])+" gl_native_indirect_elements="+std::to_string(gl_native_indirect_draws_[1])+" gl_buffer_uploads="+std::to_string(gl_.buffer_uploads)+" gl_buffer_upload_bytes="+std::to_string(gl_.buffer_upload_bytes)+" gl_direct_vertex_bindings="+std::to_string(gl_.direct_vertex_bindings)+" gl_direct_index_draws="+std::to_string(gl_.direct_index_draws)+" gl_converted_vertices="+std::to_string(gl_.converted_vertices)+" gl_uniform_buffer_bindings="+std::to_string(gl_.uniform_buffer_bindings)+" gl_uniform_buffer_fallbacks="+std::to_string(gl_.uniform_buffer_fallbacks)+cache_statistics()+discard_pool_->statistics()+" metal_discard_in_place="+std::to_string(discard_in_place_)+" metal_discard_staged="+std::to_string(discard_staged_)+" metal_discard_stage_hits="+std::to_string(discard_stage_hits_.load(std::memory_order_relaxed))+" metal_discard_stage_misses="+std::to_string(discard_stage_misses_.load(std::memory_order_relaxed))+" metal_discard_alias="+std::to_string(discard_alias_.load(std::memory_order_relaxed))+" metal_stream_output_gpu_draws="+std::to_string(stream_gpu_draws_)+" metal_stream_output_gpu_bytes="+std::to_string(stream_gpu_bytes_)+" metal_geometry_mesh_draws="+std::to_string(geometry_mesh_draws_)+" metal_indirect_count_masks="+std::to_string(indirect_count_masks_)+" metal_indirect_count_batches="+std::to_string(indirect_count_batches_)+"\n";}
     void array(unsigned index,int size,unsigned type,std::span<const std::uint8_t> bytes,bool enabled)override{if(index>=arrays_.size() || size<1 || size>4)throw std::invalid_argument("GL array");auto& a=arrays_[index];a.size=size;a.type=type;a.enabled=enabled;a.bytes.assign(bytes.begin(),bytes.end());}
     std::string capture(const std::filesystem::path& path)override{@autoreleasepool{flush(true);if(reset_.lost())return {};std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width_)*height_*4);id<MTLTexture> captured=window_swapped_?front_:color_;[captured getBytes:pixels.data() bytesPerRow:width_*4 fromRegion:MTLRegionMake2D(0,0,width_,height_) mipmapLevel:0];auto bitmap=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:width_ pixelsHigh:height_ bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:width_*4 bitsPerPixel:32];if(!bitmap)throw std::bad_alloc{};for(std::size_t i=0;i<pixels.size();i+=4){std::swap(pixels[i],pixels[i+2]);}std::memcpy(bitmap.bitmapData,pixels.data(),pixels.size());if(!path.parent_path().empty())std::filesystem::create_directories(path.parent_path());if(![[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[NSString stringWithUTF8String:path.c_str()] atomically:YES])throw std::runtime_error("Metal PNG capture failed");return "opengl_capture="+path.string()+" backend=metal\n";}}
     bool programmable()const noexcept override{return true;}
@@ -3336,7 +3383,7 @@ public:
     bool graphics_tile_pages_supported(std::uint64_t)override;
     std::shared_ptr<GraphicsResource> graphics_tile_buffer(std::shared_ptr<void>,std::span<std::uint8_t>,std::uint32_t)override;
     void graphics_tile_buffer_replaced(const std::shared_ptr<GraphicsResource>&,const std::shared_ptr<GraphicsResource>&)override;
-    void graphics_submission_depth(std::uint32_t depth)override{if(!flight_explicit_)flight_limit_=std::clamp<std::size_t>(depth,1,16);}
+    void graphics_submission_depth(std::uint32_t depth)override{if(!flight_explicit_){flight_limit_=std::clamp<std::size_t>(depth,1,16);flight_fixed_=true;}}
     GraphicsView graphics_drawable(bool depth)override{
         auto resource=std::make_shared<MetalResource>();resource->texture=depth?depth_:color_;resource->lease=surface_;
         auto& desc=resource->desc;desc.dimension=3;desc.width=width_;desc.height=height_;desc.format=depth?20:87;desc.bind=depth?0x40:0x28;
@@ -3399,6 +3446,12 @@ public:
     void graphics_dispatch(const GraphicsStage&,std::array<std::uint32_t,3>)override;
     void graphics_dispatch_indirect(const GraphicsStage&,const std::shared_ptr<GraphicsResource>&,std::uint32_t)override;
     bool graphics_indirect_count_masks(std::span<const GraphicsIndirectCountMask>,const std::shared_ptr<GraphicsResource>&)override;
+    void metal_predicate_pipelines();
+    bool graphics_predicate(const std::shared_ptr<GraphicsResource>&,std::uint32_t,bool,const std::shared_ptr<GraphicsResource>&)override;
+    bool graphics_predicated_write(const GraphicsPredicatedWrite&,const std::shared_ptr<GraphicsResource>&)override;
+    bool graphics_predicated_clear_unordered(const GraphicsView& view,std::array<std::uint32_t,4> values,bool floating,const std::shared_ptr<GraphicsResource>& predicate)override {
+        GraphicsPredicatedWrite write;return metal_predicated_clear(view,values,floating,write) && graphics_predicated_write(write,predicate);
+    }
     bool graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery>,const std::shared_ptr<GraphicsResource>&,std::uint64_t,bool)override;
     void graphics_handoff(NativeGraphics&,const GraphicsView&)override;
     void graphics_mips(const GraphicsView&)override;

@@ -72,6 +72,7 @@ struct ThreadpoolState {
     std::uint64_t status_blocks{};std::array<std::uint64_t,status_slots/64> status_used{};
     std::optional<WnfManager> wnf;
 };
+namespace detail { extern thread_local bool registered_poll_resident; }
 #include "windows_wnf.inc"
 bool WindowsServices::threadpool_worker_reserved(std::uint64_t worker) const {
     return threadpool_ && threadpool_->worker_owners.contains(worker);
@@ -145,12 +146,43 @@ bool WindowsServices::threadpool_waits_armed() const {
     return threadpool_ && std::any_of(threadpool_->objects.begin(),threadpool_->objects.end(),[](const auto& entry){
         const auto& object=entry.second;return object.kind==PoolKind::Wait && object.armed && !object.closed;});
 }
-// poll_threadpool 現在會派送的項目：到期的計時器或等待、目標已發訊的等待、待分送的 I/O 完成封包。只讀取原子訊號，消耗仍由輪詢重查。
-bool WindowsServices::threadpool_dispatch_due(std::uint64_t now) const {
+bool WindowsServices::threadpool_wait_targets(const std::function<bool(std::uint64_t)>& same) const {
+    return threadpool_waits_used_ && threadpool_ && std::any_of(threadpool_->objects.begin(),threadpool_->objects.end(),[&](const auto& entry){
+        const auto& object=entry.second;return object.kind==PoolKind::Wait && object.armed && !object.closed && same(object.target);});
+}
+// 這個池現在能否取得工作執行緒。reuse_only：只算閒置者；否則含可新建的名額。
+bool WindowsServices::threadpool_worker_available(std::uint64_t owner,bool reuse_only) const {
+    const auto stack=std::max(UINT64_C(65536),runtime_.image.stack_size);
+    if(!owner)return !pool_workers_full() && (!reuse_only || idle_wait_worker_available(stack));
+    const auto& pool=*threadpool_;const auto definition=pool.pools.find(owner);if(definition==pool.pools.end())return false;
+    unsigned count=0,busy=0;
+    for(const auto& [worker,id]:pool.worker_owners)if(id==owner){++count;if(wait_workers_.at(worker))++busy;}
+    if(busy>=definition->second.maximum)return false;
+    if(count>busy)return true;
+    return count<definition->second.maximum && (!reuse_only || idle_wait_worker_available(definition->second.stack_reserve?std::max(UINT64_C(65536),definition->second.stack_reserve):stack));
+}
+// poll_threadpool 現在會派送的項目：已提交而尚未啟動的工作、到期的計時器或等待、目標已發訊的等待、待分送的 I/O 完成封包。
+// 只讀取原子訊號，消耗仍由輪詢重查。reuse_only：只看閒置工作執行緒立即能接手者（I/O 回呼要寫客體記憶體，不算）。
+bool WindowsServices::threadpool_dispatch_due(std::uint64_t now,bool reuse_only) const {
     if(!threadpool_)return false;const auto& pool=*threadpool_;
-    if(pool.port)if(const auto port=runtime_.completion_ports.find(pool.port);port!=runtime_.completion_ports.end() && !port->second.packets.empty())return true;
+    std::optional<bool> shared_worker;
+    const auto available=[&](std::uint64_t owner){
+        if(owner)return threadpool_worker_available(owner,reuse_only);
+        if(!shared_worker)shared_worker=threadpool_worker_available(0,reuse_only);
+        return *shared_worker;
+    };
+    const auto startable=[&](const PoolObject& object){
+        if(object.pending.empty() || !available(object.owner))return false;
+        if(object.kind==PoolKind::Io){
+            if(reuse_only)return false;
+            if(object.form==PoolObject::IoForm::Native && std::all_of(pool.status_used.begin(),pool.status_used.end(),[](auto bits){return bits==UINT64_MAX;}))return false;
+        }
+        return true;
+    };
+    for(const auto& [handle,object]:pool.objects){(void)handle;if(startable(object))return true;}
+    if(!reuse_only && pool.port)if(const auto port=runtime_.completion_ports.find(pool.port);port!=runtime_.completion_ports.end() && !port->second.packets.empty())return true;
     for(const auto& [handle,object]:pool.objects){
-        (void)handle;if(!object.armed || object.closed || object.pending.size()>=65536)continue;
+        (void)handle;if(!object.armed || object.closed || object.pending.size()>=65536 || (reuse_only && !available(object.owner)))continue;
         if((object.absolute_due?runtime_.system_deadline(object.absolute_due):object.deadline)<=now)return true;
         if(object.kind!=PoolKind::Wait)continue;
         if(const auto target=runtime_.wait_objects.find(object.target);target!=runtime_.wait_objects.end()){if(runtime_.wait_state(target->second).signaled())return true;}
@@ -169,6 +201,12 @@ void WindowsServices::release_threadpool_instance(std::uint64_t handle){
     pool.instances.erase(instance);
     collect_threadpools();
 }
+bool WindowsServices::threadpool_instance_plain(std::uint64_t handle) const {
+    if(!threadpool_)return false;
+    const auto instance=threadpool_->instances.find(handle);if(instance==threadpool_->instances.end())return false;
+    const auto object=threadpool_->objects.find(instance->second.object);
+    return object!=threadpool_->objects.end() && instance->second.cleanup.empty() && (instance->second.finalized || !object->second.finalizer);
+}
 bool WindowsServices::cleanup_threadpool_callback(GuestState& state,GuestMemory& memory,std::uint64_t handle){
     auto& pool=*threadpool_;auto& instance=pool.instances.at(handle);const auto& object=pool.objects.at(instance.object);
     if(!instance.finalized){
@@ -181,7 +219,9 @@ bool WindowsServices::cleanup_threadpool_callback(GuestState& state,GuestMemory&
 }
 void WindowsServices::poll_threadpool(GuestMemory& memory){
     if(!threadpool_)return;collect_threadpools();auto& pool=*threadpool_;const auto saved_error=last_error_;
-    if(pool.wnf && pool.wnf->has_pending)poll_wnf(memory);
+    // 常駐派送（只重用閒置執行緒）不處理 WNF 與 I/O 封包：它們會寫客體記憶體，留給完整排程。
+    const bool reuse_only=detail::registered_poll_resident;
+    if(!reuse_only && pool.wnf && pool.wnf->has_pending)poll_wnf(memory);
     for(auto& [handle,object]:pool.objects){
         (void)handle;if(!object.armed || object.closed)continue;
         if(object.absolute_due)object.deadline=runtime_.system_deadline(object.absolute_due);
@@ -214,7 +254,7 @@ void WindowsServices::poll_threadpool(GuestMemory& memory){
         }
     }
     // 內部完成埠的封包依完成鍵交給對應的 TP_IO；物件已關閉或不存在時丟棄（Windows 關閉後不再呼叫回呼）。
-    if(pool.port)if(const auto port=runtime_.completion_ports.find(pool.port);port!=runtime_.completion_ports.end()){
+    if(!reuse_only && pool.port)if(const auto port=runtime_.completion_ports.find(pool.port);port!=runtime_.completion_ports.end()){
         auto& packets=port->second.packets;
         while(!packets.empty()){
             const auto packet=packets.front();packets.pop_front();if(packet.wait_packet)complete_wait_packet(packet.wait_packet);
@@ -222,7 +262,12 @@ void WindowsServices::poll_threadpool(GuestMemory& memory){
             auto& io=target->second;if(io.form!=PoolObject::IoForm::Bound && io.started)--io.started;io.io.push_back(packet);io.pending.push_back(0);
         }
     }
-    for(auto& [handle,object]:pool.objects){
+    for(const auto& [handle,object]:pool.objects)if(!object.pending.empty() && !(reuse_only && object.kind==PoolKind::Io))start_threadpool_callbacks(memory,handle);
+    last_error_=saved_error;
+}
+void WindowsServices::start_threadpool_callbacks(GuestMemory& memory,std::uint64_t handle){
+    auto& pool=*threadpool_;auto& object=pool.objects.at(handle);
+    {
         while(!object.pending.empty()){
             if(!object.owner && pool_workers_full())break;
             const bool native=object.kind==PoolKind::Io && object.form==PoolObject::IoForm::Native;std::uint32_t slot=UINT32_MAX;
@@ -259,12 +304,21 @@ void WindowsServices::poll_threadpool(GuestMemory& memory){
             auto& thread=threads_.items.at(worker);thread.status=ThreadStatus::Runnable;thread.wait={};
         }
     }
-    last_error_=saved_error;
 }
 std::optional<std::uint32_t> WindowsServices::invoke_threadpool(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service){
     const WindowsCall arg(state,memory,service);const auto name=service.symbol;
     const auto finish=[&](std::uint64_t result=0,std::uint32_t error=0){if(error)last_error_=error;arg.return_to(state,result);return std::optional<std::uint32_t>{};};
     if(!threadpool_)threadpool_=std::make_shared<ThreadpoolState>();auto& pool=*threadpool_;
+    callback_wake_.checked=0; // 期限與待命狀態可能改變，協調者下次重算。
+    // 本地完成的提交：立即交給閒置執行緒；沒有閒置者而還能新建時，在改動狀態前交回完整路徑建立。
+    const auto require_worker=[&](std::uint64_t owner){
+        if(local_plain_service_ && !threadpool_worker_available(owner,true) && threadpool_worker_available(owner,false))throw LocalServiceRefused{};
+    };
+    const auto start_local=[&](std::uint64_t handle){
+        if(!local_plain_service_)return;
+        struct Scope{Scope(){detail::registered_poll_resident=true;}~Scope(){detail::registered_poll_resident=false;}} scope;
+        start_threadpool_callbacks(memory,handle);notify_concurrency_changed();
+    };
     const auto ptr=[&](std::uint64_t at){return memory.load(GuestAddress{at},x86_?32:64);};
     const auto deadline=[&](std::uint64_t at){
         if(!at)return std::pair<std::uint64_t,std::uint64_t>{UINT64_MAX,0};const auto value=memory.load(GuestAddress{at},64);
@@ -398,8 +452,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_threadpool(GuestState& stat
             if(const auto error=bind_file_completion_port(arg(0),pool.port,handle))return finish(0,error);
             object.target=arg(0);
         }
-        if(object.kind==PoolKind::Simple){object.pending.push_back(0);object.closed=true;}
-        pool.objects.emplace(handle,std::move(object));return finish(name=="TrySubmitThreadpoolCallback"?1U:handle);
+        if(object.kind==PoolKind::Simple){require_worker(object.owner);object.pending.push_back(0);object.closed=true;}
+        const bool simple=object.kind==PoolKind::Simple;
+        pool.objects.emplace(handle,std::move(object));if(simple)start_local(handle);return finish(name=="TrySubmitThreadpoolCallback"?1U:handle);
     }
     if(name.ends_with("WhenCallbackReturns") || name=="CallbackMayRunLong" || name=="DisassociateCurrentThreadFromCallback"){
         const auto found=pool.instances.find(arg(0));if(found==pool.instances.end() || found->second.worker!=threads_.current)throw HostCallFault("Threadpool callback instance 不屬於目前回呼");
@@ -424,11 +479,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_threadpool(GuestState& stat
     auto& object=found->second;const auto expected=name.find("ThreadpoolIo")!=std::string_view::npos?PoolKind::Io:name.find("Timer")!=std::string_view::npos?PoolKind::Timer:name.find("WaitCallbacks")!=std::string_view::npos || name.ends_with("Wait")?PoolKind::Wait:PoolKind::Work;
     if(object.kind!=expected)throw HostCallFault("Threadpool API 與物件類型不符");
     if(name=="SubmitThreadpoolWork"){
-        if(object.pending.size()>=65536)throw HostCallFault("Threadpool 工作佇列容量不足");object.pending.push_back(0);return finish();
+        if(object.pending.size()>=65536)throw HostCallFault("Threadpool 工作佇列容量不足");
+        require_worker(object.owner);object.pending.push_back(0);start_local(arg(0));return finish();
     }
     if(name=="SetThreadpoolTimer" || name=="SetThreadpoolTimerEx"){
         // Ex 版本回傳先前是否已設定且被這次呼叫取消。
-        const bool previous=object.set;const auto due=deadline(arg(1));object.set=arg(1)!=0;object.armed=object.set;object.deadline=due.first;object.absolute_due=due.second;object.period=static_cast<std::uint32_t>(arg(2));return finish(name=="SetThreadpoolTimerEx" && previous?1U:0U);
+        callback_poll_hint_=true;const bool previous=object.set;const auto due=deadline(arg(1));object.set=arg(1)!=0;object.armed=object.set;object.deadline=due.first;object.absolute_due=due.second;object.period=static_cast<std::uint32_t>(arg(2));return finish(name=="SetThreadpoolTimerEx" && previous?1U:0U);
     }
     if(name=="IsThreadpoolTimerSet")return finish(object.set?1U:0U);
     if(name=="StartThreadpoolIo"){if(object.started==UINT32_MAX)throw HostCallFault("Threadpool I/O 進行中操作數溢位");++object.started;return finish();}
@@ -441,7 +497,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_threadpool(GuestState& stat
             }else if(const auto id=thread_id(arg(1))){(void)id;if(!(thread_access(arg(1))&0x100000))throw HostCallFault("Threadpool wait 執行緒權限不足");}
             else if(!process_signaled(arg(1)).has_value())throw HostCallFault("Threadpool wait 目標無效");
         }
-        const auto due=arg(1)?deadline(arg(2)):std::pair<std::uint64_t,std::uint64_t>{UINT64_MAX,0};object.target=arg(1);object.armed=arg(1)!=0;object.deadline=due.first;object.absolute_due=due.second;return finish();
+        threadpool_waits_used_=callback_poll_hint_=true;const auto due=arg(1)?deadline(arg(2)):std::pair<std::uint64_t,std::uint64_t>{UINT64_MAX,0};object.target=arg(1);object.armed=arg(1)!=0;object.deadline=due.first;object.absolute_due=due.second;return finish();
     }
     if(name.starts_with("WaitForThreadpool")){
         auto& caller=threads_.items.at(threads_.current);

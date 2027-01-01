@@ -1,5 +1,5 @@
 // Windows x64 執行緒區域常式。資料始終讀寫目前 GS 指向的 TEB，不快取執行緒值。
-// 只使用 volatile GPR；不變更 XMM、非 volatile GPR 或 RSP（RET 除外）。
+// 只使用 volatile 暫存器；除另有註明的純量與型別比較常式外不變更 XMM，不變更非 volatile GPR 或 RSP（RET 除外）。
 // TLS 的 64 個內建槽與 1024 個擴充槽沿用 WindowsServices 的既有配置。
 #include "guest_tls_layout.h"
 #include "srw_held_layout.h"
@@ -10,6 +10,7 @@
 #include "d3d12_root_binding_layout.h"
 #include "d3d12_descriptor_layout.h"
 #include "d3d12_object_layout.h"
+#include "vulkan_descriptor_ring_layout.h"
 .intel_syntax noprefix
 .text
 .macro entry name
@@ -954,6 +955,171 @@ entry D3D12ListIASetVertexBuffers
     ret
 1:
 slow_end D3D12ListIASetVertexBuffers
+
+// 清單狀態、根簽章、根常數與派送：同樣在呼叫當下把參數值寫入清單緩衝，完成後才更新筆數。
+.macro d3d12_value name, opcode
+entry \name
+    mov r10, qword ptr [rcx + X64ARM_D3D12_LIST_ROOT_BUFFER]
+    test r10, r10
+    je 1f
+    mov eax, dword ptr [r10]
+    cmp eax, X64ARM_D3D12_ROOT_BUFFER_CAPACITY
+    jae 1f
+    lea r11d, [rax + 1]
+    shl eax, X64ARM_D3D12_ROOT_BINDING_SHIFT
+    mov dword ptr [r10 + rax + X64ARM_D3D12_ROOT_BUFFER_HEADER], \opcode
+    mov qword ptr [r10 + rax + X64ARM_D3D12_ROOT_BUFFER_HEADER + 8], rdx
+    mov dword ptr [r10], r11d
+    xor eax, eax
+    ret
+1:
+slow_end \name
+.endm
+#define D3D12_VALUE_ENTRY(method, opcode) d3d12_value D3D12List##method, opcode ;
+X64ARM_D3D12_VALUE_METHODS(D3D12_VALUE_ENTRY)
+#undef D3D12_VALUE_ENTRY
+
+.macro d3d12_triple name, opcode
+entry \name
+    mov r10, qword ptr [rcx + X64ARM_D3D12_LIST_ROOT_BUFFER]
+    test r10, r10
+    je 1f
+    mov eax, dword ptr [r10]
+    cmp eax, X64ARM_D3D12_ROOT_BUFFER_CAPACITY
+    jae 1f
+    lea r11d, [rax + 1]
+    shl eax, X64ARM_D3D12_ROOT_BINDING_SHIFT
+    mov dword ptr [r10 + rax + X64ARM_D3D12_ROOT_BUFFER_HEADER], \opcode
+    mov dword ptr [r10 + rax + X64ARM_D3D12_ROOT_BUFFER_HEADER + 4], edx
+    mov dword ptr [r10 + rax + X64ARM_D3D12_ROOT_BUFFER_HEADER + 8], r8d
+    mov dword ptr [r10 + rax + X64ARM_D3D12_ROOT_BUFFER_HEADER + 12], r9d
+    mov dword ptr [r10], r11d
+    xor eax, eax
+    ret
+1:
+slow_end \name
+.endm
+#define D3D12_TRIPLE_ENTRY(method, opcode) d3d12_triple D3D12List##method, opcode ;
+X64ARM_D3D12_TRIPLE_METHODS(D3D12_TRIPLE_ENTRY)
+#undef D3D12_TRIPLE_ENTRY
+
+// RSSetViewports(Num, p)：單一視埠直接複製。0 筆、多筆或空指標交回完整錄製。
+entry D3D12ListRSSetViewports
+    cmp edx, 1
+    jne 1f
+    test r8, r8
+    je 1f
+    mov r10, qword ptr [rcx + X64ARM_D3D12_LIST_ROOT_BUFFER]
+    test r10, r10
+    je 1f
+    mov eax, dword ptr [r10]
+    cmp eax, X64ARM_D3D12_ROOT_BUFFER_CAPACITY - 2
+    ja 1f
+    mov r11d, eax
+    shl r11, X64ARM_D3D12_ROOT_BINDING_SHIFT
+    add r11, r10
+    mov r9, qword ptr [r8]
+    mov rdx, qword ptr [r8 + 8]
+    mov rcx, qword ptr [r8 + 16]
+    mov dword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER], X64ARM_D3D12_RS_VIEWPORT
+    mov qword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 8], r9
+    mov qword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 16], rdx
+    mov qword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 24], rcx
+    add eax, 2
+    mov dword ptr [r10], eax
+    xor eax, eax
+    ret
+1:
+slow_end D3D12ListRSSetViewports
+
+// RSSetScissorRects(Num, p)：1～16 個矩形，內容從首槽的 value 起連續存放，共占 Num+1 槽。
+entry D3D12ListRSSetScissorRects
+    lea eax, [rdx - 1]
+    cmp eax, X64ARM_D3D12_SCISSOR_LIMIT - 1
+    ja 1f
+    test r8, r8
+    je 1f
+    mov r10, qword ptr [rcx + X64ARM_D3D12_LIST_ROOT_BUFFER]
+    test r10, r10
+    je 1f
+    mov r11d, dword ptr [r10]
+    lea eax, [r11 + rdx + 1]
+    cmp eax, X64ARM_D3D12_ROOT_BUFFER_CAPACITY
+    ja 1f
+    shl r11, X64ARM_D3D12_ROOT_BINDING_SHIFT
+    add r11, r10
+    mov dword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER], X64ARM_D3D12_RS_SCISSOR
+    mov dword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 4], edx
+    shl edx, 4
+2:
+    sub edx, 16
+    mov rcx, qword ptr [r8 + rdx]
+    mov r9, qword ptr [r8 + rdx + 8]
+    mov qword ptr [r11 + rdx + X64ARM_D3D12_ROOT_BUFFER_HEADER + 8], rcx
+    mov qword ptr [r11 + rdx + X64ARM_D3D12_ROOT_BUFFER_HEADER + 16], r9
+    jnz 2b
+    mov dword ptr [r10], eax
+    xor eax, eax
+    ret
+1:
+slow_end D3D12ListRSSetScissorRects
+
+// Set*Root32BitConstants(參數, 數量, 來源, 目的位移)：只讀來源的 4×數量位元組，由後往前複製。
+// 數量為 0 或超過上限、空來源及剩餘槽數不足時，未改寫任何參數暫存器即交回完整錄製。
+.macro d3d12_constants name, opcode
+entry \name
+    lea eax, [r8 - 1]
+    cmp eax, X64ARM_D3D12_ROOT_CONSTANTS_LIMIT - 1
+    ja 1f
+    test r9, r9
+    je 1f
+    mov r10, qword ptr [rcx + X64ARM_D3D12_LIST_ROOT_BUFFER]
+    test r10, r10
+    je 1f
+    // 首槽加 ceil(數量/4) 個資料槽。
+    shr eax, 2
+    add eax, 2
+    mov r11d, dword ptr [r10]
+    add eax, r11d
+    cmp eax, X64ARM_D3D12_ROOT_BUFFER_CAPACITY
+    ja 1f
+    shl r11, X64ARM_D3D12_ROOT_BINDING_SHIFT
+    add r11, r10
+    mov dword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER], \opcode
+    mov dword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 4], edx
+    mov dword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 8], r8d
+    mov edx, dword ptr [rsp + 40]
+    mov dword ptr [r11 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 12], edx
+    mov r8d, r8d
+    test r8b, 1
+    je 2f
+    dec r8d
+    mov edx, dword ptr [r9 + r8 * 4]
+    mov qword ptr [r11 + r8 * 4 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 16], rdx
+    test r8d, r8d
+    je 3f
+2:
+    mov rdx, qword ptr [r9 + r8 * 4 - 8]
+    mov qword ptr [r11 + r8 * 4 + X64ARM_D3D12_ROOT_BUFFER_HEADER + 8], rdx
+    sub r8d, 2
+    jne 2b
+3:
+    mov dword ptr [r10], eax
+    xor eax, eax
+    ret
+1:
+slow_end \name
+.endm
+#define D3D12_CONSTANTS_ENTRY(method, opcode) d3d12_constants D3D12List##method, opcode ;
+X64ARM_D3D12_CONSTANTS_METHODS(D3D12_CONSTANTS_ENTRY)
+#undef D3D12_CONSTANTS_ENTRY
+
+// BeginEvent／EndEvent／SetMarker：重播端不使用事件內容，沒有回傳值，也不改變清單狀態。
+entry D3D12ListEvent
+    xor eax, eax
+    ret
+end D3D12ListEvent
+
 .macro descriptor_offset handle, low, slow
     mov rax, \handle
     sub rax, r11
@@ -1329,12 +1495,16 @@ end KeQueryTimeIncrement
 #include "guest_acl_information.inc"
 
 // InitializeSRWLock：Windows 只把字組寫成 SRWLOCK_INIT。字組 bit1（有等待者，保留到最後一位等待者離開）為 0 時
-// 一定沒有宿主等待中的 SRW 等待者，直接以 CAS 寫 0（字組在讀取後被改動就交回原服務）；bit1 為 1 時交回原服務，
-// 由它檢查重新初始化等待中的物件。Forza Horizon 6 載入期間每秒約 3.4 萬次，原本每次都是 worker 服務往返。
+// 一定沒有宿主等待中的 SRW 等待者，直接以 CAS 寫 0（字組在讀取後被改動就交回原服務）。bit1 為 1 時，bit2 起必須是
+// 共用持有數，不會超過 2^20；更大的值是新配置記憶體的殘值，同樣直接清除。其餘交回原服務，由它檢查重新初始化等待中的物件。
 entry InitializeSRWLock
     mov rax, qword ptr [rcx]
     test al, 2
-    jne 1f
+    je 2f
+    mov rdx, rax
+    shr rdx, 22
+    je 1f
+2:
     xor edx, edx
     lock cmpxchg qword ptr [rcx], rdx
     jne 1f
@@ -1446,6 +1616,323 @@ entry D3D11GetResource
     ret
 9:
 slow_end D3D11GetResource
+
+// modf／modff：以整數位元拆出整數部分，不受 MXCSR 的捨入、DAZ／FTZ 影響。XMM1 為揮發暫存器。
+// 小數部分的減法在有限正規輸入上一定精確。無限大與 NaN 交回原服務。
+.macro split_fraction name, width, fraction, bias, max_exponent
+entry \name
+.if \width == 64
+    movq rax, xmm0
+.else
+    movd eax, xmm0
+.endif
+    mov r8, rax
+    shr r8, \fraction
+    and r8d, \max_exponent
+    cmp r8d, \max_exponent
+    je 1f
+    sub r8d, \bias
+    jb 3f
+    mov ecx, \fraction
+    sub ecx, r8d
+    jbe 2f
+    // 清掉 ECX 個小數位元。
+    mov r9, rax
+    shr r9, cl
+    shl r9, cl
+.if \width == 64
+    mov qword ptr [rdx], r9
+    cmp r9, rax
+    je 4f
+    movq xmm1, r9
+    subsd xmm0, xmm1
+.else
+    mov dword ptr [rdx], r9d
+    cmp r9d, eax
+    je 4f
+    movd xmm1, r9d
+    subss xmm0, xmm1
+.endif
+    ret
+2:
+    // 沒有小數位元：整數部分是原值，小數部分是同號的零。
+.if \width == 64
+    mov qword ptr [rdx], rax
+.else
+    mov dword ptr [rdx], eax
+.endif
+4:
+    shr rax, \width - 1
+    shl rax, \width - 1
+.if \width == 64
+    movq xmm0, rax
+.else
+    movd xmm0, eax
+.endif
+    ret
+3:
+    // 絕對值小於 1：整數部分是同號的零，小數部分是原值。
+    shr rax, \width - 1
+    shl rax, \width - 1
+.if \width == 64
+    mov qword ptr [rdx], rax
+.else
+    mov dword ptr [rdx], eax
+.endif
+    ret
+1:
+slow_end \name
+.endm
+split_fraction CrtModf, 64, 52, 1023, 2047
+split_fraction CrtModff, 32, 23, 127, 255
+
+// __RTDynamicCast(物件, vfDelta, 來源型別, 目標型別, isReference)：走訪物件自己的類別階層，判定與 dynamic_cast_pointer 相同。
+// 這裡只處理定位表 revision 1、沒有建構位移與虛擬基底、來源與目標各出現至多一次的階層；其餘，以及要拋出 bad_cast 的
+// 參考轉型，還原參數後交回原服務。RCX／RDX 與中間值存在呼叫端配置的 32 位元組參數區。
+// 型別相同的判定：同一個 TypeDescriptor，或裝飾名稱（+16，8 位元組對齊）逐字相同。
+.macro rtti_same_type other, match
+    cmp r11, \other
+    je \match
+    mov r10, qword ptr [r11 + 16]
+    cmp r10, qword ptr [\other + 16]
+    // 裝飾名稱至少七個字元，首個 8 位元組不同時名稱必定不同。
+    jne 8f
+    movq xmm4, rcx
+    movq xmm5, rdx
+    xor ecx, ecx
+    pxor xmm3, xmm3
+7:
+    movq xmm0, qword ptr [r11 + rcx + 16]
+    movq xmm1, qword ptr [\other + rcx + 16]
+    pcmpeqb xmm1, xmm0
+    pcmpeqb xmm0, xmm3
+    pmovmskb edx, xmm1
+    pmovmskb r10d, xmm0
+    xor edx, 0xffff
+    or edx, 0x200
+    bsf edx, edx
+    bsf r10d, r10d
+    // R10D 為第一個 NUL（沒有時為 8），EDX 為第一個相異位元組（沒有時為 9）。
+    cmp r10d, edx
+    jae 6f
+    add rcx, 8
+    cmp r10d, 8
+    je 7b
+    movq rcx, xmm4
+    movq rdx, xmm5
+    jmp \match
+6:
+    movq rcx, xmm4
+    movq rdx, xmm5
+8:
+.endm
+
+entry CrtDynamicCast
+    test rcx, rcx
+    jne 1f
+    xor eax, eax
+    ret
+1:
+    mov qword ptr [rsp + 8], rcx
+    mov qword ptr [rsp + 16], rdx
+    cmp rcx, 0x10000
+    jb Lrtti_slow
+    cmp r8, 0x10000
+    jb Lrtti_slow
+    cmp r9, 0x10000
+    jb Lrtti_slow
+    mov r10, r8
+    or r10, r9
+    test r10b, 7
+    jne Lrtti_slow
+    mov rax, qword ptr [rcx]
+    // 定位表與虛擬表同屬一個映像；沒有 RTTI 的類別在這一格是其他資料，相距太遠就不解參照。
+    mov r10, qword ptr [rax - 8]
+    mov r11, r10
+    sub r11, rax
+    add r11, 0x10000000
+    cmp r11, 0x20000000
+    jae Lrtti_slow
+    test r10b, 3
+    jne Lrtti_slow
+    cmp dword ptr [r10], 1
+    jne Lrtti_slow
+    cmp dword ptr [r10 + 8], 0
+    jne Lrtti_slow
+    // 來源子物件相對完整物件的位移。
+    mov r11d, dword ptr [r10 + 4]
+    sub r11d, edx
+    mov dword ptr [rsp + 24], r11d
+    mov r11d, dword ptr [r10 + 20]
+    mov rax, r10
+    sub rax, r11
+    mov r10d, dword ptr [r10 + 16]
+    add r10, rax
+    mov r11d, dword ptr [r10 + 8]
+    lea ecx, [r11 - 1]
+    cmp ecx, 255
+    ja Lrtti_slow
+    mov dword ptr [rsp + 28], r11d
+    mov ecx, dword ptr [r10 + 12]
+    add rcx, rax
+    // [rsp+32]／[rsp+36]：來源與目標的節點索引，-1 表示尚未找到。
+    mov qword ptr [rsp + 32], -1
+    xor edx, edx
+Lrtti_next:
+    mov r10d, dword ptr [rcx + rdx * 4]
+    add r10, rax
+    cmp dword ptr [r10 + 12], -1
+    jne Lrtti_slow
+    mov r11d, dword ptr [r10]
+    add r11, rax
+    test r11b, 7
+    jne Lrtti_slow
+    mov r10d, dword ptr [r10 + 8]
+    cmp r10d, dword ptr [rsp + 24]
+    jne Lrtti_target
+    rtti_same_type r8, Lrtti_source_found
+    jmp Lrtti_target
+Lrtti_source_found:
+    cmp dword ptr [rsp + 32], -1
+    jne Lrtti_slow
+    mov dword ptr [rsp + 32], edx
+Lrtti_target:
+    rtti_same_type r9, Lrtti_target_found
+    jmp Lrtti_advance
+Lrtti_target_found:
+    cmp dword ptr [rsp + 36], -1
+    jne Lrtti_slow
+    mov dword ptr [rsp + 36], edx
+Lrtti_advance:
+    inc edx
+    cmp edx, dword ptr [rsp + 28]
+    jb Lrtti_next
+    mov r10d, dword ptr [rsp + 36]
+    mov r11d, dword ptr [rsp + 32]
+    mov edx, r10d
+    or edx, r11d
+    js Lrtti_null
+    mov edx, dword ptr [rcx + r10 * 4]
+    add rdx, rax
+    sub r11d, r10d
+    jb Lrtti_cross
+    je Lrtti_result
+    cmp r11d, dword ptr [rdx + 4]
+    ja Lrtti_cross
+    // 向下轉型：以目標類別自己的階層檢查來源是否為公開基底；舊 metadata 沒有這份階層，交回原服務。
+    test dword ptr [rdx + 20], 0x40
+    je Lrtti_slow
+    mov r10d, dword ptr [rdx + 24]
+    add r10, rax
+    cmp r11d, dword ptr [r10 + 8]
+    jae Lrtti_slow
+    mov r10d, dword ptr [r10 + 12]
+    add r10, rax
+    mov r10d, dword ptr [r10 + r11 * 4]
+    test dword ptr [rax + r10 + 20], 13
+    je Lrtti_result
+Lrtti_cross:
+    // 交叉轉型：兩者都必須是完整物件的公開且不含糊的基底。
+    test dword ptr [rdx + 20], 9
+    jne Lrtti_null
+    mov r10d, dword ptr [rsp + 32]
+    mov r10d, dword ptr [rcx + r10 * 4]
+    test dword ptr [rax + r10 + 20], 9
+    jne Lrtti_null
+Lrtti_result:
+    movsxd rax, dword ptr [rdx + 8]
+    mov r10d, dword ptr [rsp + 24]
+    add r10d, dword ptr [rsp + 16]
+    mov rcx, qword ptr [rsp + 8]
+    sub rcx, r10
+    add rax, rcx
+    ret
+Lrtti_null:
+    xor eax, eax
+    cmp dword ptr [rsp + 40], eax
+    jne Lrtti_slow
+    ret
+Lrtti_slow:
+    mov rcx, qword ptr [rsp + 8]
+    mov rdx, qword ptr [rsp + 16]
+slow_end CrtDynamicCast
+
+// vkUpdateDescriptorSets(RCX=裝置, EDX=寫入筆數, R8=寫入陣列, R9D=複製筆數)：把寫入複製到本執行緒的佇列，由宿主在綁定前整批套用
+//（契約見 vulkan_descriptor_ring.hpp）。只收 1～16 筆、每筆一個描述元、沒有 pNext、描述元集與佇列目前項目相同者；其餘（換描述元集、
+// 佇列已滿、複製、陣列）交回原服務，由它從頭處理整個呼叫——已錄下的前段會以相同內容再寫一次，結果相同。
+// R9D 已核對為零，借作陣列位移，尾跳前還原；R10 留著佇列位址，宿主據此辨識佇列。
+entry vkUpdateDescriptorSets
+    mov r10, qword ptr gs:[X64ARM_VULKAN_RING_X64_OFFSET]
+    test r10, r10
+    je 9f
+    test r9d, r9d
+    jne 9f
+    lea eax, [rdx - 1]
+    cmp eax, 15
+    ja 9f
+    xor r9d, r9d
+2:
+    mov rax, qword ptr [r8 + r9 + 16]
+    cmp rax, qword ptr [r10 + X64ARM_VULKAN_RING_CURRENT]
+    jne 8f
+    cmp dword ptr [r8 + r9], 35
+    jne 8f
+    cmp qword ptr [r8 + r9 + 8], 0
+    jne 8f
+    cmp dword ptr [r8 + r9 + 32], 1
+    jne 8f
+    mov r11d, dword ptr [r10 + X64ARM_VULKAN_RING_TAIL]
+    mov eax, r11d
+    sub eax, dword ptr [r10 + X64ARM_VULKAN_RING_HEAD]
+    cmp eax, X64ARM_VULKAN_RING_CAPACITY
+    jae 8f
+    and r11d, X64ARM_VULKAN_RING_CAPACITY - 1
+    lea r11, [r11 + r11 * 2]
+    shl r11, 4
+    add r11, r10
+    mov eax, dword ptr [r8 + r9 + 36]
+    cmp eax, 10
+    ja 8f
+    mov dword ptr [r11 + X64ARM_VULKAN_RING_RECORDS + X64ARM_VULKAN_RECORD_TYPE], eax
+    movups xmm0, xmmword ptr [r8 + r9 + 16]
+    movups xmmword ptr [r11 + X64ARM_VULKAN_RING_RECORDS], xmm0
+    // 類型決定唯一有效的資訊指標：0～3、10 為影像，4～5 為 texel 檢視，6～9 為緩衝。其餘指標可以是無效位址。
+    cmp eax, 6
+    jb 3f
+    cmp eax, 10
+    je 4f
+    mov rax, qword ptr [r8 + r9 + 48]
+    jmp 5f
+3:
+    cmp eax, 4
+    jb 4f
+    mov rax, qword ptr [r8 + r9 + 56]
+    test rax, rax
+    je 8f
+    mov rax, qword ptr [rax]
+    mov qword ptr [r11 + X64ARM_VULKAN_RING_RECORDS + X64ARM_VULKAN_RECORD_INFO], rax
+    jmp 6f
+4:
+    mov rax, qword ptr [r8 + r9 + 40]
+5:
+    test rax, rax
+    je 8f
+    movups xmm0, xmmword ptr [rax]
+    movups xmmword ptr [r11 + X64ARM_VULKAN_RING_RECORDS + X64ARM_VULKAN_RECORD_INFO], xmm0
+    mov rax, qword ptr [rax + 16]
+    mov qword ptr [r11 + X64ARM_VULKAN_RING_RECORDS + X64ARM_VULKAN_RECORD_INFO + 16], rax
+6:
+    inc dword ptr [r10 + X64ARM_VULKAN_RING_TAIL]
+    add r9d, 64
+    mov eax, r9d
+    shr eax, 6
+    cmp eax, edx
+    jb 2b
+    ret
+8:
+    xor r9d, r9d
+9:
+slow_end vkUpdateDescriptorSets
 
 .globl _guest_thread_end
 _guest_thread_end:

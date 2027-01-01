@@ -16,6 +16,7 @@
 #include "x64arm/windows_cpu_time.hpp"
 #include "x64arm/windows_power.hpp"
 #include "x64arm/windows_default_environment.hpp"
+#include "processor_environment.hpp"
 #include "x64arm/registry_store.hpp"
 #include "appcontainer_identity.hpp"
 #include "registry_text_view.hpp"
@@ -212,11 +213,18 @@ void WindowsServices::import_guest_environment(GuestMemory& memory,const GuestSt
     (void)memory;(void)state;(void)descriptor;throw HostCallFault("此平台未支援子程序環境");
 #endif
 }
+void WindowsServices::refresh_processor_environment(GuestMemory& memory,const GuestState& state){
+    auto environment=runtime_.environment;
+    detail::add_processor_environment(environment,x86_,visible_processors(runtime_.processor_count,x86_).count());
+    if(environment!=runtime_.environment)configure_initial_environment(memory,state,encode_guest_environment(environment));
+}
 void WindowsServices::configure_initial_environment(GuestMemory& memory,const GuestState& state,std::span<const std::uint8_t> bytes){
     // 啟動端指定的環境變數（guest_environment_request.hpp）：父程序交付的環境優先，只補上其中沒有的變數。
     std::vector<std::uint8_t> merged;
-    if(auto environment=decode_guest_environment(bytes,true);environment && detail::add_requested_guest_environment(*environment,false)){
-        merged=encode_guest_environment(*environment);bytes=merged;
+    if(auto environment=decode_guest_environment(bytes,true)){
+        const bool requested=detail::add_requested_guest_environment(*environment,false);
+        const bool processors=detail::adjust_inherited_processor_environment(*environment,x86_,visible_processors(runtime_.processor_count,x86_).count());
+        if(requested || processors){merged=encode_guest_environment(*environment);bytes=merged;}
     }
     if(replace_process_environment(memory,state,bytes))throw HostCallFault("子程序環境區塊初始化失敗");
     runtime_.crt_environment=runtime_.environment;rebuild_crt_environment(memory,state);
@@ -526,6 +534,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_environment(GuestState& sta
         try{
             GuestEnvironment values=creating && static_cast<std::uint32_t>(arg(2))?runtime_.environment:GuestEnvironment{};
             for(const auto& [key,value]:guest_default_environment(user))values[key]=value;
+            detail::add_processor_environment(values,x86_,visible_processors(runtime_.processor_count,x86_).count());
             const auto expand=[&](std::u16string_view source,const GuestEnvironment& environment){std::u16string output;for(std::size_t at=0;at<source.size();){if(source[at]!=u'%'){output.push_back(source[at++]);continue;}const auto end=source.find(u'%',at+1);if(end==source.npos){output.append(source.substr(at));break;}const auto found=environment.find(environment_key(std::u16string(source.substr(at+1,end-at-1))));output.append(found==environment.end()?source.substr(at,end-at+1):std::u16string_view(found->second.second));at=end+1;if(output.size()>32767)throw std::length_error("環境變數過長");}return output;};
             RegistryTransaction transaction(runtime_.registry,registry_file_,&registry_store_cache_,true);if(transaction.error)return finish(false,transaction.error);
             if(user){

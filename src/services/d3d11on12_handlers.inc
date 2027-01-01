@@ -24,8 +24,8 @@
             try{
                 device->feature_level=level;
                 device->creation_flags=u32(1);
-                device->on12_refs.reserve(queues.size()+1);
-                const auto retain12=[&](std::uint64_t address){on12_reference(address,true);device->on12_refs.push_back(address);};
+                device->swap_fields->on12_refs.reserve(queues.size()+1);
+                const auto retain12=[&](std::uint64_t address){on12_reference(address,true);device->swap_fields->on12_refs.push_back(address);};
                 retain12(arg(0));
                 for(auto q:queues)retain12(q);
                 if(arg(8))write_pointer(arg(8),create_immediate(*device)->root);
@@ -37,7 +37,7 @@
             auto device=typed(arg(0),Kind::On12Device);
             require(arg(6) && arg(5) && arg(2));
             output(6);write_pointer(arg(6),0);
-            auto gpu=on12_resource(d3d12_.get(),device->on12_refs.front(),arg(1));
+            auto gpu=on12_resource(d3d12_.get(),device->swap_fields->on12_refs.front(),arg(1));
             require(bool(gpu));
             const auto& d=gpu->desc;
             const bool buffer=d.dimension==1;
@@ -63,11 +63,11 @@
                     std::memcpy(wrapper->desc.data(),desc.data(),wrapper->desc.size());
                     if(d.dimension==3)std::copy(desc.begin(),desc.end(),wrapper->texture_desc.begin());
                     wrapper->resource=std::move(gpu);
-                    wrapper->wrapped_in=u32(3);wrapper->wrapped_out=u32(4);
-                    wrapper->wrapped_acquired=true;
-                    wrapper->on12_refs.reserve(1);
+                    wrapper->swap_fields->wrapped_in=u32(3);wrapper->swap_fields->wrapped_out=u32(4);
+                    wrapper->swap_fields->wrapped_acquired=true;
+                    wrapper->swap_fields->on12_refs.reserve(1);
                     on12_reference(arg(1),true);
-                    wrapper->on12_refs.push_back(arg(1));
+                    wrapper->swap_fields->on12_refs.push_back(arg(1));
                     write_pointer(arg(6),wrapper->root);
                 }catch(...){release(wrapper->root);throw;}
             }
@@ -78,20 +78,20 @@
             if(!arg(1)){
                 require(!u32(2));
                 for(const auto& [pointer,entry]:bridge.objects)
-                    if(entry.identity->device==device->root && !entry.identity->on12_refs.empty() && pointer==entry.identity->root)
+                    if(entry.identity->device==device->root && !entry.identity->swap_fields->on12_refs.empty() && pointer==entry.identity->root)
                         resources.push_back(entry.identity);
             }else for(std::uint64_t i=0;i<u32(2);++i){
                 auto resource=object(memory.load(GuestAddress{arg(1)+pointer_size*i},pointer_bits)).identity;
-                require(resource->device==device->root && !resource->on12_refs.empty());
+                require(resource->device==device->root && !resource->swap_fields->on12_refs.empty());
                 resources.push_back(std::move(resource));
             }
             // Metal 追蹤共用資源的轉換；UAV 路徑沿用 D3D12 重播的屏障。
             bool transition=false,uav=false;
-            for(const auto& resource:resources)if(resource->wrapped_acquired!=acquire){
-                transition=true;uav|=bool((resource->wrapped_in|resource->wrapped_out)&8);
+            for(const auto& resource:resources)if(resource->swap_fields->wrapped_acquired!=acquire){
+                transition=true;uav|=bool((resource->swap_fields->wrapped_in|resource->swap_fields->wrapped_out)&8);
             }
             if(transition){
                 if(uav)device->native->graphics_uav_barrier();
                 device->native->graphics_flush(true);
-                for(auto& resource:resources)resource->wrapped_acquired=acquire;
+                for(auto& resource:resources)resource->swap_fields->wrapped_acquired=acquire;
             }

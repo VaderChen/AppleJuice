@@ -118,6 +118,8 @@ struct D3D11CommandStream {
     // 只在安全點生效（擁有者自己在 C++ 入口，或擁有者已被完整服務清除後的重新認領）。
     std::atomic<bool> shared{},share_request{};
     std::atomic<std::uint64_t> foreign_calls{},foreign_head{},shared_contended{};std::uint64_t shared_entries{};
+    // 生產端的鎖保護：連續由同一執行緒排入的次數，達到 shared_solo_limit 就改回固定擁有者；每改回一次門檻加倍，不在兩種模式間反覆切換。
+    std::uint64_t shared_last{},shared_solo{},shared_solo_limit{},shared_solo_most{},shared_switches{};std::atomic<std::uint64_t> shared_leaves{};
     // 擁有者。
     alignas(128) std::atomic<std::uint64_t> head{}; // 發布的序號。
     std::uint64_t cached_tail{},arena_head{},page_generation{},present_sequence{};
@@ -294,7 +296,9 @@ D3D11StreamClass d3d11_stream_class(std::string_view symbol) noexcept {
     // 只讀建立時就固定的描述或物件自己的欄位，與佇列裡的命令無關；裝置建立只新增物件。協調者路徑另依 d3d11_stream_needs_drain 判斷。
     constexpr std::string_view no_drain[]{"BufferGetDesc","Texture1DGetDesc","Texture3DGetDesc","GraphicsGetDesc","TextureGetDesc","GetResource","SetPrivateData","GetFullscreenState",
         "QueryVideoMemoryInfo","SetVideoMemoryReservation","AddRef","QueryInterface","GetDevice","GetParent","GetDesc","GetImmediateContext","CreateBuffer",
-        "ResourceGetType"}; // ResourceGetType：資源維度建立後不變（Control 每幀數次由錄製執行緒查詢）。
+        "ResourceGetType", // 資源維度建立後不變（Control 每幀數次由錄製執行緒查詢）。
+        // 交換鏈描述只由完整服務改變（重設大小、切換全螢幕，都先排空），排入的呈現不改它；有的程式每幀查詢，原本每次都等佇列清空。
+        "SwapGetDesc","SwapGetDesc1","GetFullscreenDesc","GetHwnd"};
     if(display_identity::adapter_description_size(symbol,false) && display_identity::parallel_graphics_descriptions())return D3D11StreamClass::NoDrain;
     if(std::find(std::begin(no_drain),std::end(no_drain),symbol)!=std::end(no_drain))return D3D11StreamClass::NoDrain;
     // 其餘裝置建立方法（貼圖、檢視、著色器、輸入佈局、狀態、查詢）同樣只新增物件，初始資料直接寫進新資源、不經佇列；協調者本地路徑本來就不等
@@ -438,6 +442,28 @@ bool d3d11_stream_read(D3D11CommandStream& stream,GuestMemory& memory,std::uint6
 bool d3d11_stream_relaxed_publish() noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_D3D11_STREAM_RELAXED_PUBLISH");return value && std::string_view(value)=="1";}();
     return enabled;
+}
+// 貼圖 UpdateSubresource 要複製的位元組數（與 d3d11_graphics_handlers.inc 的檢查相同）；空區域、不合法或超過共用區單筆上限時回 0，交同步路徑處理。
+// 有的程式每幀更新數張小貼圖，原本每次都要等整條佇列清空，繪製執行緒與重播執行緒因此輪流執行。
+static std::size_t d3d11_stream_texture_update_bytes(const GraphicsResourceDesc& d,GuestMemory& memory,const WindowsCall& arg){
+    const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
+    const auto index=u32(2);if(!d.levels || index>=std::uint64_t{d.levels}*d.layers)return 0;
+    const auto level=index%d.levels;
+    const auto width=std::max(1U,d.width>>level),height=std::max(1U,d.height>>level),depth=std::max(1U,d.depth>>level);
+    std::array<std::uint32_t,6> box{0,0,0,width,height,depth};
+    if(arg(3))memory.read(GuestAddress{arg(3)},std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(box.data()),sizeof box));
+    if(graphics_format_bc_family(d.format)){
+        if(box[3]>width && box[3]<=((width+3U)&~3U))box[3]=width;
+        if(box[4]>height && box[4]<=((height+3U)&~3U))box[4]=height;
+    }
+    if(box[0]>=box[3] || box[1]>=box[4] || box[2]>=box[5] || box[3]>width || box[4]>height || box[5]>depth)return 0;
+    try{
+        const auto pitch=graphics_format_pitch(d.format,box[3]-box[0],box[4]-box[1]);const auto slices=box[5]-box[2];
+        const auto row=u32(5)?u32(5):pitch[1]==1?pitch[0]:0U,image=u32(6);
+        if(!pitch[1] || row<pitch[0] || (slices>1 && image<std::uint64_t{row}*pitch[1]))return 0;
+        const auto size=std::uint64_t{image}*(slices-1)+std::uint64_t{row}*(pitch[1]-1)+pitch[0];
+        return size<=D3D11CommandStream::arena_item_limit?static_cast<std::size_t>(size):0;
+    }catch(const std::invalid_argument&){return 0;}
 }
 enum class D3D11StreamQueued:std::uint8_t {Done,Miss,Reject};
 // 把合成框架寫進槽內。沒有發布就沒有任何作用：Miss 由呼叫端持鎖重來，Reject（放不下、數量超限）走同步路徑重新讀取，故障落在原呼叫點。
@@ -682,10 +708,10 @@ void d3d11_deferred_streams_drain() noexcept {
 // 延遲內容的命令附加（圖形鎖內）。有次要命令環而且不在它的錄製執行緒上（擁有者的 Unmap、清空後的同步方法）時，環裡若還有命令沒錄完，
 // 先放側邊佇列並標上當時的 head，由錄製執行緒依序併入；已清空且側邊佇列是空的就直接附加。
 void d3d11_record_command(Identity& context,RecordedGraphicsCommand command){
-    if(auto* const record=context.record_stream;record && d3d11_stream_current!=record){
+    if(auto* const record=context.context_fields->record_stream;record && d3d11_stream_current!=record){
         const auto head=record->head.load(std::memory_order_acquire);
-        if(!context.side_commands.empty() || record->tail.load(std::memory_order_acquire)!=head){
-            context.side_commands.emplace_back(head,std::move(command));record->side_pending.store(1,std::memory_order_release);
+        if(!context.context_fields->side_commands.empty() || record->tail.load(std::memory_order_acquire)!=head){
+            context.context_fields->side_commands.emplace_back(head,std::move(command));record->side_pending.store(1,std::memory_order_release);
             return;
         }
     }
@@ -987,12 +1013,14 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
         void release() noexcept {if(stream){stream->owner.store(0,std::memory_order_release);stream=nullptr;}}
         ~ProducerHold(){release();}
     } producer;
+    //  - 離開模式：背景執行緒只在載入期間用過立即內容時，之後長時間只剩一條執行緒在排入，逐次取放鎖也用不到常駐入口。持鎖的執行緒數到
+    //    自己連續排入達門檻、且沒有前端對應中的資源，就把鎖留著當固定擁有者。等鎖的執行緒看到模式已改變就改走非擁有者的流程。
     bool shared_call=false;
     const auto acquire=[&]{
         std::uint64_t expected=0;
         for(unsigned spins=0;!stream.owner.compare_exchange_weak(expected,state.gs_base,std::memory_order_acquire,std::memory_order_relaxed);++spins){
             expected=0;
-            if(stream.failed.load(std::memory_order_relaxed))return false;
+            if(stream.failed.load(std::memory_order_relaxed) || !stream.shared.load(std::memory_order_acquire))return false;
             if(spins<2048){d3d11_stream_pause_cpu();continue;}
             if(spins==2048)stream.shared_contended.fetch_add(1,std::memory_order_relaxed);
             host_backoff(spins-2048);
@@ -1018,9 +1046,30 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
     if(stream.shared.load(std::memory_order_relaxed)){
         const auto context=stream.context.load(std::memory_order_relaxed);
         if(context && (state.reg(Gpr::Rcx)==context || kind==D3D11StreamClass::Release || kind==D3D11StreamClass::Present)){
-            if(!acquire())return D3D11StreamStep::Refuse;
-            if(stream.context.load(std::memory_order_relaxed)!=context)producer.release();
-            else{shared_call=true;++stream.shared_entries;}
+            if(!acquire()){if(stream.failed.load(std::memory_order_relaxed))return D3D11StreamStep::Refuse;}
+            else if(stream.context.load(std::memory_order_relaxed)!=context)producer.release();
+            else{
+                shared_call=true;++stream.shared_entries;
+                static const bool trace_switch=std::getenv("X64ARM_TRACE_D3D11_SHARED")!=nullptr;
+                if(trace_switch && stream.shared_last!=state.gs_base && kind!=D3D11StreamClass::Present && stream.shared_switches>2000 && stream.shared_switches<2400)
+                    std::fprintf(stderr,"[d3d11_shared_switch] teb=%llx after=%llu method=%.*s\n",static_cast<unsigned long long>(state.gs_base),static_cast<unsigned long long>(stream.shared_solo),static_cast<int>(descriptor->symbol.size()),descriptor->symbol.data());
+                static const std::uint64_t solo_calls=[]()->std::uint64_t{const auto* value=std::getenv("X64ARM_D3D11_STREAM_SHARED_SOLO");return value && *value?std::strtoull(value,nullptr,10):262144;}();
+                if(!stream.shared_solo_limit)stream.shared_solo_limit=solo_calls;
+                // 呈現不算換人：固定擁有者模式下別的執行緒呈現走信箱，不必共用。
+                if(stream.shared_last!=state.gs_base && kind==D3D11StreamClass::Present){
+                }else if(stream.shared_last!=state.gs_base){
+                    stream.shared_last=state.gs_base;stream.shared_solo_most=std::max(stream.shared_solo_most,stream.shared_solo);stream.shared_solo=0;++stream.shared_switches;
+                }else if(solo_calls && ++stream.shared_solo>=stream.shared_solo_limit){
+                    bool mapped=false;stream.front_maps.for_each([&](const D3D11FrontMapTable::Entry& map){mapped|=map.mapped!=0;});
+                    stream.shared_solo=0;
+                    if(!mapped){
+                        stream.shared_solo_limit=std::min(stream.shared_solo_limit*2,solo_calls*64);stream.shared_leaves.fetch_add(1,std::memory_order_relaxed);
+                        stream.front_owner=state.gs_base;stream.front_context=context;
+                        stream.foreign_calls.store(0,std::memory_order_relaxed);stream.share_request.store(false,std::memory_order_relaxed);
+                        stream.shared.store(false,std::memory_order_release);producer.stream=nullptr;shared_call=false;
+                    }
+                }
+            }
         }
     }
     const bool owner=state.reg(Gpr::Rcx) && state.reg(Gpr::Rcx)==stream.context.load(std::memory_order_relaxed) && state.gs_base==stream.owner.load(std::memory_order_relaxed);
@@ -1099,7 +1148,10 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
         }
         if(enabled && stream.context.load(std::memory_order_relaxed) && state.gs_base==stream.owner.load(std::memory_order_relaxed) &&
            !(static_cast<std::uint32_t>(state.reg(Gpr::R8))&~0x200U) && !graphics_close_frame_limit()){
-            if(shared_call){const auto target=stream.present_sequence;producer.release();d3d11_stream_wait(stream,target);if(!acquire())return D3D11StreamStep::Refuse;}
+            if(shared_call){
+                const auto target=stream.present_sequence;producer.release();d3d11_stream_wait(stream,target);
+                if(!acquire()){if(stream.failed.load(std::memory_order_relaxed))return D3D11StreamStep::Refuse;d3d11_stream_drain();return D3D11StreamStep::Coordinator;}
+            }
             else d3d11_stream_wait(stream,stream.present_sequence);
             const auto head=stream.head.load(std::memory_order_relaxed);
             if(head-stream.cached_tail>=stream.slots){stream.cached_tail=stream.tail.load(std::memory_order_acquire);if(head-stream.cached_tail>=stream.slots)d3d11_stream_wait(stream,head-stream.slots+64);}
@@ -1154,7 +1206,7 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
         if(const auto found=stream.pending.find(state.reg(Gpr::Rdx));found!=stream.pending.end() && stream.tail.load(std::memory_order_acquire)<found->second &&
            (shared_call || !d3d11_map_do_not_wait(state,memory,true))){
             const auto target=found->second;producer.release();d3d11_stream_wait(stream,target);
-            if(shared_call && !acquire())return D3D11StreamStep::Refuse;
+            if(shared_call && !acquire())return stream.failed.load(std::memory_order_relaxed)?D3D11StreamStep::Refuse:sync();
         }
         if(!static_cast<std::uint32_t>(state.reg(Gpr::R8)) && static_cast<std::uint32_t>(state.reg(Gpr::R9))==4){
             if(const auto epoch=stream.front_epoch.load(std::memory_order_acquire);epoch!=stream.front_epoch_seen){
@@ -1306,7 +1358,11 @@ WindowsServices::D3D11StreamStep WindowsServices::d3d11_stream_entry(GuestState&
                 std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
                 std::uint32_t width=0;
                 eligible=d3d11_stream_object_eligible(state,memory,*descriptor,kind==D3D11StreamClass::Update,width);
-                if(eligible && kind==D3D11StreamClass::Update){
+                if(eligible && kind==D3D11StreamClass::Update && !width){
+                    const auto texture=d3d11_->objects.find_fast(state.reg(Gpr::Rdx));
+                    update_bytes=d3d11_stream_texture_update_bytes(texture->second.identity->resource->desc,memory,WindowsCall(state,memory,*descriptor));
+                    eligible=update_bytes!=0;
+                }else if(eligible && kind==D3D11StreamClass::Update){
                     const auto sized=update_size(width,update_bytes,true);
                     eligible=sized && *sized;
                     if(eligible && !static_cast<std::uint32_t>(state.reg(Gpr::R8)))stream.update_widths[state.reg(Gpr::Rdx)]=width;
@@ -1332,7 +1388,7 @@ bool WindowsServices::d3d11_stream_present_eligible(const GuestState& state) con
     if(found==d3d11_->objects.end() || found->second.kind!=Kind::SwapChain || !found->second.identity)return false;
     const auto& swap=*found->second.identity;
     // 可等待交換鏈的號誌和完成通知由協調者維護，不能在繪圖串流內改動客體 handle。
-    if(swap.presentation && (swap.presentation->waitable || swap.presentation->cropped))return false;
+    if(swap.swap_fields->presentation && (swap.swap_fields->presentation->waitable || swap.swap_fields->presentation->cropped))return false;
     if(swap.api10 || !swap.native || !gui_.windows.contains(swap.window) || !swap.bindings.contains("Backbuffers"))return false;
     const auto device=d3d11_->objects.find_fast(swap.device);
     return device!=d3d11_->objects.end() && device->second.identity && device->second.identity->native;
@@ -1488,9 +1544,9 @@ bool WindowsServices::d3d11_stream_object_eligible(GuestState& state,GuestMemory
     const auto found=d3d11_->objects.find_fast(arg(1));
     if(found==d3d11_->objects.end() || !found->second.identity || !found->second.identity->resource)return false;
     const auto& id=*found->second.identity;const auto& desc=id.resource->desc;
-    if(desc.dimension!=1 || id.subresource_maps.contains(static_cast<std::uint32_t>(arg(2))))return false;
-    width=desc.width;
-    return true;
+    if(id.subresource_maps.contains(static_cast<std::uint32_t>(arg(2))))return false;
+    width=desc.dimension==1?desc.width:0; // 0：貼圖，資料大小另由 d3d11_stream_texture_update_bytes 計算。
+    return desc.dimension==1 || (desc.samples==1 && !(desc.bind&0x40U));
 }
 // 在 worker 同步路徑成功之後、持映射共用鎖與圖形鎖時呼叫。完整服務會清除擁有者，下一個呼叫者重新認領。
 void WindowsServices::d3d11_stream_claim(GuestMemory& memory,std::uint64_t context,std::uint64_t teb){
@@ -1514,6 +1570,31 @@ void WindowsServices::d3d11_stream_claim(GuestMemory& memory,std::uint64_t conte
     if(!stream.shared.load(std::memory_order_relaxed))stream.owner.store(teb,std::memory_order_relaxed);
     stream.context.store(context,std::memory_order_release);
 }
+// 重播端可以不經完整分派的方法，依服務描述元索引。X64ARM_D3D11_STREAM_DIRECT=0 全部走完整分派；
+// X64ARM_D3D11_STREAM_DIRECT_UPDATE=0、X64ARM_D3D11_STREAM_DIRECT_STATE=0 只關閉緩衝更新、狀態設定與繪製。
+struct D3D11StreamDirect {
+    enum Kind:std::uint8_t {None,Update,Setter,Draw} kind{};
+    D3D11SetterMethod setter;D3D11DrawMethod draw{D3D11DrawMethod::None};
+};
+static std::span<const D3D11StreamDirect> d3d11_stream_direct_methods(){
+    static const auto table=[] {
+        const auto off=[](const char* name){const auto* value=std::getenv(name);return value && std::string_view(value)=="0";};
+        std::vector<D3D11StreamDirect> value;
+        if(off("X64ARM_D3D11_STREAM_DIRECT") || off("X64ARM_D3D11_FRONT_PATH"))return value;
+        const bool updates=!off("X64ARM_D3D11_STREAM_DIRECT_UPDATE"),states=!off("X64ARM_D3D11_STREAM_DIRECT_STATE");
+        const bool setters=states && !off("X64ARM_D3D11_SETTER_FRONT_PATH"),draws=states && !off("X64ARM_D3D11_DRAW_FRONT_PATH");
+        const auto descriptors=runtime_service_descriptors();value.resize(descriptors.size());
+        for(std::size_t i=0;i<descriptors.size();++i){
+            if(descriptors[i].family!="internal-d3d11")continue;
+            const auto setter=d3d11_setter_method(descriptors[i].symbol);const auto draw=d3d11_draw_method(descriptors[i].symbol);
+            if(updates && descriptors[i].symbol=="UpdateSubresource")value[i].kind=D3D11StreamDirect::Update;
+            else if(setters && setter.kind!=D3D11Setter::None)value[i]={D3D11StreamDirect::Setter,setter,D3D11DrawMethod::None};
+            else if(draws && draw!=D3D11DrawMethod::None)value[i]={D3D11StreamDirect::Draw,{},draw};
+        }
+        return value;
+    }();
+    return table;
+}
 namespace detail {const char* vcpu_sample_path() noexcept;void vcpu_sample_register_named(unsigned) noexcept;}
 void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& stream){
     pthread_setname_np(stream.secondary?"x64arm.d3d11.record":"x64arm.d3d11.stream");pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
@@ -1524,6 +1605,9 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
     auto& synthetic=*synthetic_storage;
     std::uint64_t tail=0,head=0;
     std::uint64_t ticks_per_20us=0;
+    const auto direct_methods=d3d11_stream_direct_methods();
+    const auto* const descriptors=runtime_service_descriptors().data();
+    auto& front_exception=d3d11_front_exception;
 #if defined(__aarch64__)
     {std::uint64_t frequency=0;asm volatile("mrs %0, cntfrq_el0":"=r"(frequency));ticks_per_20us=frequency/50000U;}
 #endif
@@ -1591,7 +1675,7 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
                     if(context==d3d11_->objects.end() || resource==d3d11_->objects.end() || !resource->second.identity->resource)throw HostCallFault("D3D11 命令串流的 Unmap 物件已不存在");
                     const auto& target=resource->second.identity->resource;
                     ++d3d11_->unmap_calls[4];d3d11_->unmap_bytes[4]+=entry.snapshot_size;
-                    context->second.identity->native->graphics_write_discard(GraphicsView{target,target->desc.format,0,1,0,1},std::span<const std::uint8_t>(stream.snapshot.get()+entry.snapshot_at,entry.snapshot_size),0,0);
+                    context->second.identity->native->graphics_write_bytes(target,std::span<const std::uint8_t>(stream.snapshot.get()+entry.snapshot_at,entry.snapshot_size),true);
                 }catch(...){
                     stream.failure=std::current_exception();
                     stream.failed.store(true,std::memory_order_release);
@@ -1619,10 +1703,10 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
                         const auto owner_context=d3d11_->objects.find_fast(entry.rcx);
                         if(owner_context!=d3d11_->objects.end() && owner_context->second.identity){
                             auto& identity=*owner_context->second.identity;
-                            while(!identity.side_commands.empty() && identity.side_commands.front().first<=tail){
-                                identity.commands.push_back(std::move(identity.side_commands.front().second));identity.side_commands.pop_front();
+                            while(!identity.context_fields->side_commands.empty() && identity.context_fields->side_commands.front().first<=tail){
+                                identity.commands.push_back(std::move(identity.context_fields->side_commands.front().second));identity.context_fields->side_commands.pop_front();
                             }
-                            if(identity.side_commands.empty())stream.side_pending.store(0,std::memory_order_relaxed);
+                            if(identity.context_fields->side_commands.empty())stream.side_pending.store(0,std::memory_order_relaxed);
                         }else stream.side_pending.store(0,std::memory_order_relaxed);
                     }
                     const bool may_release_mapping=entry.service->symbol.front()=='D';
@@ -1645,6 +1729,45 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
                 }
                 if(count_replay){const auto elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-started;std::lock_guard lock(*worker_service_counts_mutex_);auto& count=worker_service_counts_[entry.rip];++count.calls;count.ns+=elapsed;}
         };
+        // 狀態設定、繪製與緩衝更新：參數與陣列都已在命令槽或共用區，直接交給前置路徑，不必建立合成框架、經完整分派再查客體記憶體。
+        // 這幾類合計每幀可達數萬次。呼叫端持兩把外層鎖；回傳 false（資格不符、前置路徑拋出例外、快照還不能重用）時照一般流程重來。
+        const auto execute_direct=[&](const D3D11CommandStream::Entry& entry,const D3D11StreamDirect& method)->bool{
+            if(stream.failed.load(std::memory_order_relaxed) || stream.side_pending.load(std::memory_order_relaxed) || front_exception ||
+               (service_counts_enabled_ && !worker_service_sample_bits_) || !runtime_.network.external_io || dxgi_guest_layers())return false;
+            const auto bytes=[&](std::uint64_t at,std::size_t size)->std::span<const std::uint8_t>{
+                if(at-stream.guest_base<D3D11CommandStream::mapped_bytes && size<=D3D11CommandStream::mapped_bytes-(at-stream.guest_base))return {stream.host_base+(at-stream.guest_base),size};
+                if(at-stream.arena_base<D3D11CommandStream::arena_bytes && size<=D3D11CommandStream::arena_bytes-(at-stream.arena_base))return {stream.arena_host+(at-stream.arena_base),size};
+                return {};
+            };
+            const auto load=[&](std::uint64_t at,std::uint8_t bits)->std::uint64_t{
+                const auto source=bytes(at,bits/8);if(source.empty())return memory.load(GuestAddress{at},bits);
+                std::uint64_t value=0;std::memcpy(&value,source.data(),source.size());return value;
+            };
+            const auto argument=[&](unsigned index)->std::uint64_t{
+                switch(index){case 0:return entry.rcx;case 1:return entry.rdx;case 2:return entry.r8;case 3:return entry.r9;default:break;}
+                return x86_?load(entry.rsp+4+index*4U,32):load(entry.rsp+40+(index-4U)*8U,64);
+            };
+            auto& bridge=*d3d11_;
+            switch(method.kind){
+            case D3D11StreamDirect::Update:return d3d11_update_front_path(bridge,bytes,std::array{entry.rcx,entry.rdx,entry.r8,entry.r9,argument(4)});
+            case D3D11StreamDirect::Setter:
+                if(!d3d11_setter_front_path(bridge,memory,argument,load,method.setter,x86_))return false;
+                ++bridge.setter_front_hits;return true;
+            case D3D11StreamDirect::Draw:{
+                // 下一份快照還在命令執行緒手上時要等；等待不可持鎖，交給 d3d11_stream_prepare_draw。
+                if(entry.rcx!=stream.draw_context_pointer)return false;
+                const auto found=bridge.objects.find_fast(entry.rcx);
+                if(found==bridge.objects.end() || !found->second.identity || !found->second.identity->pipeline || !found->second.identity->native)return false;
+                const auto& pipeline=*found->second.identity->pipeline;if(pipeline.draw_caches.empty())return false;
+                if(const auto& next=pipeline.draw_caches[(pipeline.draw_slot+1)%pipeline.draw_caches.size()];next && !found->second.identity->native->graphics_reached(next->ticket))return false;
+                std::array<std::uint64_t,6> values{};for(unsigned i=0;i<std::min<unsigned>(entry.service->arguments,values.size());++i)values[i]=argument(i);
+                if(!d3d11_draw_front_path(bridge,values,method.draw,entry.service->symbol,[]{}))return false;
+                ++bridge.draw_front_hits;return true;
+            }
+            case D3D11StreamDirect::None:break;
+            }
+            return false;
+        };
         // 信箱裡的呈現：序號 after 之前的命令都做完才執行，之後的命令等它。
         const bool foreign=stream.foreign_ready.load(std::memory_order_acquire)!=0;
         if(foreign && tail>=stream.foreign_after){
@@ -1657,11 +1780,18 @@ void WindowsServices::d3d11_stream_loop(GuestMemory& memory,D3D11CommandStream& 
         const auto batch_end=std::min({head,tail+16,foreign?stream.foreign_after:head});
         while(tail<batch_end){
             const auto& entry=stream.entries[tail&(stream.slots-1)];
+            const auto* direct=batch_locks && !entry.present && entry.snapshot_at==UINT64_MAX && static_cast<std::size_t>(entry.service-descriptors)<direct_methods.size()?&direct_methods[static_cast<std::size_t>(entry.service-descriptors)]:nullptr;
+            if(direct && direct->kind!=D3D11StreamDirect::None){
+                if(!outer_mapping.owns_lock()){outer_mapping.lock();lock_graphics(outer_graphics);}
+                if(!execute_direct(entry,*direct))direct=nullptr;
+            }else direct=nullptr;
             // 快照 Unmap 只需要圖形鎖，放在外層兩把鎖之下也符合鎖序；繪製（D 開頭）與呈現先放開外層，照原本逐筆流程執行。
             const bool plain=batch_locks && !entry.present && (entry.snapshot_at!=UINT64_MAX || entry.service->symbol.front()!='D');
-            if(!plain)release_outer();
-            else if(!outer_mapping.owns_lock()){outer_mapping.lock();lock_graphics(outer_graphics);}
-            execute(entry);
+            if(!direct){
+                if(!plain)release_outer();
+                else if(!outer_mapping.owns_lock()){outer_mapping.lock();lock_graphics(outer_graphics);}
+                execute(entry);
+            }
             ++tail;
             stream.arena_tail.store(entry.arena_end,std::memory_order_release);
             stream.snapshot_tail.store(entry.snapshot_end,std::memory_order_release);
@@ -1745,8 +1875,9 @@ void WindowsServices::d3d11_stream_trace() const noexcept {
     std::sort(rows.rbegin(),rows.rend());
     for(std::size_t i=0;i<std::min<std::size_t>(rows.size(),12);++i)std::fprintf(stderr," %.*s=%u",static_cast<int>(descriptors[rows[i].second].symbol.size()),descriptors[rows[i].second].symbol.data(),rows[i].first);
     std::fprintf(stderr,"\n");
-    std::fprintf(stderr,"[d3d11_stream] shared=%d request=%d shared_entries=%llu contended=%llu\n",stream.shared.load()?1:0,stream.share_request.load()?1:0,
-        static_cast<unsigned long long>(stream.shared_entries),static_cast<unsigned long long>(stream.shared_contended.load()));
+    std::fprintf(stderr,"[d3d11_stream] shared=%d request=%d shared_entries=%llu contended=%llu leaves=%llu switches=%llu longest=%llu\n",stream.shared.load()?1:0,stream.share_request.load()?1:0,
+        static_cast<unsigned long long>(stream.shared_entries),static_cast<unsigned long long>(stream.shared_contended.load()),
+        static_cast<unsigned long long>(stream.shared_leaves.load()),static_cast<unsigned long long>(stream.shared_switches),static_cast<unsigned long long>(std::max(stream.shared_solo_most,stream.shared_solo)));
     d3d11_deferred_streams().for_each([&](const D3D11CommandStream& record){
         std::fprintf(stderr,"[d3d11_stream] record context=0x%llx owner=0x%llx head=%llu tail=%llu failed=%d enqueued=%llu locked=%llu rejected=%llu drains=%llu drain_ns=%llu full_waits=%llu full_ns=%llu pauses=%llu idle_ns=%llu constant_skips=%llu",
             static_cast<unsigned long long>(record.context.load()),static_cast<unsigned long long>(record.owner.load()),static_cast<unsigned long long>(record.head.load()),

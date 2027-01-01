@@ -1353,7 +1353,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_gui(GuestState& state, Gues
                         }
                         else if(next==3){
                             if(window.mdi_child && gui_.windows.contains(window.parent)){const auto& parent=gui_.windows.at(window.parent);const auto inset=gui_frame_insets(window);window.x=-static_cast<std::int32_t>(inset.left);window.y=-static_cast<std::int32_t>(inset.top);window.width=parent.width;window.height=parent.height;}
-                            else {const auto area=gui_work_area();const auto size=gui_client_size(static_cast<std::uint32_t>(area[2]-area[0]),static_cast<std::uint32_t>(area[3]-area[1]),gui_frame_insets(window));window.x=area[0];window.y=area[1];window.width=size[0];window.height=size[1];}
+                            else gui_fit_maximized(window);
                         }
                         else if(window.normal_rect){const auto& r=*window.normal_rect;window.x=r[0];window.y=r[1];window.width=static_cast<std::uint32_t>(r[2]);window.height=static_cast<std::uint32_t>(r[3]);}
                     }

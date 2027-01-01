@@ -4,6 +4,7 @@
  * 映射後整個模組唯讀。沒有宿主指標、隱藏排序狀態或依測項選路。
  */
 #include "guest_crt_state.h"
+#include "crt_time_limits.h"
 #include "crt_float_bits.h"
 #include "text_unicode.h"
 typedef __SIZE_TYPE__ Size;
@@ -16,6 +17,7 @@ typedef int (*Compare)(const void *, const void *);
 #define INLINE static __attribute__((always_inline)) inline
 #include "guest_crt_format.h"
 #include "guest_crt_secure_strings.h"
+#include "guest_crt_float_control.h"
 
 EXPORT int guest_IsTextUnicode(const void *text,int length,int *tests){
     unsigned flags=tests?(unsigned)*tests:0xffffU;
@@ -45,6 +47,32 @@ EXPORT double guest_omp_get_wtime(void){
     call_kernel32_QueryPerformanceCounter(&count);
     const long long frequency=*(const volatile long long *)0x7ffe0300;
     return (double)count/(double)frequency;
+}
+
+/* time 家族：與 GetSystemTimeAsFileTime 同一時鐘（工作執行緒即可完成，不往返協調者）。超出範圍的時刻交回宿主設定 errno。 */
+EXPORT void (*volatile call_kernel32_GetSystemTimeAsFileTime)(unsigned long long *);
+EXPORT long long (*volatile host_time)(long long *);
+EXPORT long long (*volatile host__time64)(long long *);
+EXPORT int (*volatile host__time32)(int *);
+INLINE unsigned long long unix_seconds(void) {
+    unsigned long long ticks;
+    call_kernel32_GetSystemTimeAsFileTime(&ticks);
+    return ticks < 116444736000000000ULL ? ~0ULL : (ticks - 116444736000000000ULL) / 10000000U;
+}
+#define TIME_ENTRY(name) \
+    EXPORT long long guest_##name(long long *destination) { \
+        const unsigned long long seconds = unix_seconds(); \
+        if (seconds > (unsigned long long)X64ARM_CRT_TIME64_MAX) return host_##name(destination); \
+        if (destination) *destination = (long long)seconds; \
+        return (long long)seconds; \
+    }
+TIME_ENTRY(time) TIME_ENTRY(_time64)
+#undef TIME_ENTRY
+EXPORT int guest__time32(int *destination) {
+    const unsigned long long seconds = unix_seconds();
+    if (seconds > 0x7fffffffULL) return host__time32(destination);
+    if (destination) *destination = (int)seconds;
+    return (int)seconds;
 }
 
 /* 初始化、銷毀由宿主管理。熱路徑共用 Win64 臨界區段 ABI 與既有等待／喚醒入口。 */
@@ -221,11 +249,15 @@ static void sort_range(Byte *base, Size count, Size width, Compare compare, unsi
         for (Size next = at; next && compare(base + (next - 1) * width, base + next * width) > 0; --next)
             exchange(base + (next - 1) * width, base + next * width, width);
 }
+/* 元素數與總長度沒有上限，只排除位址算術會溢位的參數；範圍不可存取時與原生相同，由實際存取觸發例外。 */
+static int range_overflows(const void *base, Size count, Size width) {
+    Size bytes;
+    return __builtin_mul_overflow(count, width, &bytes) || (Address)base > ~(Address)0 - bytes;
+}
 EXPORT void guest_qsort(void *base, Size count, Size width, Compare compare) {
     if (count < 2 || !width) return;
-    /* 沿用服務層的範圍契約；異常參數交回原服務，不繞過原有錯誤流程。 */
-    if (!base || !compare || count > 65536 || width > (16U << 20) || count * width > (16U << 20) ||
-        (Address)base > ~(Address)0 - count * width) {
+    /* 異常參數交回原服務，不繞過原有錯誤流程。 */
+    if (!base || !compare || range_overflows(base, count, width)) {
         host_qsort(base, count, width, compare); return;
     }
     unsigned depth = 0;
@@ -234,8 +266,7 @@ EXPORT void guest_qsort(void *base, Size count, Size width, Compare compare) {
 }
 EXPORT void *guest_bsearch(const void *key, const void *base, Size count, Size width, Compare compare) {
     if (!count || !width) return (void *)0;
-    if (!key || !base || !compare || count > (16U << 20) || width > (16U << 20) || count * width > (16U << 20) ||
-        (Address)base > ~(Address)0 - count * width)
+    if (!key || !base || !compare || range_overflows(base, count, width))
         return host_bsearch(key, base, count, width, compare);
     Size left = 0, right = count;
     while (left < right) {

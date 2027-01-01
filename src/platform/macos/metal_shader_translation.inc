@@ -297,6 +297,7 @@ std::shared_ptr<GraphicsShader> MetalGl::graphics_shader_create(std::uint32_t st
         if(const char* folder=std::getenv("X64ARM_DUMP_MSL");folder && *folder){std::ofstream out(std::filesystem::path(folder)/("stage"+std::to_string(stage)+"-"+std::to_string(shader->serial)+"-modern.metal"));out<<shader->source;}
         shader->isoline=stage==3 && translated.tess_info[graphics_tess_domain]==2;
         shader->modern_math=true;
+        shader->writes_depth=stage==1 && metal_writes_depth(shader->source); // 沒有綁定深度時要補私有附件（見 graphics_draw_impl）
         shader->reduction_marker=shader->source.find(metal_reduction_marker)!=std::string::npos;
         shader->reduction_by_sampler=metal_reduction_by_sampler(*shader);
         if(shader->reduction_marker && !shader->reduction_by_sampler && metal_reduction_flag().load(std::memory_order_acquire)){shader->source=metal_reduction_source(std::move(shader->source));shader->reduction_enabled=true;}

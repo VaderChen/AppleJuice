@@ -8,7 +8,7 @@
             const auto write_rect=[&](std::uint64_t at,const vp::Rect& rect){for(unsigned i=0;i<4;++i)store32(at+4*i,std::bit_cast<std::uint32_t>(rect[i]));};
             const auto f32=[&](unsigned i){return std::bit_cast<float>(u32(i));};
             // 狀態方法的共同引數：(this, pVideoProcessor, …)；串流方法的第三個引數是串流索引，超出範圍時不動作（與 Windows 相同）。
-            const auto settings=[&]{(void)typed(arg(0),Kind::VideoContext);return typed(arg(1),Kind::VideoProcessor)->video_processor;};
+            const auto settings=[&]{(void)typed(arg(0),Kind::VideoContext);return typed(arg(1),Kind::VideoProcessor)->video_fields->video_processor;};
             const auto stream_of=[&](vp::State& s)->vp::Stream*{return u32(2)<vp::max_streams?&s.streams[u32(2)]:nullptr;};
             // D3D11_VIDEO_PROCESSOR_CONTENT_DESC：InputFrameFormat、InputFrameRate、InputWidth、InputHeight、OutputFrameRate、OutputWidth、OutputHeight、Usage。
             const auto valid_content=[&](const std::vector<std::uint8_t>& d){
@@ -24,7 +24,7 @@
                 auto device=typed(arg(0),Kind::VideoDevice),enumerator=typed(arg(1),Kind::VideoEnumerator);output(3);memory.store(GuestAddress{arg(3)},pointer_bits,0);
                 // 只有一組幀率轉換能力（逐行、不轉換幀率）。
                 if(enumerator->device!=device->root || u32(2)!=0)result=invalid;
-                else {auto id=create(Kind::VideoProcessor,device->root);id->desc=enumerator->desc;id->video_processor=std::make_shared<vp::State>();memory.store(GuestAddress{arg(3)},pointer_bits,id->root);}
+                else {auto id=create(Kind::VideoProcessor,device->root);id->desc=enumerator->desc;id->video_fields->video_processor=std::make_shared<vp::State>();memory.store(GuestAddress{arg(3)},pointer_bits,id->root);}
             }else if(symbol=="CreateVideoProcessorInputView" || symbol=="CreateVideoProcessorOutputView"){
                 const bool input=symbol=="CreateVideoProcessorInputView";
                 auto device=typed(arg(0),Kind::VideoDevice),texture=typed(arg(1),Kind::Texture),enumerator=typed(arg(2),Kind::VideoEnumerator);
@@ -48,7 +48,7 @@
                 if(!usable)result=invalid;
                 else if(!arg(4))result=1; // S_FALSE：只驗證參數。
                 else {
-                    auto view=create(Kind::View,device->root);view->video_role=input?1U:2U;view->texture=arg(1);view->internal_texture=true;retain(arg(1));
+                    auto view=create(Kind::View,device->root);view->video_fields->video_role=input?1U:2U;view->texture=arg(1);view->internal_texture=true;retain(arg(1));
                     view->slice=level+layer*levels;view->view_desc=std::move(desc);memory.store(GuestAddress{arg(4)},pointer_bits,view->root);
                 }
             }else if(symbol=="GetVideoProcessorContentDesc"){auto id=typed(arg(0),Kind::VideoEnumerator);memory.write(GuestAddress{arg(1)},id->desc);}
@@ -141,12 +141,12 @@
             else if(symbol=="VideoProcessorGetStreamRotation"){auto s=settings();if(auto* t=stream_of(*s)){store32(arg(3),t->rotation_enabled);store32(arg(4),t->rotation);}}
             else if(symbol=="VideoProcessorBlt"){
                 auto context=typed(arg(0),Kind::VideoContext),processor=typed(arg(1),Kind::VideoProcessor),view=typed(arg(2),Kind::View);const auto count=u32(4);
-                if(context->device!=processor->device || view->device!=processor->device || view->video_role!=2 || count>vp::max_streams || (count && !arg(5)))result=invalid;
+                if(context->device!=processor->device || view->device!=processor->device || view->video_fields->video_role!=2 || count>vp::max_streams || (count && !arg(5)))result=invalid;
                 else {
                     auto target=object(view->texture).identity;const auto& d=target->resource->desc;
                     const auto level=view->slice%d.levels,layer=view->slice/d.levels;
                     const auto width=std::max(1U,d.width>>level),height=std::max(1U,d.height>>level);
-                    auto& s=*processor->video_processor;
+                    auto& s=*processor->video_fields->video_processor;
                     const vp::Rect bounds{0,0,static_cast<std::int32_t>(width),static_cast<std::int32_t>(height)};
                     const auto region=s.target_enabled?vp::intersect(s.target,bounds):bounds;
                     const auto to_float=[](const vp::Rect& rect){return std::array<float,4>{static_cast<float>(rect[0]),static_cast<float>(rect[1]),static_cast<float>(rect[2]),static_cast<float>(rect[3])};};
@@ -169,7 +169,7 @@
                         const auto input=memory.load(GuestAddress{at+surface_at},pointer_bits);
                         if(!input){valid=false;break;}
                         auto source_view=typed(input,Kind::View);
-                        if(source_view->video_role!=1 || source_view->device!=processor->device || source_view->texture==view->texture){valid=false;break;}
+                        if(source_view->video_fields->video_role!=1 || source_view->device!=processor->device || source_view->texture==view->texture){valid=false;break;}
                         // 來源像素經共用的媒體表面存取取得：解碼器保留的原生影格在這裡轉成緊密 NV12，圖形貼圖則讀回。
                         const auto surface=media_graphics_surface(source_view->texture,source_view->slice);
                         const auto format=surface?vp::unpack_format(surface->format):UINT32_MAX;
@@ -205,10 +205,10 @@
                         }
                         const bool keep_previous=region!=bounds || passes.front().parameters.blend[1]==2.0F;
                         auto owner=object(processor->device).identity;
-                        if(!owner->video_shader)owner->video_shader=std::make_shared<std::shared_ptr<GraphicsShader>>();
+                        if(!owner->video_fields->video_shader)owner->video_fields->video_shader=std::make_shared<std::shared_ptr<GraphicsShader>>();
                         target->pristine=false;
                         const auto layers=static_cast<std::uint32_t>(passes.size());
-                        submit(context,{vp::blit_command(processor->video_processor,owner->video_shader,GraphicsView{target->resource,d.format,level,1,layer,1},
+                        submit(context,{vp::blit_command(processor->video_fields->video_processor,owner->video_fields->video_shader,GraphicsView{target->resource,d.format,level,1,layer,1},
                             width,height,std::move(passes),keep_previous),0,layers},false);
                     }
                 }

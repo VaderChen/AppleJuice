@@ -27,7 +27,7 @@ void metal_dxil_geometry(MetalShader& shader,const GraphicsGeometryStream& layou
     const auto field=source.find("words[1]",storage);
     if(storage==source.npos || field==source.npos || field>=source.find("};",storage))
         throw std::invalid_argument("幾何暫存結構宣告無效");
-    const auto scratch=std::max(layout.input_vertices*layout.input_registers*4,layout.output_primitive_words);
+    const auto scratch=std::max(layout.input_primitive_words,layout.output_primitive_words);
     source.replace(field,8,"words["+std::to_string(scratch)+"]");
     std::ostringstream inputs,outputs,pack,unpack;
     for(const auto& f:layout.interface){
@@ -50,8 +50,10 @@ void metal_dxil_geometry(MetalShader& shader,const GraphicsGeometryStream& layou
     std::ostringstream wrapper;
     wrapper<<"\nstruct Mtl_GeometryIn {\n"<<inputs.str()<<"};\nstruct Mtl_GeometryOut {\n"<<outputs.str()<<"};\n"
            <<"struct Mtl_GeometryEmit {Mtl_GeometryOut vertices["<<layout.max_vertices<<"]; uint strips["<<layout.max_vertices<<"],count,strip;};\n"
-           <<"void x64GeometryMain(Mtl_GeometryIn input,thread Mtl_GeometryEmit& x64Emit"<<resources<<"){\n"
+           <<"void x64GeometryMain(Mtl_GeometryIn input,thread Mtl_GeometryEmit& x64Emit"<<(layout.primitive_id?",uint mtl_PrimitiveID":"")<<resources<<"){\n"
            <<"AJGeometryStorage packedInput{},packedOutput{};for(uint i=0;i<"<<layout.input_vertices<<";++i){\n"<<pack.str()<<"}\n"
+           // SV_PrimitiveID 由共用展開函式依名稱傳入（同一個實例內的圖元序號）。
+           <<(layout.primitive_id?"packedInput.words["+std::to_string(layout.input_primitive_words-1)+"]=mtl_PrimitiveID;\n":std::string{})
            <<"xlatMtlMain("<<arguments<<");x64Emit.count=packedOutput.words[0];\n"
            <<"for(uint i=0;i<x64Emit.count;++i){uint base=2+i*"<<1+layout.output_registers*4<<";"
            <<"x64Emit.strips[i]=packedOutput.words[base];\n"<<unpack.str()<<"}}\n";

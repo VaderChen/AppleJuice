@@ -179,7 +179,7 @@ std::uint32_t WindowsServices::query_system_information(GuestMemory& memory,std:
         return finish();
     }
     case 5:{ // SYSTEM_PROCESS_INFORMATION 串列，每個程序之後接 SYSTEM_THREAD_INFORMATION，再接映像名稱。
-        detail::ProcessSnapshotReadScope snapshot_scope; // 程序、執行緒與 CPU 時間三段共用同一次發布頁讀取
+        detail::ProcessSnapshotReadScope snapshot_scope; // 程序、執行緒與 CPU 時間三段共用同一次發布頁讀取（本地路徑在取鎖前已讀好）
         std::vector<ProcessSnapshot::Process> processes;std::vector<ProcessSnapshot::Thread> threads;
         if(capture_process_snapshot(memory,processes))return unsuccessful;
         if(sysinfo_timer)sysinfo_timer->phase();
@@ -358,7 +358,10 @@ std::uint32_t WindowsServices::query_system_information(GuestMemory& memory,std:
     }
     default:return invalid_class;
     }
-    }catch(const MemoryFault&){return access_violation;}
+    }catch(const MemoryFault&){
+        if(local_plain_service_)throw LocalServiceRefused{}; // 由完整路徑重做，確認是客體的錯誤位址。
+        return access_violation;
+    }
     catch(const std::bad_alloc&){return 0xc0000017U;}
 }
 }

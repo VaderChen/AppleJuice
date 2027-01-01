@@ -67,6 +67,9 @@ enum Outcome : unsigned {
     CoordinatorHit,        // 取用預讀結果
     CoordinatorEmpty,      // 沒有預讀紀錄（未經 worker，例如 slot 0 的執行緒）
     CoordinatorMismatch,   // 紀錄與本次呼叫不符（捨棄後照常讀取）
+    RingRead,              // IoRing 讀取已在鎖外完成
+    RingBounce,            // 其中經宿主暫存者
+    RingStopped,           // 佇列前段遇到不能預讀的作業，其後交由提交流程執行
     OutcomeCount
 };
 inline bool tracing() noexcept {static const bool enabled=std::getenv("X64ARM_TRACE_FILE_PREFETCH")!=nullptr;return enabled;}
@@ -76,7 +79,8 @@ struct Counts {
     void print() const {
         const auto u=[&](unsigned i){return static_cast<unsigned long long>(values[i].load(std::memory_order_relaxed));};
         std::fprintf(stderr,"[file_prefetch] worker rejected=%llu event=%llu extent=%llu target=%llu shared=%llu error=%llu bounce=%llu put=%llu"
-            " coordinator candidate=%llu hit=%llu empty=%llu mismatch=%llu\n",u(0),u(1),u(2),u(3),u(4),u(5),u(6),u(7),u(8),u(9),u(10),u(11));
+            " coordinator candidate=%llu hit=%llu empty=%llu mismatch=%llu ring read=%llu bounce=%llu stopped=%llu\n",
+            u(0),u(1),u(2),u(3),u(4),u(5),u(6),u(7),u(8),u(9),u(10),u(11),u(12),u(13),u(14));
     }
     ~Counts(){print();}
 };
@@ -90,6 +94,13 @@ inline void note(Outcome outcome) noexcept {
     if(now<due || !next.compare_exchange_strong(due,now+5000,std::memory_order_relaxed))return;
     counts.print();
 }
+// SubmitIoRing 的鎖外預讀（見 WindowsServices::ioring_submit_prefetch）。X64ARM_IORING_PREFETCH=0 關閉（對照、診斷）。
+inline bool ring_enabled() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_IORING_PREFETCH");return !value || *value!='0';}();
+    return enabled;
+}
+// 環的其他存取都在協調者持寫鎖時進行；預讀在共用映射鎖下取走佇列前段的讀取，另以這把鎖與其他預讀及協調者的鎖外檢查互斥。
+inline std::mutex& ring_mutex() noexcept {static std::mutex value;return value;}
 inline std::optional<Entry> take(const void* owner,std::uint64_t teb){
     const std::lock_guard lock(mutex());auto& map=entries();
     if(map.empty())return std::nullopt;

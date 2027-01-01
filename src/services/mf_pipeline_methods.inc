@@ -2,7 +2,7 @@ else if(name.starts_with("V_")){
     require(item->kind==mf::Activate,no_interface);
     if(name=="V_ActivateObject"){
         out(arg(2));if(!item->result_object){
-            if(item->identifier==1 || item->identifier==3){require(item->identifier==3?video::hardware_encode_supported(video::Codec::H264):video::hardware_decode_supported(video::Codec::H264),0xc00d3704U);const auto p=make(mf::Transform);auto transform=object(p,mf::Transform);transform->identifier=item->identifier;transform->attribute_store=make(mf::Attributes);transform->input_attributes=make(mf::Attributes);transform->output_attributes=make(mf::Attributes);set(*object(transform->attribute_store,mf::Attributes),mf::MF_TRANSFORM_ASYNC,value32(1));item->result_object=p;}
+            if(item->identifier==1 || item->identifier==3){require(item->identifier==3?video::hardware_encode_supported(video::Codec::H264):video::hardware_decode_supported(video::Codec::H264),0xc00d3704U);const auto p=transform_create(item->identifier);set(*object(object(p,mf::Transform)->attribute_store,mf::Attributes),mf::MF_TRANSFORM_ASYNC,value32(1));item->result_object=p;}
             else if(item->identifier==2)item->result_object=source_create(*item);
             else if(item->identifier==4)throw Failure{0xc00d3e85U}; // 取樣器接收端由 windows_media_foundation.cpp 的客體工廠建立；到這裡表示已關閉。
             else throw Failure{invalid};
@@ -143,7 +143,7 @@ else if(name.starts_with("V_")){
     else if(name=="W_RequestSample"){auto source=object(item->parent,mf::Source);require(source->streaming,0xc00d36b2U);require(!item->request_pending,0xc00d36b5U);hold(arg(1));item->pending_token=arg(1);item->request_pending=true;hold_job(item);}
 }else if(name.starts_with("L_")){
     require(item->kind==mf::Reader,no_interface);auto source=object(item->parent,mf::Source);require(!source->closed,shutdown);
-    if(source->file_source && source->file_source->asf){
+    if(source->file_source && source->file_source->reader_streams()){
         #include "mf_asf_reader_methods.inc"
     }else{
     const auto stream=[&](unsigned n,bool all=false){require(d(n)==0 || d(n)==0xfffffffdU || (all && d(n)==0xfffffffeU),0xc00d36b3U);};

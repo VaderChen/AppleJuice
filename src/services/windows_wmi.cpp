@@ -251,7 +251,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_wmi(GuestState& state,Guest
             else if(arg(1))result=0x80040110U;
             else if(!(static_cast<std::uint32_t>(arg(2))&1))result=0x80040154U;
             else if(guid(memory,arg(3))!=interfaces[locator] && guid(memory,arg(3))!="00000000-0000-0000-c000-000000000046")result=0x80004002U;
-            else if(!gui_.com_initializations.contains(threads_.current) || gui_.com_initializations.at(threads_.current)<16)result=0x800401f0U;
+            else if(!com_apartment(threads_.current))result=0x800401f0U;
             else {WmiObject value;value.kind=locator;const auto pointer=create(std::move(value));if(pointer)output(arg(4),pointer);else result=0x8007000eU;}
         }
         arg.return_to(state,result);return std::nullopt;

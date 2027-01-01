@@ -347,6 +347,16 @@ public:
     void trace_event_operation(char operation,std::uint64_t handle,std::uint64_t thread,std::uint64_t caller) const;
     GuestState* resident_idle_replacement(GuestState&,GuestMemory&,std::span<GuestState* const>) override;
     bool resident_block_service_impl(GuestState&,GuestMemory&,std::span<GuestState* const>,GuestState*&,int* outcome);
+    // 換手候選能否停在協調者專屬入口；核心沒有對應契約時換手會照舊退回全停。
+    bool resident_slot_redeliver(const GuestState&) const noexcept
+#ifdef X64ARM_HOST_SERVICES_RESIDENT_SLOT_REDELIVER
+        override
+#endif
+        ;
+    // 同上，呼叫端已知執行緒編號（可能正持有執行緒索引鎖，不得再查索引）。
+    bool slot_redeliver_entry(std::uint64_t key,const GuestState&) const noexcept;
+    // 已登錄等待的回呼返回：重新武裝（一次性項目則釋放）後把 slot 交給替換者或停駐，見 windows_registered_wait.cpp。
+    bool resident_registered_return(GuestState&,GuestMemory&,std::span<GuestState* const>,GuestState*&,int* outcome);
     // 條件變數的通知對象都停駐在 slot 上（或沒有未通知的等待者）時就地通知並解析，回傳 true 表示通知已完成。
     bool resident_notify_parked_condition(GuestMemory&,std::span<GuestState* const> active,std::uint64_t condition,bool all);
     std::optional<std::uint64_t> resident_condition_target(GuestMemory&,const GuestState&,const GuestThread&,
@@ -596,6 +606,8 @@ public:
     // 頂層程式的 manifest 要求 requireAdministrator／highestAvailable 時，沿用 runas broker 的提升權杖（等同使用者同意 UAC）。
     void apply_manifest_elevation(const std::filesystem::path& executable);
     void import_guest_environment(GuestMemory&,const GuestState&,int);
+    // 核心數確定後更新初始環境的處理器變數（NUMBER_OF_PROCESSORS 等）；由父程序交付環境的子程序不需要。
+    void refresh_processor_environment(GuestMemory&,const GuestState&);
     void set_registry_file(std::filesystem::path path);
     std::string process_diagnostics() const;
     std::uint32_t process_id() const noexcept;
@@ -762,6 +774,11 @@ private:
     struct IoRing {std::uint32_t version{},required{},advisory{},submission{},completion{};std::uint64_t event{};std::vector<IoRingEntry> pending{};
         std::vector<IoRingCompletion> completions{};std::vector<std::uint64_t> files{};std::vector<std::pair<std::uint64_t,std::uint32_t>> buffers{};};
     std::map<std::uint64_t,IoRing> io_rings_;
+    // SubmitIoRing 在映射鎖外先完成的宿主讀取（見 ioring_submit_prefetch）：依提交者的 TEB 保存，由同一次呼叫的收尾取走。
+    // address 為已解析的目的位址，bytes 為實際讀到的長度；data 為空表示已直接寫入客體緩衝。
+    struct IoRingRead {IoRingEntry entry;std::uint64_t address{};std::uint32_t bytes{};std::shared_ptr<const std::uint8_t[]> data;};
+    struct IoRingPrefetch {std::uint64_t ring{};std::vector<IoRingRead> reads{};};
+    std::map<std::uint64_t,IoRingPrefetch> io_ring_prefetches_;
     // ConcRT：已隱含附加預設排程器的客體執行緒。
     std::set<std::uint64_t> concrt_attached_;
     std::map<std::uint64_t,ConcrtCollection> concrt_collections_;
@@ -1721,8 +1738,10 @@ private:
     // Vulkan 命令錄製等熱點呼叫可在 worker 上執行（見 windows_vulkan.cpp 的 vulkan_worker_symbol）：橋接已載入宿主 loader 時為真。
     bool vulkan_worker_ready() const noexcept;
     // vkUpdateDescriptorSets 直通：參數全部可由頁內視窗直接取得時呼叫宿主並回 true（否則未做任何事）。
-    bool vulkan_fast_descriptor_update(GuestMemory&,std::uint64_t device,std::uint32_t count,std::uint64_t writes);
-    bool vulkan_fast_command(GuestMemory&,std::uint64_t rcx,std::uint64_t rdx,std::uint64_t r8,std::uint64_t r9,unsigned kind,const std::uint8_t* stack,std::size_t stack_size);
+    bool vulkan_fast_descriptor_update(GuestMemory&,std::uint64_t device,std::uint32_t count,std::uint64_t writes,std::uint64_t ring);
+    bool vulkan_fast_command(GuestMemory&,std::uint64_t rcx,std::uint64_t rdx,std::uint64_t r8,std::uint64_t r9,unsigned kind,const std::uint8_t* stack,std::size_t stack_size,std::uint64_t ring);
+    std::uint64_t vulkan_descriptor_ring(GuestState&,GuestMemory&);
+    bool vulkan_ring_wanted(std::uint64_t ring) noexcept;
     unsigned vulkan_fast_stub_kind(std::uint64_t rip) const noexcept;
     bool vulkan_fast_scalar(ResidentScalarCall&,GuestMemory&) noexcept;
     std::optional<std::uint32_t> invoke_directml(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -2011,6 +2030,8 @@ private:
     std::uint64_t wave_callback_registration_{};
     void poll_wave_output(GuestMemory&);
     bool dispatch_wave_callbacks(GuestMemory&,bool reuse_only);
+    // 有排隊的 wave／XAudio 回呼，且前一批已收尾、可以派送。
+    bool wave_dispatch_pending() const;
     bool idle_wait_worker_available(std::uint64_t stack) const;
     bool wave_output_waiting() const;
     std::optional<std::uint32_t> invoke_wave_output(GuestState&,GuestMemory&,const WindowsServiceDescriptor&);
@@ -2146,6 +2167,7 @@ private:
     bool invoke_dsound_worker(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
     bool pipe_peek_worker(GuestState&, GuestMemory&, const WindowsServiceDescriptor&);
     bool file_read_worker(GuestState&, GuestMemory&);
+    void ioring_submit_prefetch(GuestState&,GuestMemory&,std::shared_lock<detail::ParallelMappingLock>&);
     bool pipe_io_worker(GuestState&,GuestMemory&,bool writing);
     std::shared_ptr<D3D9State> d3d9_;
     std::optional<std::uint32_t> resume_d3dx_progress(GuestState&, GuestMemory&, std::uint64_t, std::uint32_t);
@@ -2511,14 +2533,38 @@ private:
     // 最近一次經協調者讓出的 Sleep(0)：時鐘與執行緒，用來辨認多條執行緒互相讓出的乒乓（啟發式，不屬客體可見狀態）。
     std::uint64_t sleep_zero_last_ticks_{},sleep_zero_last_thread_{};
     unsigned pool_work_runnable() const;
+    bool resident_threadpool_wait(GuestState&,GuestMemory&,std::span<GuestState* const>,GuestState*&,int* outcome);
+    bool resident_peer_running(const GuestState&,std::span<GuestState* const>) const;
+    // 這條執行緒剛進入等待（呼叫端已登記）：把 slot 換給可執行者，沒有時停駐；期間已就緒則原地續跑。
+    bool release_waiting_slot(GuestState&,GuestMemory&,std::span<GuestState* const>,GuestState*&,int* outcome);
+    // 回呼啟動與返回只碰執行緒表、等待表與這條執行緒的框架，可由協調者在其他 worker 執行期間完成的登錄；沒有或不適用時為空。
+    std::map<std::uint64_t,RegisteredWait>::iterator local_registered_wait(std::uint64_t thread);
+    // 回呼結束後的收尾：一次性項目釋放登錄，其餘重新計算期限並回到等待。
+    void settle_registered_wait(std::uint64_t handle);
+    // 執行緒池回呼結束時沒有 finalizer 或 *WhenCallbackReturns 要執行。
+    bool threadpool_instance_plain(std::uint64_t) const;
     bool pool_workers_full() const;
     // 只由完整排程派送的回呼（計時器佇列、執行緒池計時器與等待、排隊的工作項目）在常駐批次中的保險，見 resident_callback_wake_ticks。
-    struct CallbackWake {std::uint64_t checked{},full_poll{},next{UINT64_MAX};bool polled{};};
+    struct CallbackWake {std::uint64_t checked{},full_poll{},next{UINT64_MAX};bool polled{},reuse{};};
     mutable CallbackWake callback_wake_;
     std::uint64_t resident_callback_wake_ticks(std::uint64_t now,bool running) const;
     bool resident_callback_dispatch_due(std::uint64_t now) const;
     bool threadpool_waits_armed() const;
-    bool threadpool_dispatch_due(std::uint64_t now) const;
+    bool threadpool_dispatch_due(std::uint64_t now,bool reuse_only=false) const;
+    bool threadpool_worker_available(std::uint64_t owner,bool reuse_only) const;
+    void start_threadpool_callbacks(GuestMemory&,std::uint64_t handle);
+    // 有執行緒池等待（SetThreadpoolWait）待命於同一物件。
+    bool threadpool_wait_targets(const std::function<bool(std::uint64_t)>& same) const;
+    // 常駐批次中就地派送已就緒的回呼：只重用閒置的工作執行緒，不建立執行緒、不寫客體記憶體。呼叫端持狀態寫鎖；回傳是否有工作執行緒轉為可執行。
+    bool dispatch_pool_callbacks(GuestMemory&);
+    // 事件或號誌剛發訊：推進以它為目標的登錄等待與執行緒池等待（呼叫端已確認有目標）。
+    void dispatch_signaled_callbacks(GuestMemory&);
+    bool local_signal_callbacks() const noexcept;
+    // 鎖外預檢：dispatch_pool_callbacks 現在有事可做。只由協調者呼叫。
+    bool pool_dispatch_ready(std::uint64_t now);
+    // 執行緒池、計時器佇列與工作項目服務能否在其他 worker 執行期間由協調者完成。
+    bool local_pool_service(const WindowsServiceDescriptor&,const GuestState&,GuestMemory&) const;
+    mutable std::uint64_t callback_poll_ticks_{};bool callback_poll_hint_{},threadpool_waits_used_{};
     void start_pending_work_items(const GuestState&,GuestMemory&);
     struct TimerQueue {
         std::uint64_t completion_event{};bool closing{};
@@ -3239,6 +3285,8 @@ private:
     bool shell_open_with_message(const GuiMessage&);
     std::array<std::int32_t,4> gui_screen_area();
     std::array<std::int32_t,4> gui_work_area(std::uint64_t excluded=0);
+    // 把頂層視窗的大小設為最大化後的矩形；只改座標與大小，狀態由呼叫端更新。
+    void gui_fit_maximized(GuiWindow&);
     // HMONITOR 為索引＋1，1 固定為主螢幕；rect／work 為 Windows 虛擬桌面座標。
     GuiPopupPlacement gui_popup_placement(std::int32_t x,std::int32_t y,std::uint32_t flags);
     const std::vector<GuiMonitor>& gui_monitors();

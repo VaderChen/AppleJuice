@@ -59,6 +59,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "thread_identifier_index.hpp"
 extern char **environ;
 #endif
 #if defined(__APPLE__)
@@ -206,19 +207,23 @@ struct ProcessRecord {
     void publish_identifier(const std::string& session){
         if(!data->object_kind || thread_identifier()<0x80000000U)return;
         const auto index_path=session+"/thread-id-"+std::to_string(thread_identifier());
-        if(::link(path.c_str(),index_path.c_str()) && errno!=EEXIST)throw HostCallFault("無法發布 Windows 執行緒識別碼");
-        struct stat original{},index{};
-        if(::fstat(descriptor,&original) || ::lstat(index_path.c_str(),&index) || original.st_dev!=index.st_dev || original.st_ino!=index.st_ino)
-            throw HostCallFault("Windows 執行緒識別碼已屬於其他物件");
+        detail::ThreadIdentifierIndex index;index.birth=data->birth;index.pid=data->pid;index.thread_id=data->thread_id;
+        const auto file=::open(index_path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+        if(file>=0){
+            const bool stored=::write(file,&index,sizeof(index))==static_cast<ssize_t>(sizeof(index));
+            ::close(file);
+            if(!stored){(void)::unlink(index_path.c_str());throw HostCallFault("無法發布 Windows 執行緒識別碼");}
+        }else if(errno!=EEXIST)throw HostCallFault("無法發布 Windows 執行緒識別碼");
+        else if(detail::open_thread_identifier_index(AT_FDCWD,index_path)!=index)throw HostCallFault("Windows 執行緒識別碼已屬於其他物件");
         identifier_path=index_path;
     }
     static std::shared_ptr<ProcessRecord> find_thread(const std::string& session,std::uint32_t identifier){
         if(!identifier)return {};
         if(identifier<0x80000000U)return open(session,identifier,false,1);
-        const auto path=session+"/thread-id-"+std::to_string(identifier);
-        const auto descriptor=::open(path.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW);if(descriptor<0)return {};
-        auto record=inherit(descriptor);
-        if(!record->data->object_kind || record->reserved() || record->thread_identifier()!=identifier || !process_identity::query(record->data->pid).live({record->data->pid,record->data->birth}))return {};
+        const auto index=detail::open_thread_identifier_index(AT_FDCWD,session+"/thread-id-"+std::to_string(identifier));
+        if(!index)return {};
+        auto record=open(session,index->pid,false,index->thread_id); // 程序不存在、已結束或紀錄尚未指派時沒有值。
+        if(!record || record->data->birth!=index->birth || !record->data->object_kind || record->thread_identifier()!=identifier)return {};
         return record;
     }
     static std::uint32_t allocate_thread_identifier(const std::string& session){
@@ -480,6 +485,117 @@ void resolve_thread_record(Handle& object,const std::string& session){
     }
     refresh_thread_exit(object);
 }
+// 其他程序的快照發布頁與身分紀錄：擁有者只建立一次，不截斷也不換檔，所以映射可以跨查詢沿用；每次使用前仍以宿主查詢核對
+// 對方存活且出生時間相同。逐次開檔、映射、解除映射再關檔會搶宿主的程序映射鎖與檔案系統鎖，其他程式大量讀寫檔案時一次程序
+// 清單查詢可以拖到數十毫秒以上。身分紀錄只供讀取狀態欄位：沿用同一個 descriptor 的 flock 不能互斥同程序的執行緒，要上鎖的
+// 呼叫端仍自行以 ProcessRecord::open 開啟。
+struct PeerMappings {
+    struct Page {
+        const void *address{};
+        explicit Page(const void *value) : address(value) {}
+        Page(const Page &) = delete;
+        Page &operator=(const Page &) = delete;
+        ~Page() { ::munmap(const_cast<void *>(address), detail::ProcessSnapshotHeader::page_size); }
+    };
+    struct Peer {
+        std::uint64_t birth{};
+        std::shared_ptr<const Page> page;
+        std::shared_ptr<ProcessRecord> record;
+    };
+    static constexpr std::size_t limit = 64;
+    std::mutex lock;
+    std::string session;
+    std::unordered_map<std::uint32_t, Peer> peers;
+    // 以下兩個函式須持有 lock。
+    Peer *find(const std::string &directory, std::uint32_t pid, std::uint64_t birth) {
+        const auto found = peers.find(pid);
+        return found != peers.end() && found->second.birth == birth && session == directory ? &found->second : nullptr;
+    }
+    Peer &slot(const std::string &directory, std::uint32_t pid, std::uint64_t birth) {
+        if (auto *peer = find(directory, pid, birth))
+            return *peer;
+        if (session != directory) {
+            peers.clear();
+            session = directory;
+        }
+        // 只在加入新程序時整理：移除已結束者，仍滿就整批重來。
+        std::erase_if(peers, [](const auto &item) { return process_identity::query(item.first).gone({item.first, item.second.birth}); });
+        if (peers.size() >= limit)
+            peers.clear();
+        auto &peer = peers[pid];
+        peer = {};
+        peer.birth = birth;
+        return peer;
+    }
+};
+PeerMappings &peer_mappings() {
+    static auto *value = new PeerMappings; // 結束期間仍可能有查詢，不解構。
+    return *value;
+}
+// 只供讀取狀態欄位的身分紀錄（見 PeerMappings）；程序不存在、已結束或沒有紀錄時為空。
+std::shared_ptr<ProcessRecord> peer_record(const std::string &session, std::uint32_t pid) {
+    const auto status = process_identity::query(pid);
+    if (status.error || status.exited || !status.identity)
+        return {};
+    auto &mappings = peer_mappings();
+    {
+        const std::lock_guard guard(mappings.lock);
+        if (const auto *peer = mappings.find(session, pid, status.identity.birth); peer && peer->record)
+            return peer->record;
+    }
+    auto record = ProcessRecord::open(session, pid, false);
+    if (record && record->data->birth == status.identity.birth) {
+        const std::lock_guard guard(mappings.lock);
+        mappings.slot(session, pid, status.identity.birth).record = record;
+    }
+    return record;
+}
+// 具名交換檔（remote_process_batch.hpp）的重複使用：對方已正常回覆的檔案不會再被寫入，留給下一次請求，省去每次查詢對每個
+// 程序各建立、刪除一個檔案。逾時或失敗的請求可能仍有遲到的寫入，那些檔案照舊刪除。
+struct ExchangeFiles {
+    struct File {
+        int descriptor{-1};
+        std::uint64_t exchange{};
+        std::string path;
+    };
+    static constexpr off_t size = 65534;
+    static constexpr std::size_t limit = 32;
+    std::mutex lock;
+    std::vector<File> idle;
+    static void discard(File &file) {
+        if (file.descriptor >= 0)
+            ::close(file.descriptor);
+        if (!file.path.empty())
+            (void)::unlink(file.path.c_str());
+        file = {};
+    }
+    ExchangeFiles() = default;
+    ExchangeFiles(const ExchangeFiles &) = delete;
+    ExchangeFiles &operator=(const ExchangeFiles &) = delete;
+    ~ExchangeFiles() {
+        for (auto &file : idle)
+            discard(file);
+    }
+    std::optional<File> take() {
+        const std::lock_guard guard(lock);
+        if (idle.empty())
+            return {};
+        auto file = std::move(idle.back());
+        idle.pop_back();
+        return file;
+    }
+    // written：對方寫入的長度；超過標準長度者先截回，對方會核對檔案大小。
+    void give(File file, std::uint64_t written) {
+        {
+            const std::lock_guard guard(lock);
+            if (idle.size() < limit && (written <= static_cast<std::uint64_t>(size) || !::ftruncate(file.descriptor, size))) {
+                idle.push_back(std::move(file));
+                return;
+            }
+        }
+        discard(file);
+    }
+};
 // 遠端程序快照（kind 14）的批次請求：每個仍存活的遠端程序配一個暫存檔給對方寫入，全部送出後一起等回覆
 // （remote_process_batch.hpp）。各陣列與 ids 同序；沒有請求（本程序、紀錄不存在或已結束）時 item_of 為 SIZE_MAX。
 struct RemoteSnapshotRequests {
@@ -490,15 +606,21 @@ struct RemoteSnapshotRequests {
     // 對方的快照發布頁已是最新時直接取用其內容（process_snapshot_page.hpp），不送請求也不配暫存檔。
     std::vector<std::vector<std::uint8_t>> published;
     std::vector<bool> from_page;
-    // 具名交換檔（remote_process_batch.hpp）的路徑；讀完回覆後與描述元一起關閉並刪除。
+    // 具名交換檔（remote_process_batch.hpp）的路徑；正常回覆者讀完後交回 exchanges 供下次使用，其餘與描述元一起關閉並刪除。
     std::vector<std::string> names;
+    std::shared_ptr<ExchangeFiles> exchanges;
     ~RemoteSnapshotRequests() {
-        for (const auto fd : descriptors)
-            if (fd >= 0)
-                ::close(fd);
-        for (const auto &name : names)
-            if (!name.empty())
-                (void)::unlink(name.c_str());
+        for (std::size_t index = 0; index < descriptors.size(); ++index) {
+            if (descriptors[index] < 0)
+                continue;
+            ExchangeFiles::File file{descriptors[index], 0, names[index]};
+            const auto *item = item_of[index] < items.size() ? &items[item_of[index]] : nullptr;
+            if (exchanges && !file.path.empty() && item && item->done && !item->error) {
+                file.exchange = item->exchange;
+                exchanges->give(std::move(file), item->values[0]);
+            } else
+                ExchangeFiles::discard(file);
+        }
     }
 };
 std::uint32_t request_remote_snapshots(const std::string &session, const std::vector<std::uint32_t> &ids, std::uint32_t self,
@@ -549,13 +671,14 @@ std::uint32_t request_remote_snapshots(const std::string &session, const std::ve
                 continue;
             }
         }
-        auto record = ProcessRecord::open(session, pid, false);
+        auto record = peer_record(session, pid);
         if (!record || !record->alive())
             continue;
         // 對方支援時在 session 目錄建立具名交換檔，請求只帶代號（不以 SCM_RIGHTS 傳描述元）；否則沿用未連結的暫存檔。
         std::uint64_t exchange = 0;
         int fd = -1;
-        if (transfer && external_io && detail::named_exchange_supported(session, pid)) {
+        std::optional<ExchangeFiles::File> reused;
+        if (transfer && external_io && detail::named_exchange_supported(session, pid) && !(out.exchanges && (reused = out.exchanges->take()))) {
             exchange = detail::next_named_exchange();
             auto path = detail::named_exchange_path(session, self, exchange);
             do
@@ -570,6 +693,11 @@ std::uint32_t request_remote_snapshots(const std::string &session, const std::ve
             } else
                 exchange = 0;
         }
+        if (reused) {
+            fd = reused->descriptor;
+            exchange = reused->exchange;
+            out.names[index] = std::move(reused->path);
+        }
         if (fd < 0) {
             auto pattern = (std::filesystem::temp_directory_path() / "x64arm-snapshot-XXXXXX").string();
             std::vector<char> name(pattern.begin(), pattern.end());
@@ -581,7 +709,7 @@ std::uint32_t request_remote_snapshots(const std::string &session, const std::ve
         }
         out.descriptors[index] = fd;
         (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-        if (::fchmod(fd, 0600) || ::ftruncate(fd, 65534))
+        if (!reused && (::fchmod(fd, 0600) || ::ftruncate(fd, ExchangeFiles::size)))
             return 8;
         detail::RemoteProcessBatchItem item;
         item.pid = pid;
@@ -754,6 +882,7 @@ struct ProcessState {
     std::string snapshot_path;
     bool snapshot_attempted{};
     std::chrono::steady_clock::time_point snapshot_next{},snapshot_cycles_next{};
+    std::shared_ptr<ExchangeFiles> exchanges=std::make_shared<ExchangeFiles>(); // 跨程序快照請求重複使用的具名交換檔。
     ~ProcessState() {
         if (snapshot_page)
             ::munmap(snapshot_page, detail::ProcessSnapshotHeader::page_size);
@@ -825,12 +954,14 @@ namespace {
 thread_local ProcessSnapshotReadScope::State *current_snapshot_scope = nullptr;
 bool read_process_snapshot_page(const std::string &session, std::uint32_t pid, PublishedProcessSnapshot &out);
 }
-ProcessSnapshotReadScope::ProcessSnapshotReadScope() : state_(new State), previous_(current_snapshot_scope) {
+ProcessSnapshotReadScope::ProcessSnapshotReadScope()
+    : state_(current_snapshot_scope ? current_snapshot_scope : new State), previous_(current_snapshot_scope) {
     current_snapshot_scope = state_;
 }
 ProcessSnapshotReadScope::~ProcessSnapshotReadScope() {
     current_snapshot_scope = previous_;
-    delete state_;
+    if (state_ != previous_)
+        delete state_;
 }
 bool scoped_session_process_ids(std::vector<std::uint32_t> &ids) {
     if (!current_snapshot_scope || !current_snapshot_scope->ids)
@@ -865,26 +996,35 @@ bool read_process_snapshot_page(const std::string &session, std::uint32_t pid, P
     if (status.error || status.exited || !status.identity)
         return snapshot_page_miss_reason = 1, false;
     const auto birth = status.identity.birth;
-    const auto path = session + "/process-snapshot-" + std::to_string(pid) + "-" + std::to_string(birth);
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
-        return snapshot_page_miss_reason = 2, false;
-    struct Close {
-        int fd;
-        ~Close() { ::close(fd); }
-    } close_guard{fd};
     constexpr auto size = ProcessSnapshotHeader::page_size;
-    struct stat info{};
-    if (::fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077) ||
-        info.st_size != static_cast<off_t>(size))
-        return snapshot_page_miss_reason = 3, false;
-    void *mapped = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-    if (mapped == MAP_FAILED)
-        return snapshot_page_miss_reason = 4, false;
-    struct Unmap {
-        void *address;
-        ~Unmap() { ::munmap(address, ProcessSnapshotHeader::page_size); }
-    } unmap_guard{mapped};
+    auto &mappings = peer_mappings();
+    std::shared_ptr<const PeerMappings::Page> mapping;
+    {
+        const std::lock_guard guard(mappings.lock);
+        if (const auto *peer = mappings.find(session, pid, birth))
+            mapping = peer->page;
+    }
+    if (!mapping) {
+        const auto path = session + "/process-snapshot-" + std::to_string(pid) + "-" + std::to_string(birth);
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0)
+            return snapshot_page_miss_reason = 2, false;
+        struct Close {
+            int fd;
+            ~Close() { ::close(fd); }
+        } close_guard{fd};
+        struct stat info{};
+        if (::fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077) ||
+            info.st_size != static_cast<off_t>(size))
+            return snapshot_page_miss_reason = 3, false;
+        void *mapped = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED)
+            return snapshot_page_miss_reason = 4, false;
+        mapping = std::make_shared<const PeerMappings::Page>(mapped);
+        const std::lock_guard guard(mappings.lock);
+        mappings.slot(session, pid, birth).page = mapping;
+    }
+    const void *mapped = mapping->address;
     const auto *page = static_cast<const ProcessSnapshotHeader *>(mapped);
     const auto *data = static_cast<const std::uint8_t *>(mapped) + sizeof(ProcessSnapshotHeader);
     constexpr auto capacity = size - sizeof(ProcessSnapshotHeader);
@@ -1543,6 +1683,8 @@ std::uint32_t WindowsServices::capture_thread_snapshot(GuestMemory &memory,
 #if !defined(_WIN32)
     // 遠端程序的執行緒清單一起請求，再依程序編號順序組合。
     RemoteSnapshotRequests remote;
+    if (processes_)
+        remote.exchanges = processes_->exchanges;
     if (const auto error = request_remote_snapshots(mapping_session(), ids, process_id(), 12, handle_transfers_.get(),
                                                     runtime_.network.external_io, remote, [&] { poll_handle_transfers(memory, true); },
                                                     [&](std::uint32_t pid) { return remote_process_available(pid); }))
@@ -1613,7 +1755,8 @@ bool WindowsServices::park_system_handle_snapshot(GuestState& state,GuestMemory&
         // 等待期間被終止的執行緒不會回來取用，連同其暫存檔一起回收。
         std::erase_if(remote_snapshot_waits_,[&](const auto& item){const auto thread=threads_.items.find(item.first);
             return thread==threads_.items.end() || thread->second.status==ThreadStatus::Exited;});
-        auto requests=std::make_shared<RemoteSnapshotRequests>();auto wait=std::make_shared<detail::RemoteSnapshotWait>();
+        auto requests=std::make_shared<RemoteSnapshotRequests>();if(processes_)requests->exchanges=processes_->exchanges;
+        auto wait=std::make_shared<detail::RemoteSnapshotWait>();
         if(session_process_ids(wait->ids))return false;
         if(request_remote_snapshots(mapping_session(),wait->ids,process_id(),14,handle_transfers_.get(),true,*requests,{},
                                     [&](std::uint32_t pid){return remote_process_available(pid);},true))return false;
@@ -1656,7 +1799,7 @@ std::uint32_t WindowsServices::capture_system_handles(GuestMemory& memory,std::v
     std::vector<SystemHandleRecord> captured;
 #if !defined(_WIN32)
     // 其他程序的 handle 清單一起送出請求、一起等回覆（各自寫入暫存檔），總耗時是最慢的一個而不是逐一相加。
-    RemoteSnapshotRequests requested;
+    RemoteSnapshotRequests requested;if(processes_)requested.exchanges=processes_->exchanges;
     auto& remote=parked?*static_cast<RemoteSnapshotRequests*>(parked->owner.get()):requested;
     if(parked){}
     else if(const auto error=request_remote_snapshots(mapping_session(),ids,process_id(),14,handle_transfers_.get(),runtime_.network.external_io,remote,
@@ -1729,11 +1872,12 @@ std::uint32_t WindowsServices::capture_kernel_modules(GuestMemory& memory,std::v
             auto local=local_kernel_modules();captured.insert(captured.end(),local.begin(),local.end());
         }else{
 #if !defined(_WIN32)
-            const auto record=ProcessRecord::open(mapping_session(),pid,false);if(!record || !record->alive())continue;
+            const auto record=peer_record(mapping_session(),pid);if(!record || !record->alive())continue;
             // 對方已發布「沒有執行中的核心驅動」就不必送遠端請求：每個請求要等對方的排程迴圈處理，工作階段裡每個程序各一次。
             // 保護層在啟動時反覆列舉核心模組（Forza Horizon 6 啟動早期主執行緒每次停在這裡約 50 ms，程序 CPU 只有 10～20%）。
             if(std::atomic_ref(record->data->kernel_modules_published).load(std::memory_order_acquire) &&
                !std::atomic_ref(record->data->kernel_drivers_active).load(std::memory_order_acquire))continue;
+            if(local_plain_service_)throw LocalServiceRefused{}; // 需要對方回覆：由完整路徑處理。
             auto pattern=(std::filesystem::temp_directory_path()/"x64arm-modules-XXXXXX").string();
             std::vector<char> name(pattern.begin(),pattern.end());name.push_back(0);const auto fd=::mkstemp(name.data());if(fd<0)return 8;
             struct Close{int fd;~Close(){::close(fd);}} cleanup{fd};
@@ -1791,6 +1935,8 @@ std::uint32_t WindowsServices::capture_process_snapshot(GuestMemory &memory,
 #if !defined(_WIN32)
     // 遠端程序的程序資訊一起請求，再依程序編號順序組合。
     RemoteSnapshotRequests remote;
+    if (processes_)
+        remote.exchanges = processes_->exchanges;
     if (const auto error = request_remote_snapshots(mapping_session(), ids, process_id(), 8, handle_transfers_.get(),
                                                     runtime_.network.external_io, remote, [&] { poll_handle_transfers(memory, true); },
                                                     [&](std::uint32_t pid) { return remote_process_available(pid); }))

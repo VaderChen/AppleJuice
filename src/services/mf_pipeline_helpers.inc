@@ -79,6 +79,11 @@ const auto encoder_config=[&](const Object& type){
     if(const auto found=type.attributes.find(mf::MF_MT_PIXEL_ASPECT_RATIO);found!=type.attributes.end())require(found->second.type==21 && found->second.scalar==UINT64_C(0x100000001),0xc00d36b4U);
     return config;
 };
+// 視訊轉換器：identifier 1 為 H.264 解碼、3 為編碼。
+const auto transform_create=[&](std::uint32_t identifier){
+    const auto p=make(mf::Transform);auto transform=object(p,mf::Transform);transform->identifier=identifier;
+    transform->attribute_store=make(mf::Attributes);transform->input_attributes=make(mf::Attributes);transform->output_attributes=make(mf::Attributes);return p;
+};
 const auto copy_media_type=[&](std::uint64_t original){
     const auto p=make(mf::MediaType);auto copy=object(p,mf::MediaType);
     for(const auto& [key,value]:object(original,mf::MediaType)->attributes)set(*copy,key,value);

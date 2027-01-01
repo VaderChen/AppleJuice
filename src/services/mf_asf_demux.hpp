@@ -39,7 +39,8 @@ struct AsfMovie {
     std::vector<std::uint32_t> index;       // 各項目對應的封包編號。
     const AsfStream* find(std::uint8_t number)const{for(const auto& s:streams)if(s.number==number)return &s;return nullptr;}
 };
-struct AsfObject {std::uint8_t stream{};bool key{};std::int64_t time{};std::vector<std::uint8_t> bytes;};
+// duration 為 0 表示容器沒有逐樣本的長度。
+struct AsfObject {std::uint8_t stream{};bool key{};std::int64_t time{};std::vector<std::uint8_t> bytes;std::uint64_t duration{};};
 // 同一來源的解多工同時只能有一個讀取在進行（客體 byte stream 讀取會跨越服務續行）。
 struct AsfBusy:std::logic_error {AsfBusy():std::logic_error("ASF 解多工正在使用中"){}};
 namespace asf_detail {

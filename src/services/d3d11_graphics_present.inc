@@ -1,8 +1,8 @@
             graphics_handled=true;auto swap=typed(arg(0),Kind::SwapChain);if(!d3d11_on_stream_thread)present_thread_=threads_.current;
             require(u32(1)<=4 && !(u32(2)&~0x21bU));
             // 合成交換鏈尚未繫結視窗（或視窗已銷毀）：畫面留在後方緩衝，由合成層在提交時取用。
-            const bool composition_only=swap->composition && !gui_.windows.contains(swap->window);
-            const bool target_available=!composition_only && (swap->remote_window || gui_.windows.contains(swap->window));
+            const bool composition_only=swap->swap_fields->composition && !gui_.windows.contains(swap->window);
+            const bool target_available=!composition_only && (swap->swap_fields->remote_window || gui_.windows.contains(swap->window));
             // 本程序的子視窗掛在其他程序的視窗下（例如繪圖程序替瀏覽器程序視窗建立的合成子視窗）：螢幕上可見的是父視窗，
             // 子視窗在本程序沒有可見的原生視圖，影格改發布到父視窗的共用影格，由父視窗擁有者呈現。
             std::uint64_t remote_parent=0;
@@ -11,7 +11,7 @@
                 const auto shared=shared_gui_window(local->second.parent);
                 if(shared && shared->process!=process_id())remote_parent=local->second.parent;
             }
-            const auto& area=swap->presentation;
+            const auto& area=swap->swap_fields->presentation;
             const bool submit_frame=!(u32(2)&1);
             // 可等待交換鏈依真正的 Metal 完成狀態限制在途幀數。TEST 呈現不消耗額度。
             if(area->waitable && submit_frame && (composition_only || target_available)){
@@ -24,7 +24,7 @@
                     }
                 }
             }
-            if(composition_only){if(submit_frame && !result){++swap->frames;swap->present_ticks=runtime_.clock_ticks;}}
+            if(composition_only){if(submit_frame && !result){++swap->frames;swap->swap_fields->present_ticks=runtime_.clock_ticks;}}
             else if(!target_available)result=0x887a0001U; // 本程序已經銷毀交換鏈綁定的 HWND。
             // 顯示緩衝都在途時，呈現會在 nextDrawable 等到下一次垂直同步；Present 在全體靜止的服務邊界執行，等待期間
             // 所有客體執行緒一起停（DQ3 讀取畫面每幀約 12 ms，讀取執行緒近四成時間被凍結）。改讓呼叫端進入重試等待、
@@ -74,11 +74,11 @@
                     d3d11_stream_post_present(producer,[swap,producer,view,shared_view,interval=u32(1)?1:0]{
                         producer->graphics_handoff(*swap->native,shared_view);
                         swap->native->swap_interval(interval);
-                        if(!swap->present_spare){auto desc=view.resource->desc;desc.samples=1;desc.levels=desc.layers=1;desc.bind=0x28;swap->present_spare=swap->native->graphics_resource(desc);}
-                        const GraphicsView composed{swap->present_spare,view.format,0,1,0,1};
+                        if(!swap->swap_fields->present_spare){auto desc=view.resource->desc;desc.samples=1;desc.levels=desc.layers=1;desc.bind=0x28;swap->swap_fields->present_spare=swap->native->graphics_resource(desc);}
+                        const GraphicsView composed{swap->swap_fields->present_spare,view.format,0,1,0,1};
                         swap->native->graphics_copy(composed,view,{},{});
                         swap->native->graphics_present(composed);
-                        std::swap(swap->present_frame,swap->present_spare);
+                        std::swap(swap->swap_fields->present_frame,swap->swap_fields->present_spare);
                         swap->native->graphics_handoff(*producer,shared_view);
                     });
                     record_diagnostic("d3d11_present_local");
@@ -88,11 +88,11 @@
                 if(view.resource->desc.samples>1){auto resolved=view_of(swap->bindings.at("PresentResolve")[0]);swap->native->graphics_resolve(resolved,view,view.resource->desc.format);view=resolved;}
                 // 每條交換鏈獨立保存完整畫面，使用兩個 GPU 紋理避免捲動來源與目的重疊。
                 // 只有呈現成功才交換前／後幀，失敗或 DXGI_PRESENT_TEST 不提交新歷史。
-                if(!swap->present_spare){auto desc=view.resource->desc;desc.samples=1;desc.levels=desc.layers=1;desc.bind=0x28;swap->present_spare=swap->native->graphics_resource(desc);}
-                GraphicsView composed{swap->present_spare,view.format,0,1,0,1};
-                if(dirty.empty() || !swap->present_frame)swap->native->graphics_copy(composed,view,{},{});
+                if(!swap->swap_fields->present_spare){auto desc=view.resource->desc;desc.samples=1;desc.levels=desc.layers=1;desc.bind=0x28;swap->swap_fields->present_spare=swap->native->graphics_resource(desc);}
+                GraphicsView composed{swap->swap_fields->present_spare,view.format,0,1,0,1};
+                if(dirty.empty() || !swap->swap_fields->present_frame)swap->native->graphics_copy(composed,view,{},{});
                 else {
-                    const GraphicsView previous{swap->present_frame,view.format,0,1,0,1};
+                    const GraphicsView previous{swap->swap_fields->present_frame,view.format,0,1,0,1};
                     swap->native->graphics_copy(composed,previous,{},{});
                     if(scroll){
                         // pScrollRect 描述目前影格的目的區域；來源座標為目的減去位移。
@@ -117,7 +117,7 @@
                 if(remote_parent){publish_remote_frame(remote_parent,*swap->native,composed);record_diagnostic("d3d11_present_remote_parent");}
                 else if(gui_.windows.contains(swap->window)){swap->native->graphics_present(composed);record_diagnostic("d3d11_present_local");}
                 else {publish_remote_frame(swap->window,*swap->native,composed);record_diagnostic("d3d11_present_remote");}
-                std::swap(swap->present_frame,swap->present_spare);
+                std::swap(swap->swap_fields->present_frame,swap->swap_fields->present_spare);
                 if(gpu_handoff)swap->native->graphics_handoff(*producer,shared_view);else swap->native->graphics_flush(true);
                 }
                 // Flip model 成功呈現後解除 back buffer 0 的管線綁定與 COM 強參照。
@@ -130,7 +130,7 @@
                            !entry.identity->context_type && entry.identity->device==swap->device)
                             remove_conflicts(entry.identity,buffers,{});
                 }
-                ++swap->frames;++bridge.graphics_frames;swap->present_ticks=runtime_.clock_ticks;
+                ++swap->frames;++bridge.graphics_frames;swap->swap_fields->present_ticks=runtime_.clock_ticks;
                 // 診斷：X64ARM_TRACE_GRAPHICS_STATS=1 每 600 幀輸出一次裝置的 Metal 後端統計（GPU 忙碌、CPU 等待、encoder 數），
                 // 遊戲被強制結束時也有資料；統計字串由命令執行緒代理同步後讀取。
                 static const bool trace_stats=[] {const auto* value=std::getenv("X64ARM_TRACE_GRAPHICS_STATS");return value && std::string_view(value)=="1";}();
@@ -138,8 +138,8 @@
                     std::string creations;for(const auto& [name,count]:bridge.resource_creations)creations+=name+":"+std::to_string(count)+",";
                     d3d11_stream_trace();
                     std::fprintf(stderr,"[d3d11_map] discard_calls=%llu discard_bytes=%llu no_overwrite_calls=%llu no_overwrite_bytes=%llu alias_renames=%llu alias_pairs=%llu alias_fallbacks=%llu alias_mib=%llu\n",static_cast<unsigned long long>(bridge.unmap_calls[4]),static_cast<unsigned long long>(bridge.unmap_bytes[4]),static_cast<unsigned long long>(bridge.unmap_calls[5]),static_cast<unsigned long long>(bridge.unmap_bytes[5]),static_cast<unsigned long long>(bridge.discard_aliases->renames.load()),static_cast<unsigned long long>(bridge.discard_aliases->created.load()),static_cast<unsigned long long>(bridge.discard_aliases->fallbacks.load()),static_cast<unsigned long long>(bridge.discard_aliases->bytes>>20));
-                    std::fprintf(stderr,"[d3d11_metal] frames=%llu draws=%llu draw_cache_full=%llu draw_cache_incremental=%llu destroyed_objects=%llu setter_front_hits=%llu setter_front_fallbacks=%llu draw_front_hits=%llu draw_front_fallbacks=%llu d3d11_resource_creations=%s %s\n",static_cast<unsigned long long>(bridge.graphics_frames),
-                        static_cast<unsigned long long>(bridge.graphics_draws),static_cast<unsigned long long>(bridge.draw_cache_full),static_cast<unsigned long long>(bridge.draw_cache_incremental),static_cast<unsigned long long>(bridge.destroyed_objects),static_cast<unsigned long long>(bridge.setter_front_hits),static_cast<unsigned long long>(bridge.setter_front_fallbacks),static_cast<unsigned long long>(bridge.draw_front_hits),static_cast<unsigned long long>(bridge.draw_front_fallbacks),creations.empty()?"none":creations.c_str(),producer->statistics().c_str());
+                    std::fprintf(stderr,"[d3d11_metal] frames=%llu draws=%llu repeated_updates=%llu draw_cache_full=%llu draw_cache_incremental=%llu destroyed_objects=%llu setter_front_hits=%llu setter_front_fallbacks=%llu draw_front_hits=%llu draw_front_fallbacks=%llu d3d11_resource_creations=%s %s\n",static_cast<unsigned long long>(bridge.graphics_frames),
+                        static_cast<unsigned long long>(bridge.graphics_draws),static_cast<unsigned long long>(bridge.repeated_updates),static_cast<unsigned long long>(bridge.draw_cache_full),static_cast<unsigned long long>(bridge.draw_cache_incremental),static_cast<unsigned long long>(bridge.destroyed_objects),static_cast<unsigned long long>(bridge.setter_front_hits),static_cast<unsigned long long>(bridge.setter_front_fallbacks),static_cast<unsigned long long>(bridge.draw_front_hits),static_cast<unsigned long long>(bridge.draw_front_fallbacks),creations.empty()?"none":creations.c_str(),producer->statistics().c_str());
                 }
                 graphics_close_after_present(swap->window,swap->frames,[&](std::uint64_t target){if(!gui_.windows.contains(target))return false;enqueue_gui_message({target,0,0,0x10});return true;});
             }

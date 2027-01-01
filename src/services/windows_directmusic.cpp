@@ -357,7 +357,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_directmusic(GuestState& sta
             else if(!dll && !factory && arg(1))result=0x80040110U;
             else if(!dll && !(arg(factory?1:2)&1))result=0x80040154U;
             else if(!accepts(kind,iid))result=no_interface;
-            else if(!dll && (!gui_.com_initializations.contains(threads_.current) || gui_.com_initializations.at(threads_.current)<16))result=not_initialized;
+            else if(!dll && !com_apartment(threads_.current))result=not_initialized;
             else {auto o=std::make_shared<MusicObject>();o->kind=kind;o->cls=cls;const auto p=create(o);put(out,iid==IID_IDirectMusicObject?create(o,'O'):p,bits);}
         }else{
             auto ptr=object(arg(0),service.symbol.front());auto& o=*ptr;

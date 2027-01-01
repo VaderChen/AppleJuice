@@ -334,7 +334,7 @@ const auto session_pump_video=[&](const std::shared_ptr<Object>& item,SessionMed
         else {
             const auto& sample=samples[static_cast<std::size_t>(m.next_packet)];std::vector<std::uint8_t> bytes;
             if(session_fetch(m,sample.offset,sample.size,bytes)){
-                auto packet=mf::h264_packet(bytes,m.nal_length);++m.next_packet;
+                auto packet=mf::h264_length_packet(bytes,m.nal_length);++m.next_packet;
                 m.decoding=std::async(std::launch::async,session_decode_job,m.decoder,std::move(packet),sample.time,std::uint64_t{sample.duration},m.layout,m.target,false);
             }
         }

@@ -59,8 +59,8 @@ else if(name=="MFCreateSourceReaderFromMediaSource"){
             try {
                 auto source=object(target->parent,mf::Source);
                 if(!target->file_read_active){require(!source->closed,shutdown);target->file_read_active=true;target->file_read_generation=target->generation;}
-                // ASF 來源的解多工由整個來源共用：Reader 依要求的串流索引取樣，MediaStream 依自己的串流索引取樣。
-                if(source->file_source && source->file_source->asf){
+                // 多串流來源的解多工由整個來源共用；MP4 的 MediaStream 另有自己的位置。Reader 依要求的串流索引取樣，MediaStream 依自己的串流索引取樣。
+                if(source->file_source && (target->kind==mf::Reader?source->file_source->reader_streams():source->file_source->asf!=nullptr)){
                     try{sample=target->kind==mf::Reader && target->asf_decode?asf_decoded_sample(target,source,target->request_stream,stream_index):asf_sample(source,target->kind==mf::Reader?target->request_stream:target->identifier,stream_index);}
                     // 另一條串流的讀取尚在客體 byte stream 回呼中：保留本次要求，稍後由輪詢重新派送。
                     catch(const mf::AsfBusy&){target->poll_queued=false;arg.return_to(state,0);return std::nullopt;}

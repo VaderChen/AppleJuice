@@ -10,18 +10,19 @@
             else result=1;
         }else if(!graphics_handled && symbol=="FinishCommandList"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context);
-            require(context->context_type && std::none_of(context->deferred_maps.begin(),context->deferred_maps.end(),[](const auto& entry){return entry.second.pointer!=0;}));
+            require(context->context_type && std::none_of(context->context_fields->deferred_maps.begin(),context->context_fields->deferred_maps.end(),[](const auto& entry){return entry.second.pointer!=0;}));
             // 次要命令環：FinishCommandList 是同步方法，各路徑都先等環清空；側邊佇列裡剩下的命令依序併入。
-            if(const auto* const record=context->record_stream){
+            if(const auto* const record=context->context_fields->record_stream){
                 if(record->head.load(std::memory_order_acquire)!=record->tail.load(std::memory_order_acquire))throw HostCallFault("延遲內容的命令環尚未清空就結束命令清單");
-                for(auto& item:context->side_commands)context->commands.push_back(std::move(item.second));
-                context->side_commands.clear();
+                for(auto& item:context->context_fields->side_commands)context->commands.push_back(std::move(item.second));
+                context->context_fields->side_commands.clear();
             }
             if(arg(2)){output(2);write_pointer(arg(2),0);auto list=create(Kind::CommandList,context->device);list->commands=std::move(context->commands);write_pointer(arg(2),list->root);}
-            context->commands.clear();context->deferred_maps.clear();if(!u32(1))clear_bindings(context);
+            context->commands.clear();context->context_fields->deferred_maps.clear();if(!u32(1))clear_bindings(context);
         }else if(!graphics_handled && symbol=="ExecuteCommandList"){
             graphics_handled=true;auto context=typed(arg(0),Kind::Context),list=typed(arg(1),Kind::CommandList);require(context->device==list->device);
             if(std::getenv("X64ARM_TRACE_GRAPHICS_COMMANDS"))std::fprintf(stderr,"[d3d11_commands] execute context=%llx type=%u list=%llx commands=%zu restore=%u\n",static_cast<unsigned long long>(context->root),context->context_type,static_cast<unsigned long long>(list->root),list->commands.size(),u32(2));
+            ++bridge.command_list_epoch; // 清單可能改寫任何緩衝。
             for(const auto& command:list->commands)submit(context,command);
             if(!u32(2))clear_bindings(context);
         }else if(!graphics_handled && symbol=="CreateDeviceContextState"){
@@ -48,8 +49,8 @@
             if(context->context_type)bridge.last_error="SwapDeviceContextState 不可用於延遲內容";
             else if(arg(1)){
                 auto next=typed(arg(1),Kind::ContextState);require(next->device==context->device);
-                if(!context->active_state)context->active_state=create(Kind::ContextState,context->device)->root;
-                const auto previous=context->active_state;
+                if(!context->context_fields->active_state)context->context_fields->active_state=create(Kind::ContextState,context->device)->root;
+                const auto previous=context->context_fields->active_state;
                 if(previous!=next->root){
                     auto saved=typed(previous,Kind::ContextState);hold(next->root);
                     // 使用中的狀態就在內容本身：先移到原本的狀態物件，再取出新的。繫結持有的參照跟著移動，不必逐項增減。
@@ -61,7 +62,7 @@
                         std::swap(a.strides,b.strides);std::swap(a.offsets,b.offsets);std::swap(a.stream_offsets,b.stream_offsets);std::swap(a.constant_first,b.constant_first);
                         std::swap(a.constant_count,b.constant_count);std::swap(a.linkage_constants,b.linkage_constants);std::swap(a.linkage_keys,b.linkage_keys);
                     };
-                    exchange(*saved);exchange(*next);context->fixed_bindings.reset();context->active_state=next->root;
+                    exchange(*saved);exchange(*next);context->fixed_bindings.reset();context->context_fields->active_state=next->root;
                     // 內容原本持有的參照轉給呼叫端；不取回時釋放。
                     if(arg(2))write_pointer(arg(2),previous);else release(previous);
                 }else if(arg(2)){hold(previous);write_pointer(arg(2),previous);}
@@ -75,11 +76,11 @@
                 const auto type=u32(3),usage=word(resource->desc,d.dimension==1?4:d.dimension==2?16:d.dimension==4?20:28),access=word(resource->desc,d.dimension==1?12:d.dimension==2?24:d.dimension==4?28:36);
                 require(usage==2 && access==0x10000 && (type==4 || type==5) && !u32(4) && arg(5));
                 memory.check(GuestAddress{arg(5)},pointer_size+8,Access::Write);
-                auto found=context->deferred_maps.find(key);require(found==context->deferred_maps.end() || !found->second.pointer);
-                if(type==5)require(d.dimension==1 && (d.bind&3) && found!=context->deferred_maps.end());
+                auto found=context->context_fields->deferred_maps.find(key);require(found==context->context_fields->deferred_maps.end() || !found->second.pointer);
+                if(type==5)require(d.dimension==1 && (d.bind&3) && found!=context->context_fields->deferred_maps.end());
                 const auto pitch=d.dimension==1?std::array{d.width,1U}:graphics_format_pitch(d.format,std::max(1U,d.width>>view.level),std::max(1U,d.height>>view.level));
                 const auto size=std::uint64_t{pitch[0]}*pitch[1]*std::max(1U,d.depth>>view.level);require(size && size<=512U*1024U*1024U);
-                auto& map=context->deferred_maps[key];map.view=view;map.row=pitch[0];map.image=pitch[0]*pitch[1];
+                auto& map=context->context_fields->deferred_maps[key];map.view=view;map.row=pitch[0];map.image=pitch[0]*pitch[1];
                 // 免複製更名（見 D3D11DiscardAliasPool）：WRITE_DISCARD 直接把配對交給應用程式（內容未定義，不清零）；NO_OVERWRITE 沿用同一配對。
                 // 取不到配對時照原本的錄製路徑。
                 if(type==4){
@@ -103,7 +104,7 @@
                 write_pointer(arg(5),pointer);memory.store(GuestAddress{arg(5)+pointer_size},32,map.row);memory.store(GuestAddress{arg(5)+pointer_size+4},32,map.image);
                 }
             }else{
-                const auto found=context->deferred_maps.find(key);require(found!=context->deferred_maps.end() && found->second.pointer);auto& map=found->second;
+                const auto found=context->context_fields->deferred_maps.find(key);require(found!=context->context_fields->deferred_maps.end() && found->second.pointer);auto& map=found->second;
                 // 重播時後端會換掉這個資源的內容：立即內容上的免複製更名就此停用（之後的 Map 退回複製路徑，NO_OVERWRITE 照常上傳）。
                 resource->rename_blocked=true;resource->rename_adopted=false;
                 if(map.alias && map.pointer==map.alias->pair.address){

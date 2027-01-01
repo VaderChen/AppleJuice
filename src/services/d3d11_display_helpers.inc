@@ -59,16 +59,16 @@
             return swap->adapter;
         };
         const auto set_fullscreen=[&](const std::shared_ptr<Identity>& swap,bool enabled,std::uint64_t target)->std::uint32_t{
-            if(!enabled){if(target)return invalid;if(!restore_fullscreen(swap))return 0x887a0022U;if(swap->fullscreen_output){release(swap->fullscreen_output);swap->fullscreen_output=0;}return 0;}
+            if(!enabled){if(target)return invalid;if(!restore_fullscreen(swap))return 0x887a0022U;if(swap->swap_fields->fullscreen_output){release(swap->swap_fields->fullscreen_output);swap->swap_fields->fullscreen_output=0;}return 0;}
             if(target)(void)typed(target,Kind::Output);
-            for(const auto& [pointer,item]:bridge.objects){(void)pointer;if(item.kind==Kind::SwapChain && item.identity!=swap && item.identity->fullscreen)return 0x887a0022U;}
+            for(const auto& [pointer,item]:bridge.objects){(void)pointer;if(item.kind==Kind::SwapChain && item.identity!=swap && item.identity->swap_fields->fullscreen)return 0x887a0022U;}
             const auto found=gui_.windows.find(swap->window);
             if(!native_gui_ || found==gui_.windows.end() || found->second.parent || found->second.show_command==2)return 0x887a0022U; // 尚未顯示的頂層視窗由 enter_graphics_fullscreen 顯示。
-            auto mode=native_gui_->current_display_mode();if(word(swap->desc,x86_?56:64)&2U)mode=closest_display_mode(swap->target_mode);if(!mode)return not_found;
+            auto mode=native_gui_->current_display_mode();if(word(swap->desc,x86_?56:64)&2U)mode=closest_display_mode(swap->swap_fields->target_mode);if(!mode)return not_found;
             if(!target)target=create_output(swap_adapter(swap),window_output(swap->window));else hold(target);
             if(!enter_graphics_fullscreen(*swap,mode)){release(target);return 0x887a0022U;}
             // 交換鏈的目標模式回報實際生效的顯示模式（未切換實體模式時是桌面模式），應用程式依此決定緩衝大小。
             if(const auto actual=native_gui_->current_display_mode())mode=actual;
-            const auto previous=swap->fullscreen_output;swap->fullscreen_output=target;if(previous)release(previous);
-            swap->target_mode=display_mode_bytes(*mode,word(swap->desc,16));put_word(swap->desc,x86_?48:56,0);return 0;
+            const auto previous=swap->swap_fields->fullscreen_output;swap->swap_fields->fullscreen_output=target;if(previous)release(previous);
+            swap->swap_fields->target_mode=display_mode_bytes(*mode,word(swap->desc,16));put_word(swap->desc,x86_?48:56,0);return 0;
         };

@@ -1118,7 +1118,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell(GuestState& state,Gue
         else if(!arg(0) || !output || static_cast<std::uint32_t>(arg(3))<size ||
             ((flags&16) && (flags&(8|0x800))) || ((flags&0x20000) && (flags&0x100)) ||
             ((flags&(4|32|64|0x8000)) && !(flags&0x100)) || ((flags&3) && !(flags&(0x100|0x4000))))error=87;
-        else if(!gui_.com_initializations.contains(threads_.current) || gui_.com_initializations.at(threads_.current)<16)error=0x800401f0U;
+        else if(!com_apartment(threads_.current))error=0x800401f0U;
         if(error){last_error_=error;arg.return_to(state,0);return std::nullopt;}
         memory.check(GuestAddress{output},size,Access::Write);
         const auto mask=flags&0x20000?static_cast<std::uint32_t>(memory.load(GuestAddress{output+unit+4},32)):UINT32_MAX;

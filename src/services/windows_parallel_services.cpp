@@ -1,3 +1,4 @@
+#include "file_read_prefetch.hpp"
 #include "key_state.hpp"
 #include "procedure_address_cache.hpp"
 #include "crt_random.hpp"
@@ -1195,7 +1196,7 @@ unsigned WindowsServices::vulkan_fast_stub_kind(std::uint64_t rip) const noexcep
             try{
                 for(const auto& [name,kind]:names){
                     if(!(kind==11?descriptors:commands))continue;
-                    const auto address=resolve("vulkan-1.dll",name).value;
+                    const auto address=resolve_service("vulkan-1.dll",name,false,false).value; // 服務入口，不是客體常式的位址
                     if(!address)continue;
                     table[n++]={address,kind};lowest=std::min(lowest,address);highest=std::max(highest,address);
                 }
@@ -1252,7 +1253,8 @@ bool WindowsServices::parallel_service_static(GuestAddress address) const noexce
     if(x86_)if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,address);runtime && d3dx_math_worker_service(*runtime,true))return true;
     if(!x86_)if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,address);runtime &&
        (dsound_worker_symbol(*runtime) || xaudio_worker_symbol(*runtime) || d3dx_math_worker_service(*runtime) || (d3d9_worker_enabled() && runtime->family=="internal-d3d9") ||
-        (pipe_peek_worker_enabled() && runtime->family=="kernel32.dll" && runtime->symbol=="PeekNamedPipe")))return true;
+        (pipe_peek_worker_enabled() && runtime->family=="kernel32.dll" && runtime->symbol=="PeekNamedPipe") ||
+        (file_read_prefetch::ring_enabled() && runtime->family=="kernel32.dll" && runtime->symbol=="SubmitIoRing")))return true;
     if(!x86_ && cng_hash_worker_enabled())if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,address);runtime &&
        runtime->family=="bcrypt.dll" && detail::cng_hash_worker_symbol(runtime->symbol))return true;
     if(!x86_ && detail::worker_vectored_enabled())if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,address);runtime &&
@@ -1648,7 +1650,7 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
             const auto stack=memory.native_window(GuestAddress{state.reg(Gpr::Rsp)},1);
             if(stack.data && stack.after>=8 && vulkan_worker_ready() &&
                vulkan_fast_command(memory,state.reg(Gpr::Rcx),state.reg(Gpr::Rdx),state.reg(Gpr::R8),state.reg(Gpr::R9),kind,
-                                   static_cast<const std::uint8_t*>(stack.data),stack.after)){
+                                   static_cast<const std::uint8_t*>(stack.data),stack.after,kind==11?vulkan_descriptor_ring(state,memory):0)){
                 std::uint64_t return_address=0;std::memcpy(&return_address,stack.data,8);
                 state.rip=GuestAddress{return_address};state.reg(Gpr::Rsp)+=8;state.rep_compare={};return true;
             }
@@ -1830,6 +1832,12 @@ bool WindowsServices::invoke_parallel_service_impl(GuestState& state,GuestMemory
         }catch(const MemoryFault&){count_scope.accepted=false;return false;}catch(const HostCallFault&){count_scope.accepted=false;return false;}
         catch(const std::runtime_error&){count_scope.accepted=false;return false;}
         state.rep_compare={};return true;
+    }
+    if(!x86_ && file_read_prefetch::ring_enabled())if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,state.rip);runtime && runtime->family=="kernel32.dll" && runtime->symbol=="SubmitIoRing"){
+        // 只在映射鎖外完成讀取作業的宿主讀取，完成項目、事件與返回值一律由協調者處理（見 ioring_submit_prefetch）。
+        try{ioring_submit_prefetch(state,memory,mapping_guard);}
+        catch(const MemoryFault&){}catch(const HostCallFault&){}catch(const std::bad_alloc&){}
+        count_scope.accepted=false;return false;
     }
     if(!x86_)if(const auto* runtime=detail::runtime_stub_descriptor(stub_base_,state.rip);runtime && xaudio_worker_symbol(*runtime)){
         // 語音參數設定與 CommitChanges（見 invoke_xaudio_worker）；資格不符或記憶體錯誤交回協調者重做。
@@ -2959,6 +2967,7 @@ thread_arguments:
             const auto same_object=detail::semaphore_waiter_matcher(runtime_.wait_objects,object->second,first);
             // 執行緒池登記的等待與等待完成封包只在完整排程輪詢，交回協調者；一般執行緒等待改由協調者稍後解析（complete_with_resolve）。
             for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return false;}
+            if(threadpool_wait_targets(same_object))return false;
             for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return false;}
             // 等待者分兩種：停駐在自己 slot 上的（slot 原地等，解析後立即繼續）與已離開 slot 的（解析後還要等重新分派 slot）。
             bool off_slot=false;
@@ -3178,6 +3187,7 @@ thread_arguments:
                 };
                 if(object_waited(same_object))return refuse(1);
                 for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return refuse(2);}
+                if(threadpool_wait_targets(same_object))return refuse(2);
                 for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return refuse(3);}
                 previous=event->second.signaled();
                 event->second.shared_event->set(true);
@@ -3198,6 +3208,7 @@ thread_arguments:
             };
             // 執行緒池登記的等待與等待完成封包只在完整排程輪詢，交回協調者。
             for(const auto& [id,wait]:registered_waits_){(void)id;if(same_object(wait.target))return refuse(2);}
+            if(threadpool_wait_targets(same_object))return refuse(2);
             for(const auto& [id,wait]:wait_completion_packets_){(void)id;if(wait.phase==WaitCompletionPacketState::Phase::Armed && same_object(wait.target))return refuse(3);}
             // 有執行緒在等：與號誌釋放相同，等待者都停駐在自己的 slot（或有空 slot）時在 worker 設為已觸發並回報 CompletedResolve，
             // 由協調者稍後解析等待（自動重設事件在解析時由等待者取用）；等待者已離開 slot 且 slot 全滿時交回協調者同步喚醒。

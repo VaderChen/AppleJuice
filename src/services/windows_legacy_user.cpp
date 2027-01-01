@@ -161,7 +161,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_legacy_user(GuestState& sta
         if(name=="OleDestroyMenuDescriptor"){if(arg(0))(void)nested_service(state,memory,"kernel32.dll","GlobalFree",{arg(0)});return finish(0);}
         if(name=="CoLockObjectExternal"){
             if(!arg(0))return finish(0x80070057U);
-            const auto initialized=gui_.com_initializations.find(threads_.current);if(initialized==gui_.com_initializations.end() || initialized->second<16)return finish(0x800401f0U);
+            if(!com_apartment(threads_.current))return finish(0x800401f0U);
             const auto vtable=memory.load(GuestAddress{arg(0)},static_cast<std::uint8_t>(unit*8));auto& count=gui_.com_external_locks[arg(0)];
             if(arg(1)){if(count==UINT32_MAX)return finish(0x8007000eU);if(count++==0)return callbacks({{memory.load(GuestAddress{vtable+unit},static_cast<std::uint8_t>(unit*8)),{arg(0)}}},0);return finish(0);}
             if(!count){gui_.com_external_locks.erase(arg(0));return finish(0);}

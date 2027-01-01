@@ -24,12 +24,12 @@
             processor->info_pointer=info_pointer;
             processor->options=std::move(options);
             const auto id=create(Kind::DataProcessor,device_pointer);
-            id->data_processor=std::move(processor);
+            id->effect_fields->data_processor=std::move(processor);
             write_pointer(arg(out),id->root);
         }else if(symbol.starts_with("DataProcessor")){
             graphics_handled=true;
             const auto id=typed(arg(0),Kind::DataProcessor);
-            auto& processor=*id->data_processor;
+            auto& processor=*id->effect_fields->data_processor;
             if(symbol=="DataProcessorProcess"){
                 processor.decoded.reset();
                 require(arg(1) && arg(2)<=512U*1024U*1024U);

@@ -20,7 +20,7 @@
             for(const auto address:outputs)if(address)memory.check(GuestAddress{address},output_size,Access::Write);
 
             auto& native=*context->native;
-            auto accumulated=sh_project_cube_metal(native,texture->resource,order,device->sh_cube_shaders);
+            auto accumulated=sh_project_cube_metal(native,texture->resource,order,device->context_fields->sh_cube_shaders);
             if(accumulated)record_diagnostic("d3dx_sh_project_metal");
             else{
                 ShCubeProjection projection(order,ShCubeProjection::Weighting::NormalizedDifferential);

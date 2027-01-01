@@ -41,7 +41,8 @@ const auto movie_media_type=[&](const mf::Mp4Track& track){
     return p;
 };
 const auto movie_source_create=[&](std::shared_ptr<FileSourceState> file,std::uint64_t external){
-    const auto movie=file->movie;const auto p=make(mf::Source),presentation=make(mf::Presentation);
+    const auto movie=file->movie;if(file->container==mf::SourceContainer::Mp4)file->tracks=std::make_shared<mf::Mp4Demux>(movie->tracks.size());
+    const auto p=make(mf::Source),presentation=make(mf::Presentation);
     auto source=object(p,mf::Source);source->file_source=std::move(file);source->parent=external;hold(external);source->children={presentation};
     auto pd=object(presentation,mf::Presentation);
     for(const auto& track:movie->tracks){
@@ -54,7 +55,7 @@ const auto movie_source_create=[&](std::shared_ptr<FileSourceState> file,std::ui
 const auto movie_sample=[&](const std::shared_ptr<Object>& source,Object& stream){
     const auto& file=*source->file_source;const auto& track=file.movie->tracks.at(stream.identifier);
     if(stream.read_frames>=track.samples.size())return UINT64_C(0);
-    const auto& packet=track.samples[static_cast<std::size_t>(stream.read_frames)];const auto bytes=source_bytes(file,packet.offset,packet.size);
+    const auto& packet=track.samples[static_cast<std::size_t>(stream.read_frames)];const auto bytes=mf::mp4_native_sample(track,source_bytes(file,packet.offset,packet.size));
     const auto sample=bytes_sample(bytes,std::bit_cast<std::uint64_t>(packet.time),std::uint64_t{packet.duration});
     if(packet.key)set(*object(sample,mf::Sample),mf::MFSampleExtension_CleanPoint,value32(1));
     ++stream.read_frames;return sample;

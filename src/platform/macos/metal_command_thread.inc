@@ -20,6 +20,15 @@ std::uint64_t metal_upload_pending(NativeOpenGlContext&);
 void metal_upload_order(NativeOpenGlContext&,std::uint64_t);
 bool metal_indirect_count_shapes(std::span<const GraphicsIndirectCountMask>,const GraphicsResource*);
 bool metal_occlusion_resolve_shape(std::span<const GraphicsOcclusionQuery>,const GraphicsResource*,std::uint64_t);
+bool metal_predicate_shape(const GraphicsResource*,std::uint32_t,const GraphicsResource*);
+bool metal_predicated_write_shape(const GraphicsPredicatedWrite&,const GraphicsResource*);
+bool metal_predicated_clear(const GraphicsView&,const std::array<std::uint32_t,4>&,bool,GraphicsPredicatedWrite&);
+// 已在共用切片上的常數緩衝的寫入快路徑（定義於 metal_programmable.inc）；回傳否表示要走一般寫入。
+bool metal_write_resident_constant(NativeOpenGlContext&,GraphicsResource&,std::span<const std::uint8_t>,std::uint32_t first,std::uint32_t count,bool in_place);
+// 排入端直接寫入切片（見 MetalConstantLoans）：備妥借出的區塊、收回寫滿的區塊、採用切片。都只由命令執行緒呼叫。
+std::shared_ptr<MetalConstantChunk> metal_lend_constant_chunk(NativeOpenGlContext&);
+void metal_close_constant_chunk(NativeOpenGlContext&,std::shared_ptr<MetalConstantChunk>);
+bool metal_adopt_constant_slice(NativeOpenGlContext&,GraphicsResource&,const std::shared_ptr<MetalConstantChunk>&,std::uint32_t at);
 class MetalCommandThread final:public NativeOpenGlContext {
 public:
     explicit MetalCommandThread(std::shared_ptr<NativeOpenGlContext> inner,std::function<void(const std::string&)> on_error={}):
@@ -39,7 +48,8 @@ public:
     bool graphics_reached(std::uint64_t ticket)const noexcept override {return on_worker() || completed_.load(std::memory_order_acquire)>=ticket;}
     // park 為否時只短暫自旋，尚未完成就回報否，由呼叫端決定是否繼續排入。
     bool graphics_wait(std::uint64_t ticket,bool park=true) override {
-        if(on_worker())return true;
+        if(on_worker() || completed_.load(std::memory_order_acquire)>=ticket)return true;
+        const EventWaiter hurry{hurry_};
         for(unsigned i=0;i<20000;++i){
             if(completed_.load(std::memory_order_acquire)>=ticket)return true;
             if(compiling_.load(std::memory_order_acquire))return false;
@@ -49,9 +59,10 @@ public:
         }
         if(!park)return completed_.load(std::memory_order_acquire)>=ticket;
         // 先取事件序號再看狀態：完成序號與編譯狀態都在遞增事件序號之前發布，不會遺失通知。
+        const EventWaiter waiter{event_waiters_};
         for(;;){
             const auto event=events_.load(std::memory_order_acquire);
-            if(completed_.load(std::memory_order_acquire)>=ticket)return true;
+            if(completed_.load(std::memory_order_seq_cst)>=ticket)return true;
             if(compiling_.load(std::memory_order_acquire))return false;
             events_.wait(event,std::memory_order_acquire);
         }
@@ -61,11 +72,136 @@ public:
         auto* owner=current_instance();if(!owner || owner->inner_.get()!=&inner || owner->compiling_.load(std::memory_order_relaxed)==value)return;
         owner->compiling_.store(value,std::memory_order_release);owner->note_event();
     }
+    // 小型緩衝寫入（多半是逐次繪製的常數）：內容直接放在工作裡，只帶資源與範圍，不另外配置內容，也不複製整份 view。
+    // 每次繪製前常連續更新數個常數緩衝；佇列最後一筆若仍是還沒取走的寫入批次就附加進去，不再每次各走一筆工作
+    //（一次配置、一次完成通知）。批次內依序執行，中間沒有其他工作，順序與逐筆排入相同；票號沿用該批次。
+    // X64ARM_METAL_JOIN_WRITES=0 改回一筆工作一次寫入。
+    // 單筆上限：整份改寫的常數緩衝多半不超過 4 KiB（D3D11 單一階段可見的上限是 64 KiB），都放進批次；更大的內容仍各自配置。
+    // X64ARM_METAL_SMALL_WRITE_BYTES=<位元組>（16～4096）供同引擎對照。
+    static constexpr std::size_t small_write_most=4096;
+    static std::size_t small_write_bytes(){
+        static const std::size_t value=[] {const auto* text=std::getenv("X64ARM_METAL_SMALL_WRITE_BYTES");
+            return text && *text?std::clamp<std::size_t>(std::strtoull(text,nullptr,10),16,small_write_most):small_write_most;}();
+        return value;
+    }
+    enum class SmallWriteKind:std::uint8_t {Plain,Discard,Unused,NoOverwrite,Release,Slice}; // Slice：內容已在借出的區塊，first 是位移、count 是長度
+    // 每筆的標頭與內容相鄰：多數寫入整筆落在一條快取線，命令執行緒依序讀取一段連續記憶體。
+    // 常更新的緩衝由 retained_ 保活，這裡只帶原始指標；owner 非空時由這一筆自己保活（Release 只為了在此時放掉它）。
+    struct SmallWrite {std::shared_ptr<GraphicsResource> owner;GraphicsResource* resource{};std::uint32_t first{},count{},size{};SmallWriteKind kind{};};
+    struct alignas(128) SmallWriteBatch {
+        // 放得下兩筆最大的寫入；整體大小避開 16 KiB 的整數倍，輪流使用的批次才不會全部落在相同的快取組。
+        static constexpr unsigned header=(sizeof(SmallWrite)+15U)&~15U,capacity=2*(small_write_most+header)+1024;
+        unsigned used{},done{};alignas(16) std::array<std::byte,capacity> storage;
+        SmallWriteBatch() noexcept {} // storage 不清零
+        SmallWriteBatch(const SmallWriteBatch&)=delete;
+        SmallWriteBatch& operator=(const SmallWriteBatch&)=delete;
+        ~SmallWriteBatch(){run([](SmallWrite&,std::span<const std::uint8_t>){});}
+        static unsigned footprint(std::size_t size) noexcept {return (header+static_cast<unsigned>(size)+15U)&~15U;}
+        // 一筆寫入最多另帶一筆 Release。
+        bool fits(std::size_t size)const noexcept {return capacity-used>=footprint(size)+footprint(0);}
+        void add(SmallWrite&& item,std::span<const std::uint8_t> data) noexcept {
+            auto* const at=storage.data()+used;item.size=static_cast<std::uint32_t>(data.size());
+            ::new(static_cast<void*>(at)) SmallWrite{std::move(item)};
+            if(!data.empty())std::memcpy(at+header,data.data(),data.size());
+            used+=footprint(data.size());
+        }
+        // 依序處理並銷毀每一筆；處理函式不可拋出例外。
+        template<class Work> void run(const Work& work) noexcept {
+            while(done<used){
+                auto* const at=storage.data()+done;auto& item=*std::launder(reinterpret_cast<SmallWrite*>(at));
+                done+=footprint(item.size);work(item,std::span<const std::uint8_t>{reinterpret_cast<const std::uint8_t*>(at+header),item.size});
+                std::destroy_at(&item);
+            }
+            used=done=0;
+        }
+    };
+    // 命令執行緒：切片屬於較後面的區塊，表示前面借出的都已寫滿，收回並補上新的。
+    void adopt_slice(const SmallWrite& item,std::span<const std::uint8_t> payload){
+        MetalConstantChunk* chunk=nullptr;std::memcpy(&chunk,payload.data(),sizeof(chunk));
+        bool refill=false;
+        while(loans_.lent.front().get()!=chunk){metal_close_constant_chunk(*inner_,std::move(loans_.lent.front()));loans_.lent.pop_front();refill=true;}
+        if(!metal_adopt_constant_slice(*inner_,*item.resource,loans_.lent.front(),item.first)){
+            GraphicsView target;target.resource=item.resource->shared_from_this();
+            inner_->graphics_write_discard(target,std::span<const std::uint8_t>{chunk->bytes+item.first,item.count},0,0);
+        }
+        if(refill)lend_chunks();
+    }
+    void lend_chunks(){
+        while(loans_.lent.size()<MetalConstantLoans::target){
+            auto chunk=metal_lend_constant_chunk(*inner_);if(!chunk)return;
+            loans_.lent.push_back(chunk);const auto lock=lock_queue();loans_.ready.push_back(std::move(chunk));
+        }
+    }
+    // 呼叫端持佇列鎖。反覆更新同幾個緩衝時，參照計數會被排入端與命令執行緒輪流加減，每次都要把快取線搶回來；
+    // 改由這張表保活，被其他緩衝換下來時才以一筆 Release 依序交給命令執行緒釋放（先前用到它的寫入都排在前面）。
+    void append_write(SmallWriteBatch& batch,const std::shared_ptr<GraphicsResource>& resource,std::uint32_t first,std::uint32_t count,std::span<const std::uint8_t> data,SmallWriteKind kind) noexcept {
+        SmallWrite item{nullptr,resource.get(),first,count,0,kind};
+        // 大緩衝不保活：應用程式釋放後要能立即收回。
+        if(resource->desc.width>65536)item.owner=resource;
+        else{
+            const auto bits=reinterpret_cast<std::uintptr_t>(item.resource);auto& kept=retained_[((bits>>4)^(bits>>12)^(bits>>20))&(retained_.size()-1)];
+            if(kept.get()!=item.resource){
+                if(kept){batch.add({std::move(kept),nullptr,0,0,0,SmallWriteKind::Release},{});retained_replaced_.store(retained_replaced_.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);}
+                kept=resource;
+            }
+        }
+        batch.add(std::move(item),data);
+    }
+    void perform(const GraphicsView& view,std::span<const std::uint8_t> data,SmallWriteKind kind){
+        switch(kind){
+        case SmallWriteKind::Plain:inner_->graphics_write(view,data,0,0);break;
+        case SmallWriteKind::Discard:inner_->graphics_write_discard(view,data,0,0);break;
+        case SmallWriteKind::Unused:inner_->graphics_write_unused(view,data);break;
+        case SmallWriteKind::NoOverwrite:inner_->graphics_write_no_overwrite(view,data,0,0);break;
+        case SmallWriteKind::Release:case SmallWriteKind::Slice:break;
+        }
+    }
+    bool post_buffer_write(const GraphicsView& view,std::span<const std::uint8_t> data,SmallWriteKind kind,const char* operation=__builtin_FUNCTION()){
+        return post_buffer_write(view.resource,view.first,view.count,data,kind,operation);
+    }
+    bool post_buffer_write(const std::shared_ptr<GraphicsResource>& resource,std::uint32_t first,std::uint32_t count,std::span<const std::uint8_t> data,SmallWriteKind kind,const char* operation=__builtin_FUNCTION()){
+        if(!resource || resource->desc.dimension!=1 || data.empty())return false;
+        // 常數緩衝的整份改寫：直接寫進借來的共用區塊。
+        const auto width=resource->desc.width;
+        const bool whole=(kind==SmallWriteKind::Plain || kind==SmallWriteKind::Discard) && resource->desc.bind==4 && !first && (!count || count==width) &&
+            data.size()>=width && width>=MetalConstantLoans::smallest() && width<=32768 && !on_worker() && (metal_constant_modes().load(std::memory_order_relaxed)&2U);
+        if(!whole && data.size()>small_write_bytes())return false;
+        if(on_worker()){note_cross_instance(operation);GraphicsView view;view.resource=resource;view.first=first;view.count=count;perform(view,data,kind);return true;}
+        bool wake=false;
+        {
+            const auto lock=lock_queue();
+            MetalConstantChunk* chunk=nullptr;
+            // 只在編碼端落後時代寫：搬進冷記憶體的成本落在有空檔的一端。
+            if(whole && queue_.size()>=MetalConstantLoans::backlog()){
+                const auto [target,at]=loans_.write(data.first(width));
+                if(target){chunk=target;first=at;count=width;kind=SmallWriteKind::Slice;data={reinterpret_cast<const std::uint8_t*>(&chunk),sizeof(chunk)};}
+            }
+            if(!chunk && data.size()>small_write_bytes())return false;
+            // 佇列裡有尚未取走的工作時，命令執行緒必定醒著或已被喚醒，附加不必再通知。
+            if(join_writes_ && !queue_.empty() && queue_.back().writes && queue_.back().writes->fits(data.size())){
+                append_write(*queue_.back().writes,resource,first,count,data,kind);writes_joined_.store(writes_joined_.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);return true;
+            }
+            std::unique_ptr<SmallWriteBatch> batch;
+            if(spare_writes_.empty())batch=std::make_unique<SmallWriteBatch>();
+            else{batch=std::move(spare_writes_.back());spare_writes_.pop_back();}
+            append_write(*batch,resource,first,count,data,kind);
+            // 每個批次順便看一格：只剩這張表持有的緩衝依序釋放。
+            if(auto& kept=retained_[retained_sweep_++&(retained_.size()-1)];kept && kept.use_count()==1 && kept.get()!=resource.get())batch->add({std::move(kept),nullptr,0,0,0,SmallWriteKind::Release},{});
+            queue_.emplace_back(std::function<void()>{},operation,nullptr,std::move(batch));queued_.store(++submitted_,std::memory_order_release);wake=sleeping_;
+        }
+        if(wake)cv_.notify_one();
+        return true;
+    }
     // 非同步：只依呼叫當下的參數，資料在排入時複製。
     void graphics_write(const GraphicsView& view,std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image) override {
+        if(post_buffer_write(view,data,SmallWriteKind::Plain))return;
         post([this,view,bytes=std::vector<std::uint8_t>(data.begin(),data.end()),row,image]{inner_->graphics_write(view,bytes,row,image);});
     }
+    void graphics_write_bytes(const std::shared_ptr<GraphicsResource>& resource,std::span<const std::uint8_t> data,bool discard) override {
+        if(!post_buffer_write(resource,0,0,data,discard?SmallWriteKind::Discard:SmallWriteKind::Plain))NativeOpenGlContext::graphics_write_bytes(resource,data,discard);
+    }
     void graphics_write_discard(const GraphicsView& view,std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image) override {
+        if(post_buffer_write(view,data,SmallWriteKind::Discard))return;
         // 大緩衝的整份 DISCARD：在呼叫端直接寫進新 backing，命令執行緒只換手（見 metal_discard_stage）。
         if(const id<MTLBuffer> staged=metal_discard_stage(*inner_,view,data)){post([this,view,staged]{metal_adopt_discard(*inner_,view,staged);});return;}
         post([this,view,bytes=std::vector<std::uint8_t>(data.begin(),data.end()),row,image]{inner_->graphics_write_discard(view,bytes,row,image);});
@@ -76,9 +212,11 @@ public:
         post([this,copy=std::move(copy),bytes=std::move(bytes),index=std::vector<std::uint32_t>(indices.begin(),indices.end())]{inner_->graphics_write_scattered(index,copy);});
     }
     void graphics_write_unused(const GraphicsView& view,std::span<const std::uint8_t> data) override {
+        if(post_buffer_write(view,data,SmallWriteKind::Unused))return;
         post([this,view,bytes=std::vector<std::uint8_t>(data.begin(),data.end())]{inner_->graphics_write_unused(view,bytes);});
     }
     void graphics_write_no_overwrite(const GraphicsView& view,std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image) override {
+        if(post_buffer_write(view,data,SmallWriteKind::NoOverwrite))return;
         post([this,view,bytes=std::vector<std::uint8_t>(data.begin(),data.end()),row,image]{inner_->graphics_write_no_overwrite(view,bytes,row,image);});
     }
     void graphics_write_region(const GraphicsView& view,std::span<const std::uint8_t> data,std::uint32_t row,std::uint32_t image,std::array<std::uint32_t,6> region) override {
@@ -154,6 +292,19 @@ public:
         post([this,copy=std::vector<GraphicsIndirectCountMask>(masks.begin(),masks.end()),target]{
             if(!inner_->graphics_indirect_count_masks(copy,target))throw std::invalid_argument("間接計數遮罩形狀不一致");});
         return true;
+    }
+    bool graphics_predicate(const std::shared_ptr<GraphicsResource>& source,std::uint32_t offset,bool skip_when_zero,const std::shared_ptr<GraphicsResource>& target) override {
+        if(!metal_predicate_shape(source.get(),offset,target.get()))return false;
+        post([this,source,offset,skip_when_zero,target]{if(!inner_->graphics_predicate(source,offset,skip_when_zero,target))throw std::invalid_argument("述詞形狀不一致");});
+        return true;
+    }
+    bool graphics_predicated_write(const GraphicsPredicatedWrite& write,const std::shared_ptr<GraphicsResource>& predicate) override {
+        if(!metal_predicated_write_shape(write,predicate.get()))return false;
+        post([this,write,predicate]{if(!inner_->graphics_predicated_write(write,predicate))throw std::invalid_argument("述詞寫入形狀不一致");});
+        return true;
+    }
+    bool graphics_predicated_clear_unordered(const GraphicsView& view,std::array<std::uint32_t,4> values,bool floating,const std::shared_ptr<GraphicsResource>& predicate) override {
+        GraphicsPredicatedWrite write;return metal_predicated_clear(view,values,floating,write) && graphics_predicated_write(write,predicate);
     }
     bool graphics_resolve_occlusion(std::span<const GraphicsOcclusionQuery> queries,const std::shared_ptr<GraphicsResource>& destination,std::uint64_t offset,bool binary) override {
         if(!metal_occlusion_resolve_shape(queries,destination.get(),offset))return false;
@@ -346,7 +497,8 @@ public:
             " metal_command_sync_until_waits="+std::to_string(until_count)+" metal_command_sync_until_wait_ns="+std::to_string(until_ns)+
             " metal_command_sync_full_waits="+std::to_string(full_count)+" metal_command_sync_full_wait_ns="+std::to_string(full_ns)+
             " metal_command_busy_ns="+std::to_string(busy_ns_.load(std::memory_order_relaxed))+" metal_command_tasks="+std::to_string(completed_.load(std::memory_order_relaxed))+
-            " metal_command_batches="+std::to_string(batches_.load(std::memory_order_relaxed))+operation_statistics()+"\n";
+            " metal_command_idle_ns="+std::to_string(idle_ns_.load(std::memory_order_relaxed))+" metal_command_batches="+std::to_string(batches_.load(std::memory_order_relaxed))+" metal_command_writes_joined="+std::to_string(writes_joined_.load(std::memory_order_relaxed))+" metal_command_retained_replaced="+std::to_string(retained_replaced_.load(std::memory_order_relaxed))+
+            operation_statistics()+"\n";
     }
     std::string capture(const std::filesystem::path& path) override {graphics_sync();return inner_->capture(path);}
     GraphicsView graphics_drawable(bool depth) override {graphics_sync();return inner_->graphics_drawable(depth);}
@@ -416,6 +568,7 @@ private:
                         metal_stall_note("command_sync",elapsed/1000,callers.c_str());
                     }}
             } wait_stat{waits,wait_begin};
+            const EventWaiter hurry{hurry_};
             // 繪製編碼通常數微秒內完成：先短暫自旋，避免每次同步都經 futex。
             for(unsigned i=0;i<20000 && completed_.load(std::memory_order_acquire)<target;++i)
 #if defined(__aarch64__)
@@ -426,9 +579,10 @@ private:
             if(completed_.load(std::memory_order_acquire)<target){
                 if(native_ticket_wait_){
                     // 等已發布的完成序號，避免與排入、取出工作共用佇列鎖。
+                    const EventWaiter waiter{event_waiters_};
                     for(;;){
                         const auto event=events_.load(std::memory_order_acquire);
-                        if(completed_.load(std::memory_order_acquire)>=target)break;
+                        if(completed_.load(std::memory_order_seq_cst)>=target)break;
                         events_.wait(event,std::memory_order_acquire);
                     }
                 }else{
@@ -443,6 +597,13 @@ private:
             if(error)std::rethrow_exception(error);
         }
     }
+    struct EventWaiter {
+        std::atomic<unsigned>& count;
+        explicit EventWaiter(std::atomic<unsigned>& value) noexcept:count(value){count.fetch_add(1,std::memory_order_seq_cst);}
+        EventWaiter(const EventWaiter&)=delete;
+        EventWaiter& operator=(const EventWaiter&)=delete;
+        ~EventWaiter(){count.fetch_sub(1,std::memory_order_release);}
+    };
     // 完成序號或編譯狀態改變時遞增並喚醒等待者；只有命令執行緒寫入。
     void note_event() noexcept {events_.store(events_.load(std::memory_order_relaxed)+1,std::memory_order_release);events_.notify_all();}
     // 佇列鎖只保護數十奈秒的存取。排入與取出速度相近時雙方常同時碰到，直接等待會進核心睡眠，喚醒比工作本身久得多；先短暫自旋。
@@ -474,9 +635,11 @@ private:
         // 新進工作一律排在本批之後；停止時也要處理完本批及已經排入的下一批。
         auto& batch=active_batch_;
         std::uint64_t completed=0,batches=0;
+        std::vector<std::unique_ptr<SmallWriteBatch>> used_writes;used_writes.reserve(spare_write_limit); // 執行完的寫入批次，下次取工作時交回重用。
         for(;;){
             if(batch.empty()){
                 auto lock=lock_queue();
+                const auto empty_from=queue_.empty()?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
                 // 同成品診斷對照專用；正常執行不輪詢空佇列。
                 if(legacy_idle_spin_ && queue_.empty()){
                     lock.unlock();
@@ -500,7 +663,21 @@ private:
 #endif
                         if(!(i&63U) && std::chrono::steady_clock::now()>=deadline)break;
                     }
-                    lock.lock();
+                    // 排入端比較慢時，逐件搶走會讓佇列鎖與序號的快取線每筆來回一次，拖慢的正是排入端。看到第一筆後再等一小段時間湊成一批；
+                    // 有人在等完成序號就立刻開始。X64ARM_METAL_GATHER_US=0 關閉。
+                    static const bool alternate=std::getenv("X64ARM_METAL_GATHER_ALTERNATE")!=nullptr; // 對照用：每 10 秒切換
+                    if(gather_ns_ && !(alternate && (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/10000000000ULL&1U)) && queued_.load(std::memory_order_acquire)!=completed){
+                        const auto until=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+gather_ns_;
+                        while(queued_.load(std::memory_order_relaxed)-completed<gather_tasks && !hurry_.load(std::memory_order_relaxed) && !event_waiters_.load(std::memory_order_relaxed) &&
+                              !stop_requested_.load(std::memory_order_acquire) && clock_gettime_nsec_np(CLOCK_UPTIME_RAW)<until)
+                            for(unsigned pause=0;pause<16;++pause)
+#if defined(__aarch64__)
+                                asm volatile("isb");
+#else
+                                ;
+#endif
+                    }
+                    lock=lock_queue(); // 序號在排入端還持鎖時就看得到，直接等待幾乎每次都會睡進核心。
                 }
                 // 佇列檢查、睡眠標記與 post 的喚醒判定共用 mutex，避免遺失通知。
                 // 空佇列直接等待；停止時仍依序完成已排入的命令。
@@ -508,37 +685,55 @@ private:
                 while(queue_.empty() && !stopping_){sleeping_=true;cv_.wait(lock);sleeping_=false;}
                 if(idle_from!=0.0)if(const auto until=gpu_timeline_now();until-idle_from>=1e-4)std::fprintf(gpu_timeline(),"Q %p %.6f %.6f\n",static_cast<void*>(this),idle_from,until);
                 if(queue_.empty())return;
-                batch.swap(queue_);
+                batch.swap(queue_);if(empty_from)idle_ns_.store(idle_ns_.load(std::memory_order_relaxed)+clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-empty_from,std::memory_order_relaxed);
+                while(!used_writes.empty() && spare_writes_.size()<spare_write_limit){spare_writes_.push_back(std::move(used_writes.back()));used_writes.pop_back();}
                 batches_.store(++batches,std::memory_order_relaxed);
+                const bool lend=std::exchange(loans_.wanted,false);
+                if(lend){lock.unlock();lend_chunks();}
             }
             auto& pending=batch.front();
             const auto operation=pending.operation;
             // 忙碌時間（執行工作，不含等待佇列）：診斷用，只在提交追蹤或繪製計時開啟時量測。
             static const bool timing=std::getenv("X64ARM_TRACE_D3D12_SUBMIT") || std::getenv("X64ARM_TRACE_METAL_DRAW_TIME") || metal_stall_threshold_us();
             const auto task_start=timing || gpu_timeline()?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
-            try{pending.run();}
-            catch(const std::exception& error){
-                if(on_error_)on_error_(error.what());
-                else{std::lock_guard lock(mutex_);if(!error_)error_=std::current_exception();failed_.store(true,std::memory_order_release);}
-            }
-            catch(...){
-                if(on_error_)on_error_("未知例外");
-                else{std::lock_guard lock(mutex_);if(!error_)error_=std::current_exception();failed_.store(true,std::memory_order_release);}
-            }
+            const auto guarded=[this](const auto& work){
+                try{work();}
+                catch(const std::exception& error){
+                    if(on_error_)on_error_(error.what());
+                    else{std::lock_guard lock(mutex_);if(!error_)error_=std::current_exception();failed_.store(true,std::memory_order_release);}
+                }
+                catch(...){
+                    if(on_error_)on_error_("未知例外");
+                    else{std::lock_guard lock(mutex_);if(!error_)error_=std::current_exception();failed_.store(true,std::memory_order_release);}
+                }
+            };
+            if(pending.writes){
+                // 每次寫入的失敗各自回報，不影響同批其他寫入；資源在寫入後立即釋放。
+                pending.writes->run([&](SmallWrite& item,std::span<const std::uint8_t> bytes){
+                    if(item.kind==SmallWriteKind::Release)return;
+                    if(item.kind==SmallWriteKind::Slice){guarded([&]{adopt_slice(item,bytes);});return;}
+                    guarded([&]{
+                        if(item.kind!=SmallWriteKind::Unused && metal_write_resident_constant(*inner_,*item.resource,bytes,item.first,item.count,item.kind==SmallWriteKind::NoOverwrite))return;
+                        GraphicsView target;target.resource=item.resource->shared_from_this();target.first=item.first;target.count=item.count;perform(target,bytes,item.kind);
+                    });
+                });
+                if(used_writes.size()<spare_write_limit)used_writes.push_back(std::move(pending.writes));
+            }else guarded(pending.run);
             // 釋放這筆工作保留的物件後才發布票號。仍逐筆喚醒等待快照的呼叫端。
             batch.pop_front();
             if(gpu_timeline())if(const auto until=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);until-task_start>=200000)
                 std::fprintf(gpu_timeline(),"K %p %.6f %.6f %s\n",static_cast<void*>(this),static_cast<double>(task_start)*1e-9,static_cast<double>(until)*1e-9,operation?operation:"none");
             if(task_start && timing){const auto spent=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-task_start;busy_ns_.fetch_add(spent,std::memory_order_relaxed);count_operation(operation?operation:"none",spent);metal_stall_note("encoder_task",spent/1000,operation);}
-            completed_.store(++completed,std::memory_order_release);
-            note_event();
+            // 發布序號後再看有沒有人要睡：等待者先登記再重看序號，兩邊至少有一邊看得到對方。沒有人等時不動事件序號，也不查喚醒表。
+            completed_.store(++completed,std::memory_order_seq_cst);
+            if(event_waiters_.load(std::memory_order_seq_cst))note_event();
             if(!native_ticket_wait_){std::lock_guard lock(mutex_);if(waiting_)idle_cv_.notify_all();}
         }
     }
     std::shared_ptr<NativeOpenGlContext> inner_;
     std::function<void(const std::string&)> on_error_;
     std::mutex mutex_;std::condition_variable cv_,idle_cv_;
-    struct PendingTask {std::function<void()> run;const char* operation{};const GraphicsDraw* draw{};};
+    struct PendingTask {std::function<void()> run;const char* operation{};const GraphicsDraw* draw{};std::unique_ptr<SmallWriteBatch> writes;};
     std::deque<PendingTask> active_batch_;
     std::deque<PendingTask> queue_;
     const bool legacy_idle_spin_=[] {const auto* value=std::getenv("X64ARM_METAL_LEGACY_IDLE_SPIN");return value && std::string_view(value)=="1";}();
@@ -546,11 +741,23 @@ private:
     const bool native_ticket_wait_=[] {const auto* value=std::getenv("X64ARM_METAL_NATIVE_TICKET_WAIT");return !value || std::string_view(value)!="0";}();
     const std::int64_t idle_spin_ns_=[] {const auto* value=std::getenv("X64ARM_METAL_COMMAND_SPIN_US");
         if(!value || !*value)return std::int64_t{20000};const auto us=std::strtoll(value,nullptr,10);return us<0?std::int64_t{0}:std::min<std::int64_t>(us,1000)*1000;}();
+    static constexpr std::uint64_t gather_tasks=32;
+    const std::uint64_t gather_ns_=[] {const auto* value=std::getenv("X64ARM_METAL_GATHER_US");
+        return (value && *value?std::min<std::uint64_t>(std::strtoull(value,nullptr,10),1000):20U)*1000U;}();
     // X64ARM_METAL_QUEUE_LOCK_SPIN=<次數>，0 回到直接等待（對照用）。
     const unsigned queue_lock_spin_=[] {const auto* value=std::getenv("X64ARM_METAL_QUEUE_LOCK_SPIN");
         return value && *value?static_cast<unsigned>(std::min<unsigned long>(std::strtoul(value,nullptr,10),100000)):500U;}();
+    const bool join_writes_=[] {const auto* value=std::getenv("X64ARM_METAL_JOIN_WRITES");return !value || std::string_view(value)!="0";}();
+    static constexpr std::size_t spare_write_limit=64;
+    std::array<std::shared_ptr<GraphicsResource>,256> retained_;std::size_t retained_sweep_{}; // 見 append_write；佇列鎖保護。
+    std::vector<std::unique_ptr<SmallWriteBatch>> spare_writes_;std::atomic<std::uint64_t> writes_joined_{},retained_replaced_{}; // 佇列鎖內更新。
+    MetalConstantLoans loans_;
     std::uint64_t submitted_{};
-    std::atomic<std::uint64_t> queued_{},completed_{},events_{},busy_ns_{},batches_{};std::atomic<bool> compiling_{};
+    std::atomic<std::uint64_t> queued_{};
+    // 命令執行緒每筆工作都寫的欄位另占快取線，不和排入端每次都寫的佇列鎖與已提交序號互搶。
+    alignas(128) std::atomic<std::uint64_t> completed_{};
+    alignas(128) std::atomic<std::uint64_t> events_{};
+    std::atomic<std::uint64_t> busy_ns_{},batches_{},idle_ns_{};std::atomic<bool> compiling_{};std::atomic<unsigned> event_waiters_{},hurry_{};
     SyncWaits until_waits_,full_waits_;
     std::atomic<bool> failed_{},stop_requested_{};
     bool stopping_{},sleeping_{};unsigned waiting_{};std::atomic_bool ordered_{};

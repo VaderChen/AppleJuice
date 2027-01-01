@@ -180,8 +180,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_com_marshal(GuestState& sta
             return done(0);
         }
         using Kind=ComMarshalOperation::Kind;
-        const auto initialized=gui_.com_initializations.find(threads_.current);
-        const bool ready=initialized!=gui_.com_initializations.end() && initialized->second>=16;
+        const bool ready=com_apartment(threads_.current).has_value();
         if(name=="CoDisconnectObject"){
             if(arg(1))return done(invalid);if(!arg(0))return done(pointer_error);if(!ready)return done(0x800401f0U);
             ComMarshalOperation op;op.symbol="DisconnectPublic";op.object=arg(0);return begin(op);

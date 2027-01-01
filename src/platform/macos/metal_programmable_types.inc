@@ -367,6 +367,7 @@ struct MetalResourceCensus {
         return out;
     }
 };
+#include "metal_constant_slices.inc"
 // D24 深度目標的量化狀態（見 metal_depth24.inc）：mode 為這一輪採用的方向（0 不量化、1 往小、2 往大），prepared 為正在準備的方向，
 // 其餘是上次清除以來看到的繪製。blocked 一旦成立就不再嘗試。
 struct MetalDepth24 {std::uint8_t mode{},prepared{};bool equal{},down{},up{},waiting{},raw{},blocked{};std::uint16_t draws{};};
@@ -458,9 +459,15 @@ struct MetalResource final:GraphicsResource {
     // 常數 buffer 不允許 GPU 寫入綁定；保存最後排程的 CPU 內容，GPU copy 目的端必須失效。
     std::vector<std::uint8_t> constant_bytes;
     bool constant_bytes_valid{};
+    // 目前內容所在的共用區塊切片（見 metal_constant_slices.inc）；有切片時 buffer 內是舊內容，只由編碼執行緒存取。
+    // slice_serial：換到切片當下的批次序號，該批次完成後 GPU 即不再使用 buffer。slice_home：建立切片的後端編號；
+    // slice_resident：在該後端 residents 表的位置。
+    std::shared_ptr<MetalConstantChunk> slice;std::uint32_t slice_offset{};std::uint64_t slice_serial{},slice_home{};std::uint32_t slice_resident{UINT32_MAX};bool slice_pinned{};
+    [[nodiscard]] std::uint8_t* slice_bytes()const noexcept {return slice->bytes+slice_offset;}
     static bool constant_snapshot_enabled(){static const bool value=[] {const auto* text=std::getenv("X64ARM_METAL_CONSTANT_UPLOAD_SNAPSHOT");return !text || std::string_view(text)=="1";}();return value;}
     bool constant_snapshot_eligible()const{return constant_snapshot_enabled() && buffer && desc.dimension==1 && desc.bind==4 && desc.width<=65536;}
     bool constant_bytes_match(std::span<const std::uint8_t> data,std::uint32_t offset)const{
+        if(slice)return constant_snapshot_enabled() && offset<=desc.width && data.size()<=desc.width-offset && !std::memcmp(data.data(),slice_bytes()+offset,data.size());
         return constant_snapshot_eligible() && constant_bytes_valid && offset<=constant_bytes.size() &&
             data.size()<=constant_bytes.size()-offset && std::equal(data.begin(),data.end(),constant_bytes.begin()+offset);
     }
@@ -1361,7 +1368,8 @@ inline bool metal_integer_color_format(MTLPixelFormat format){
 bool metal_completed_readable(const std::shared_ptr<GraphicsResource>& resource){
     const auto* r=dynamic_cast<const MetalResource*>(resource.get());
     if(!r)return false;
-    if(r->buffer)return r->buffer.storageMode==MTLStorageModeShared;
+    // 常數緩衝的內容可能在共用區塊切片，由編碼執行緒讀取。
+    if(r->buffer)return r->desc.bind!=4 && r->buffer.storageMode==MTLStorageModeShared;
     // CPU 可直接存取的單取樣彩色紋理（staging 讀回目標）：getBytes 不需要命令執行緒。X64ARM_METAL_COMPLETED_TEXTURE_READ=0 關閉。
     static const bool textures=[] {const auto* value=std::getenv("X64ARM_METAL_COMPLETED_TEXTURE_READ");return !value || std::string_view(value)!="0";}();
     return textures && r->texture && r->texture.storageMode!=MTLStorageModePrivate && r->desc.samples<=1 && !metal_depth_format(r->texture.pixelFormat);

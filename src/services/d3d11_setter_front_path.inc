@@ -31,7 +31,7 @@ bool d3d11_views_disjoint(const GraphicsView& a,const GraphicsView& b) noexcept 
 // 客體的六種 shader 綁定須核對 COM 類型，不以後端執行方式代替。
 constexpr std::array d3d11_shader_kinds{Kind::VertexShader,Kind::PixelShader,Kind::GeometryShader,Kind::HullShader,Kind::DomainShader,Kind::ComputeShader};
 bool d3d11_shader_bindable(const Identity& context,const Identity& shader,Kind kind,unsigned stage,std::uint32_t instances) noexcept {
-    const auto slots=shader.reflection?shader.reflection->interface_slots:0U;
+    const auto slots=shader.reflection_fields.peek().reflection?shader.reflection_fields.peek().reflection->interface_slots:0U;
     return bool(shader.shader) && kind==d3d11_shader_kinds[stage] && shader.device==context.device && slots==instances;
 }
 bool d3d11_index_format_allowed(std::uint64_t buffer,std::uint32_t format) noexcept {return !buffer || format==42 || format==57;}
@@ -162,7 +162,9 @@ bool d3d11_front_bind(D3D11State& bridge,GuestMemory& memory,std::vector<std::ui
 }
 // 回傳 true 表示已完成並可直接回到客體（void 方法與完整路徑相同以 0 返回）；false 時未改可觀察狀態。
 // 呼叫端持圖形鎖，且已比照前置路徑核對 compare 模式與延後銷毀清單。
-[[gnu::noinline]] bool d3d11_setter_front_path(D3D11State& bridge,GuestMemory& memory,const WindowsCall& arg,const D3D11SetterMethod method,const bool x86) try {
+// arg(序號) 取得參數，load(位址,位元數) 讀取參數指到的陣列：一般呼叫查客體記憶體，串流重播直接指向命令槽與共用區。
+template<class Argument,class Load>
+[[gnu::noinline]] bool d3d11_setter_front_path(D3D11State& bridge,GuestMemory& memory,const Argument& arg,const Load& load,const D3D11SetterMethod method,const bool x86) try {
     const auto self=bridge.objects.find_fast(arg(0));
     if(self==bridge.objects.end() || self->second.kind!=Kind::Context || !self->second.identity)return false;
     auto& context=*self->second.identity;
@@ -178,9 +180,9 @@ bool d3d11_front_bind(D3D11State& bridge,GuestMemory& memory,std::vector<std::ui
         const auto pointers=arg(3),stride_array=arg(4),offset_array=arg(5);
         std::array<std::uint64_t,32> values;std::array<std::uint32_t,32> strides,offsets;
         for(unsigned i=0;i<count;++i){
-            values[i]=pointers?memory.load(GuestAddress{pointers+i*pointer_size},pointer_bits):0;
-            strides[i]=stride_array?static_cast<std::uint32_t>(memory.load(GuestAddress{stride_array+4*i},32)):0;
-            offsets[i]=offset_array?static_cast<std::uint32_t>(memory.load(GuestAddress{offset_array+4*i},32)):0;
+            values[i]=pointers?load(pointers+i*pointer_size,pointer_bits):0;
+            strides[i]=stride_array?static_cast<std::uint32_t>(load(stride_array+4*i,32)):0;
+            offsets[i]=offset_array?static_cast<std::uint32_t>(load(offset_array+4*i,32)):0;
             if(values[i] && !d3d11_front_value(bridge,context,values[i]))return false;
         }
         const std::span<const std::uint64_t> view(values.data(),count);
@@ -229,7 +231,7 @@ bool d3d11_front_bind(D3D11State& bridge,GuestMemory& memory,std::vector<std::ui
         const auto address=arg(3);
         std::array<std::uint64_t,128> values;
         for(unsigned i=0;i<count;++i){
-            values[i]=address?memory.load(GuestAddress{address+i*pointer_size},pointer_bits):0;
+            values[i]=address?load(address+i*pointer_size,pointer_bits):0;
             if(values[i]){const auto* bound=d3d11_front_value(bridge,context,values[i]);if(!bound || bound->kind!=kind)return false;}
         }
         const std::span<const std::uint64_t> view(values.data(),count);

@@ -2,6 +2,7 @@
 #if defined(__APPLE__)
 #include "shared_file_lock.hpp"
 #include "shared_object_lifetime.hpp"
+#include "thread_identifier_index.hpp"
 #include "x64arm/named_pipe.hpp"
 #include "x64arm/process_identity.hpp"
 #include <algorithm>
@@ -88,7 +89,7 @@ public:
         }
         ::closedir(listing);
         for (const auto& name : records_) record(name);
-        // 執行緒識別碼是執行緒紀錄的硬連結：紀錄移除後只剩一個連結，才需要讀內容核對。
+        // 執行緒識別碼的名稱只有編號，所屬程序記在內容。
         for (const auto& name : identifiers_) identifier(name);
         for (const auto& name : pipes_) if (named_pipe_detail::reclaim(directory_, name)) ++removed_;
         objects();
@@ -132,6 +133,9 @@ private:
         } else if (text.starts_with("peer-") || text.starts_with("fd-")) {
             const auto value = fields<2>(after(text.starts_with("peer-") ? "peer-" : "fd-"));
             if (value && settled(name, info) && S_ISSOCK(info.st_mode) && gone((*value)[0], info)) remove(name);
+        } else if (text.starts_with("xfer-")) { // 具名交換檔（remote_process_batch.hpp）：由請求者重複使用，正常結束時自行刪除。
+            const auto value = fields<2>(after("xfer-"));
+            if (value && settled(name, info) && S_ISREG(info.st_mode) && gone((*value)[0], info)) remove(name);
         } else if (text.starts_with("process-") || text.starts_with("debug-")) {
             const auto value = fields<1>(after(text.starts_with("process-") ? "process-" : "debug-"));
             if (value && settled(name, info) && S_ISSOCK(info.st_mode) && gone((*value)[0], info)) remove(name);
@@ -139,12 +143,9 @@ private:
     }
     void identifier(const std::string& name) {
         struct stat info{};
-        if (!settled(name, info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_size != 4096) return;
-        const Descriptor file(::openat(directory_, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-        struct { std::uint64_t magic, birth; std::uint32_t pid, exited; } header{};  // 與 ProcessRecord::Header 開頭相同。
-        if (file.value < 0 || ::pread(file.value, &header, sizeof(header), 0) != sizeof(header) ||
-            header.magic != UINT64_C(0x3252504852413458) || !header.pid || header.pid > INT32_MAX) return;
-        if (gone(header.pid, header.birth)) remove(name);
+        if (!settled(name, info) || !S_ISREG(info.st_mode)) return;
+        const auto index = open_thread_identifier_index(directory_, name);
+        if (index && gone(index->pid, index->birth)) remove(name);
     }
     struct Object { std::string name; struct stat info{}; std::uint64_t references{}; unsigned references_at{}; off_t hint_at{}; };
     // 讀取具名物件標頭；不認得、匿名、持久或 KMT 物件不處理。

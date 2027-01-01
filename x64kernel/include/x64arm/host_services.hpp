@@ -39,6 +39,7 @@
 #define X64ARM_HOST_SERVICES_RESIDENT_PREEMPT 1
 #define X64ARM_HOST_SERVICES_RESIDENT_SLOT_COMMIT 1
 #define X64ARM_HOST_SERVICES_RESIDENT_DEFER_PREEMPT 1
+#define X64ARM_HOST_SERVICES_RESIDENT_SLOT_REDELIVER 1
 #define X64ARM_HOST_SERVICES_RESIDENT_BLOCK 1
 #define X64ARM_HOST_SERVICES_RESIDENT_CONTEXT_SCALAR 1
 #define X64ARM_HOST_SERVICES_RESIDENT_IDLE_WAKE 1
@@ -339,6 +340,10 @@ public:
     // 此時 plan.replacement 非空代表仍有 runnable 候選（協調者須沿全停輪替排程），為空代表沒有客體需要 vCPU，
     // 協調者只重算期限。期間其他 worker 繼續運算，不得改映射、程式碼或 active 客體的狀態。
     virtual bool resident_preempt_plan(GuestMemory&,std::span<GuestState* const>,ResidentPreemptPlan&) { return false; }
+    // 替換者停在只能由協調者處理的服務入口，但 provider 預期能在其他 worker 繼續執行時本地完成（例如執行緒池回呼的啟動）：
+    // 核心換上 slot 後不回覆入口，而是把該 slot 重新排入信箱，照「worker 剛抵達這個服務」處理；provider 拒絕本地完成時與
+    // 一般協調服務相同退回全停。只查詢，不得改狀態。
+    virtual bool resident_slot_redeliver(const GuestState&) const noexcept { return false; }
     // 被換下的 worker 已交出完整狀態、替換者即將取得該 vCPU；provider 只更新排程簿記（處理器編號、游標）。
     virtual void resident_preempt_commit(GuestState&,GuestState&) {}
     // worker slot（非 slot 0）在服務入口要阻塞等待時（協調服務已回 false）：provider 在不切換目前客體、不停其他 worker

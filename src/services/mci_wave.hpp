@@ -1,6 +1,7 @@
 #pragma once
 #include "x64arm/audio.hpp"
 #include "pcm_wave_file.hpp"
+#include <set>
 #include <map>
 #include <bit>
 #include <cmath>
@@ -20,7 +21,8 @@ inline constexpr unsigned resource(unsigned value,unsigned text){return (text<<1
 inline constexpr unsigned boolean_resource(bool value){return resource(value,value?532:531);}
 inline constexpr std::uint32_t open=0x803,close=0x804,play=0x806,seek=0x807,stop=0x808,pause=0x809,info=0x80a,getcaps=0x80b,set=0x80d,record=0x80f,sysinfo=0x810,save=0x813,status=0x814,cue=0x830,load=0x850,resume=0x855,erase=0x856;
 inline constexpr std::uint32_t wave_device=522,all_devices=UINT32_MAX;
-inline constexpr std::uint32_t invalid_device=257,unrecognized=261,hardware=262,memory=264,missing_parameter=273,unsupported=274,file_missing=275,not_ready=276,cannot_all=279,out_of_range=282,conflicting_flags=284,duplicate_alias=289,bad_constant=290,bad_time=293,invalid_file=296,null_parameters=297,type_required=287,not_installed=306,file_read=348,file_write=349;
+inline constexpr std::uint32_t invalid_device=257,unrecognized=261,hardware=262,memory=264,missing_parameter=273,unsupported=274,file_missing=275,not_ready=276,cannot_all=279,out_of_range=282,conflicting_flags=284,duplicate_alias=289,bad_constant=290,bad_time=293,invalid_file=296,null_parameters=297,type_required=287,not_installed=306,file_read=348,file_write=349,
+    no_window=346,create_window=347;
 inline constexpr std::size_t maximum_pcm=64U*1024U*1024U;
 struct Error:std::runtime_error {std::uint32_t code;explicit Error(std::uint32_t value):std::runtime_error("MCI 命令參數或裝置狀態無效"),code(value){}};
 enum class Mode {Stopped,Playing,Recording,Paused};
@@ -125,6 +127,8 @@ struct MciState {
     std::map<std::uint64_t,Wait> waits;
     std::uint32_t next_device{1};
     std::uint32_t next_presentation{1};
+    // 影片預設視窗的擁有執行緒；視窗銷毀時結束其訊息迴圈。
+    std::set<std::uint64_t> window_threads;
     bool can_open()const {
         auto count=devices.size()+videos.size()+sequences.size()+compact_discs.size();
         for(const auto& [id,driver]:installable_drivers){

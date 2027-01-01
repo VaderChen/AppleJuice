@@ -519,11 +519,23 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
 #endif
         gui_.display_mode=selected;
         gui_area_cached_={};
+        if(native_gui_)native_gui_->desktop_size(selected[0],selected[1]);
         if(previous==selected)return true;
         ++gui_.display_uniqueness;
         for(const auto& [window,item]:gui_.windows)if(!item.parent && !item.destroying)
             enqueue_gui_message({window,selected[2],selected[0]|(std::uint64_t{selected[1]}<<16),0x7e});
         return true;
+    };
+    // EnumDisplaySettings 列舉與 ChangeDisplaySettings 接受的主顯示器模式：目前模式、宿主模式與常見桌面解析度。
+    const auto primary_display_modes=[&](const DisplayMode& original){
+        std::vector<DisplayMode> modes{original};
+        const auto add=[&](const DisplayMode& candidate){if(std::find(modes.begin(),modes.end(),candidate)==modes.end())modes.push_back(candidate);};
+        if(native_gui_)for(const auto& entry:native_gui_->display_modes())for(const auto depth:{32U,16U})
+            add({entry.width,entry.height,depth,(entry.refresh_numerator+entry.refresh_denominator/2)/entry.refresh_denominator});
+        // 常見桌面解析度由沙盒的視窗／交換鏈實際承載，不切換宿主顯示器。
+        for(const auto size:std::array<std::array<unsigned,2>,18>{{{640,480},{800,600},{1024,768},{1152,864},{1280,720},{1280,800},{1280,960},{1280,1024},{1366,768},{1440,900},{1600,900},{1600,1200},{1680,1050},{1920,1080},{1920,1200},{2560,1440},{2560,1600},{3840,2160}}})
+            if(size[0]<=original[0] && size[1]<=original[1])for(const auto depth:{32U,16U})add({size[0],size[1],depth,60});
+        return modes;
     };
     if(symbol.starts_with("EnumResource")){
         const bool types=symbol.starts_with("EnumResourceTypes"),names=symbol.starts_with("EnumResourceNames");
@@ -1026,7 +1038,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
                     for(const auto [flag,index,offset]:std::array<std::array<unsigned,3>,4>{{{0x80000,0,4},{0x100000,1,8},{0x40000,2,0},{0x400000,3,16}}})
                         if(fields&flag)selected[index]=static_cast<std::uint32_t>(memory.load(GuestAddress{mode+pixels+offset},32));
                     if(selected[3]<=1)selected[3]=original[3];
-                    if(selected[0]<320 || selected[1]<200 || selected[0]>16384 || selected[1]>16384 || (selected[2]!=16 && selected[2]!=32) || (selected[3]!=60 && selected[3]!=original[3]))result=static_cast<std::uint32_t>(-2);
+                    const auto listed=[&]{const auto modes=primary_display_modes(original);return std::find(modes.begin(),modes.end(),selected)!=modes.end();};
+                    if(selected[0]<320 || selected[1]<200 || selected[0]>16384 || selected[1]>16384 || (selected[2]!=16 && selected[2]!=32) ||
+                       (selected[3]!=60 && selected[3]!=original[3] && !listed()))result=static_cast<std::uint32_t>(-2);
                     if(((fields&0x200000U) && memory.load(GuestAddress{mode+pixels+12},32)) || ((fields&0x20U) && memory.load(GuestAddress{mode+prefix+12},64)))result=static_cast<std::uint32_t>(-2);
                     if(fields&~0x7c00a0U)result=static_cast<std::uint32_t>(-5);
                     if((fields&0x80U) && memory.load(GuestAddress{mode+prefix+20},32))result=static_cast<std::uint32_t>(-2);
@@ -1052,13 +1066,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_resource(GuestState& state,
             const auto supplied=native_modes?188U:requested>=total-8?std::min<unsigned>(total,requested):(wide?188U:124U);
             const auto& monitor=monitors[index-1];
             std::array<std::uint32_t,4> original{monitor.primary && native?native->width:static_cast<std::uint32_t>(monitor.rect[2]-monitor.rect[0]),monitor.primary && native?native->height:static_cast<std::uint32_t>(monitor.rect[3]-monitor.rect[1]),32U,monitor.primary && native?(native->refresh_numerator+native->refresh_denominator/2)/native->refresh_denominator:monitor.refresh};
-            auto selected=original;std::vector<std::array<std::uint32_t,4>> modes{original};
-            const auto add=[&](std::array<std::uint32_t,4> candidate){if(std::find(modes.begin(),modes.end(),candidate)==modes.end())modes.push_back(candidate);};
+            auto selected=original;std::vector<DisplayMode> modes{original};
             if(monitor.primary){
-                if(native_gui_)for(const auto& entry:native_gui_->display_modes())for(const auto depth:{32U,16U})add({entry.width,entry.height,depth,(entry.refresh_numerator+entry.refresh_denominator/2)/entry.refresh_denominator});
-                // 常見桌面解析度由沙盒的視窗／交換鏈實際承載，不切換宿主顯示器。
-                for(const auto size:std::array<std::array<unsigned,2>,18>{{{640,480},{800,600},{1024,768},{1152,864},{1280,720},{1280,800},{1280,960},{1280,1024},{1366,768},{1440,900},{1600,900},{1600,1200},{1680,1050},{1920,1080},{1920,1200},{2560,1440},{2560,1600},{3840,2160}}})
-                    if(size[0]<=original[0] && size[1]<=original[1])for(const auto depth:{32U,16U})add({size[0],size[1],depth,60});
+                modes=primary_display_modes(original);
                 if(d(1)==UINT32_MAX)selected=gui_.display_mode.value_or(original);
                 else if(d(1)==UINT32_MAX-1)selected=gui_.display_registry_mode.value_or(original);
             }

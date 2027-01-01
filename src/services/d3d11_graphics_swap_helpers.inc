@@ -8,8 +8,8 @@
             catch(...){for(auto pointer:buffers)release_internal(pointer);for(auto pointer:resolved)release_internal(pointer);throw;}
             auto previous=std::move(swap->bindings["Backbuffers"]);swap->bindings["Backbuffers"]=std::move(buffers);for(auto pointer:previous)release_internal(pointer);
             previous=std::move(swap->bindings["PresentResolve"]);swap->bindings["PresentResolve"]=std::move(resolved);for(auto pointer:previous)release_internal(pointer);
-            swap->present_frame.reset();swap->present_spare.reset();
-            auto& area=*swap->presentation;
+            swap->swap_fields->present_frame.reset();swap->swap_fields->present_spare.reset();
+            auto& area=*swap->swap_fields->presentation;
             area.width=width;area.height=height;area.cropped.reset();
         };
         // occluded 非空表示只建立顯示身分（D3D12 交換鏈用，device 為空）：不建立 Metal 後端與後方緩衝，緩衝與呈現由 D3D12 橋接層負責；
@@ -25,15 +25,15 @@
             const auto fs=fullscreen_desc?read_bytes(memory,fullscreen_desc,20):std::vector<std::uint8_t>{};
             const bool fullscreen=desc1?(!fs.empty() && !word(fs,16)):!word(desc,x86_?48:56);
             if(!factory)factory=object(device_adapter(device)).identity->device;
-            auto swap=create(Kind::SwapChain,display_only?0:device->root);swap->window=window;swap->remote_window=remote.has_value();swap->composition=composition;swap->factory=factory;if(factory)hold(factory);
+            auto swap=create(Kind::SwapChain,display_only?0:device->root);swap->window=window;swap->swap_fields->remote_window=remote.has_value();swap->swap_fields->composition=composition;swap->factory=factory;if(factory)hold(factory);
             // device 的繪製 queue 共用；HWND／尺寸／drawable 則由各交換鏈獨立持有。
             try{
-                swap->presentation=std::make_shared<SwapPresentation>();
-                swap->presentation->waitable=(word(desc,desc1?44:x86_?56:64)&0x40U)!=0;
+                swap->swap_fields->presentation=std::make_shared<SwapPresentation>();
+                swap->swap_fields->presentation->waitable=(word(desc,desc1?44:x86_?56:64)&0x40U)!=0;
                 if(!display_only){swap->native=make_metal_opengl(nullptr,1,1);swap_buffers(swap,width,height,format,count,word(desc,desc1?24:36),samples);}swap->desc.resize(x86_?60:72);if(!desc1)std::copy_n(desc.begin(),28,swap->desc.begin());else if(!fs.empty()){std::copy_n(fs.begin(),8,swap->desc.begin()+8);put_word(swap->desc,20,word(fs,8));put_word(swap->desc,24,word(fs,12));}put_word(swap->desc,0,width);put_word(swap->desc,4,height);put_word(swap->desc,16,format);put_word(swap->desc,28,samples);put_word(swap->desc,36,word(desc,desc1?24:36));put_word(swap->desc,40,count);std::memcpy(swap->desc.data()+(x86_?44:48),&window,pointer_size);put_word(swap->desc,x86_?48:56,1);put_word(swap->desc,x86_?52:60,word(desc,desc1?36:x86_?52:60));put_word(swap->desc,x86_?56:64,word(desc,desc1?44:x86_?56:64));
-                swap->target_mode.assign(swap->desc.begin(),swap->desc.begin()+28);if(restricted){hold(restricted);swap->bindings["RestrictOutput"]={restricted};}
+                swap->swap_fields->target_mode.assign(swap->desc.begin(),swap->desc.begin()+28);if(restricted){hold(restricted);swap->bindings["RestrictOutput"]={restricted};}
                 if(fullscreen){const auto status=set_fullscreen(swap,true,restricted);if(status){if(!display_only)throw WindowPresentationFault("建立全螢幕交換鏈失敗");*occluded=true;}}
-                if(std::getenv("X64ARM_TRACE_DXGI_STATE"))std::fprintf(stderr,"[dxgi] create swap=%llx window=%llx size=%ux%u fullscreen=%u buffer=%p\n",static_cast<unsigned long long>(swap->root),static_cast<unsigned long long>(window),width,height,swap->fullscreen,display_only?nullptr:static_cast<const void*>(object(swap->bindings.at("Backbuffers")[0]).identity->resource.get()));
+                if(std::getenv("X64ARM_TRACE_DXGI_STATE"))std::fprintf(stderr,"[dxgi] create swap=%llx window=%llx size=%ux%u fullscreen=%u buffer=%p\n",static_cast<unsigned long long>(swap->root),static_cast<unsigned long long>(window),width,height,swap->swap_fields->fullscreen,display_only?nullptr:static_cast<const void*>(object(swap->bindings.at("Backbuffers")[0]).identity->resource.get()));
             }
             catch(...){release(swap->root);throw;}return swap;
         };

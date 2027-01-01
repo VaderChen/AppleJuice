@@ -14,7 +14,8 @@ struct GraphicsGeometryStream {
     std::vector<Field> interface;
     GraphicsModernShader shader;
     uint32_t input_slot{},output_slot{},input_vertices{},output_width{},max_vertices{};
-    uint32_t input_registers{},output_registers{},output_primitive_words{};
+    uint32_t input_registers{},output_registers{},output_primitive_words{},input_primitive_words{};
+    bool primitive_id{}; // GS 讀取 SV_PrimitiveID：值放在 input_primitive_words 的最後一字
 };
 GraphicsGeometryStream graphics_modern_geometry_stream(std::span<const uint8_t> bytes);
 }

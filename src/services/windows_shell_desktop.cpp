@@ -1,6 +1,7 @@
 #include "x64arm/windows_services.hpp"
 #include <chrono>
 #include <cstdlib>
+#include "x64arm/windows_geometry.hpp"
 #include "x64arm/windows_window_state.hpp"
 #include "x64arm/unicode.hpp"
 #include <algorithm>
@@ -107,6 +108,13 @@ std::array<std::int32_t,4> WindowsServices::gui_work_area(std::uint64_t excluded
     }
     return area;
 }
+// 最大化範圍：有最大化按鈕的一般視窗只到工作區；沒有 WS_MAXIMIZEBOX，或沒有完整標題列的 WS_POPUP 視窗蓋滿整個螢幕（無邊框全螢幕）。
+void WindowsServices::gui_fit_maximized(GuiWindow& window){
+    const bool work=(window.style&0x10000U) && ((window.style&0xc00000U)==0xc00000U || !(window.style&0x80000000U));
+    const auto area=work?gui_work_area():gui_screen_area();
+    const auto size=gui_client_size(static_cast<std::uint32_t>(area[2]-area[0]),static_cast<std::uint32_t>(area[3]-area[1]),gui_frame_insets(window));
+    window.x=area[0];window.y=area[1];window.width=size[0];window.height=size[1];
+}
 void WindowsServices::notify_appbars(std::uint32_t event,std::uint64_t parameter){
     for(const auto& [handle,bar]:gui_.appbars)if(gui_.windows.contains(handle) && bar.callback){
         if(std::none_of(gui_.queue.begin(),gui_.queue.end(),[&](const auto& msg){return msg.window==handle && msg.message==bar.callback && msg.wparam==event && msg.lparam==parameter;}))
@@ -182,7 +190,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_shell_desktop(GuestState& s
             return fail(87);
         }
         if(service.symbol=="SHOpenFolderAndSelectItems"){
-            if(!gui_.com_initializations.contains(threads_.current))return finish(0x800401f0U);
+            if(!com_apartment(threads_.current))return finish(0x800401f0U);
             const auto count=arg(1),flags=arg(3);if(count>4096 || (flags&~3ULL) || (count && !arg(2)))return finish(0x80070057U);
             const auto pidl_path=[&](std::uint64_t at){const auto found=gui_.shell_pidls.find(at);if(found==gui_.shell_pidls.end() || !allocations_.contains(at))throw std::invalid_argument("PIDL 不屬於此 Shell");return found->second;};
             const auto parent=pidl_path(arg(0));std::vector<std::shared_ptr<HostFile>> files;files.reserve(count?count:1);

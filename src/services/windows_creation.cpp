@@ -201,11 +201,16 @@ std::optional<std::uint32_t> WindowsServices::resume_gui_creation(GuestState& st
     }
     if(frame.continuation==Continuation::GuiCreationCreate){
         if(static_cast<std::uint32_t>(result)==UINT32_MAX)return abort_gui_creation(state,memory,id);
+        // 以 WS_MAXIMIZE 建立的頂層視窗：WM_CREATE 之後才最大化，CREATESTRUCT 與還原位置維持呼叫端指定的矩形。
+        if(!current.dialog && !current.parent && (current.style&0x21000000U)==0x01000000U && current.show_command==1){
+            current.normal_rect=std::array<std::int32_t,4>{current.x,current.y,static_cast<std::int32_t>(current.width),static_cast<std::int32_t>(current.height)};
+            gui_fit_maximized(current);current.show_command=3;present_gui(handle);
+        }
         // WS_VISIBLE 在 WM_SIZE／WM_MOVE 之後（GuiCreationFinish）才套用，建立期間 IsWindowVisible 為 FALSE。
         if(!gui_create_show_late() && !current.dialog && (current.style&0x10000000U)){current.visible=true;if(native_gui_)show_native_window(handle,true);present_gui(handle);invalidate_window(handle,true);}
         std::vector<GuestCallback> callbacks;
         if(!current.dialog && !(current.initial_size_pending && !current.show_after_create && !current.visible)){
-            current.initial_size_pending=false;callbacks={{current.procedure,{handle,5,current.mdi_child?(current.show_command==2?1U:current.show_command==3?2U:0U):0U,(current.width&65535U)|((current.height&65535U)<<16)}},{current.procedure,{handle,3,0,gui_move_lparam(current)}}};
+            current.initial_size_pending=false;callbacks={{current.procedure,{handle,5,current.show_command==2?1U:current.show_command==3?2U:0U,(current.width&65535U)|((current.height&65535U)<<16)}},{current.procedure,{handle,3,0,gui_move_lparam(current)}}};
         }
         append_window_event(callbacks,handle,WindowObjectEvent::Create);
         if(current.visible)append_window_event(callbacks,handle,WindowObjectEvent::Show);

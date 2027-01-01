@@ -15,7 +15,7 @@ namespace x64arm {
 // 已知差異：CPUID 由轉譯核心依可見處理器數產生，拓撲呈現為 N 個獨立核心（無 SMT），RDTSCP／RDPID 回報槽位編號；
 // L3 容量依邏輯處理器數，與 CPUID 一致。未設定或不大於槽位數時每核心一個執行緒，所有數值與原本相同。
 // 預設關閉，只在設定 X64ARM_GUEST_LOGICAL_PROCESSORS 時啟用；子程序繼承同一設定。
-// 個別程式相容性（cli/program_compatibility.hpp）可為受影響的程式設定此值（目前只有 Forza Horizon 6）。
+// 個別程式相容性（cli/program_compatibility.hpp）可為受影響的程式設定此值，並可指定只影響該程序、不由子程序沿用。
 struct VisibleProcessors {
     unsigned slots{1},total{1}; // vCPU 槽位（核心）數、可見邏輯處理器數（total ≥ slots）
     unsigned count()const noexcept{return total;}

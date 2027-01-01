@@ -822,6 +822,92 @@ bool WindowsServices::file_read_worker(GuestState& state,GuestMemory& memory){
     const auto bytes=static_cast<std::uint32_t>(transferred);std::memcpy(counter.data(),&bytes,4);
     arg.return_to(state,1);return true;
 }
+// SubmitIoRing 的鎖外預讀：環中的讀取原本在協調者持獨占映射鎖（或全體靜止）時逐筆同步執行，讀到尚未快取的內容時其他 vCPU 的服務
+// 全部要等到宿主磁碟讀完。改為先取走佇列前段連續的讀取，放開映射鎖完成宿主讀取，再由同一次呼叫的收尾產生完成項目與通知。
+// 取走後其他執行緒再提交同一個環也不會重做這些作業。遇到寫入、註冊、取消、清除、參數錯誤或不支援的檔案就停止，
+// 之後的作業仍依提交順序由提交流程執行；讀取失敗的作業放回佇列前端，由提交流程重做並回報。進入與返回時都持有 guard。
+void WindowsServices::ioring_submit_prefetch(GuestState& state,GuestMemory& memory,std::shared_lock<detail::ParallelMappingLock>& guard){
+    if(x86_ || !file_read_prefetch::ring_enabled() || !guard.owns_lock())return;
+    const auto teb=state.gs_base,handle=state.reg(Gpr::Rcx);
+    using NativeFile=std::remove_cvref_t<decltype(files_.begin()->second.native)>;
+    struct Planned {IoRingEntry entry;std::uint64_t address{};std::size_t extent{},staged{};bool direct{};NativeFile file;};
+    std::vector<Planned> plan;std::shared_ptr<const std::uint8_t[]> staging;std::span<std::uint8_t> bytes;
+    {
+        const std::lock_guard lock(file_read_prefetch::ring_mutex());
+        const auto found=io_rings_.find(handle);
+        if(const auto previous=io_ring_prefetches_.find(teb);previous!=io_ring_prefetches_.end()){
+            if(io_rings_.contains(previous->second.ring))return; // 上一次取走的讀取還沒有收尾，由這次提交先處理。
+            io_ring_prefetches_.erase(previous);
+        }
+        if(found==io_rings_.end())return;
+        auto& ring=found->second;std::size_t staged=0;thread_local NativeSegments segments;
+        const auto room=ring.completion>ring.completions.size()?ring.completion-ring.completions.size():0;
+        for(const auto& entry:ring.pending){
+            if(plan.size()>=room)break;
+            const auto accept=[&]{
+                if(entry.op!=1)return false;
+                Planned item;item.entry=entry;item.address=entry.buffer;
+                auto file=entry.file;
+                if(entry.file_kind){if(entry.file_kind!=1 || entry.file>=ring.files.size())return false;file=ring.files[entry.file];}
+                if(entry.buffer_kind){
+                    if(entry.buffer_kind!=1 || entry.buffer_index>=ring.buffers.size())return false;
+                    const auto& [base,length]=ring.buffers[entry.buffer_index];
+                    if(std::uint64_t{entry.buffer_offset}+entry.bytes>length)return false;
+                    item.address=base+entry.buffer_offset;
+                }
+                const auto target=files_.find(file);if(target==files_.end())return false;
+                const auto& source=target->second;
+                if(!source.native || source.pipe || source.serial || source.hid || source.usb || (source.metadata.attributes&0x10U) ||
+                   !(source.access&(0x80000000U|1U)) || source.native->null_device() || source.native->transfer_descriptor()<0 ||
+                   source.native->validate_io(entry.offset,entry.bytes,false,0))return false;
+                try{memory.check(GuestAddress{item.address},entry.bytes,Access::Write);}catch(const MemoryFault&){return false;}
+                const auto size=source.native->current_size();
+                item.extent=static_cast<std::size_t>(std::min<std::uint64_t>(entry.bytes,size>entry.offset?size-entry.offset:0));
+                item.direct=!item.extent || worker_target(memory,item.address,item.extent,segments);
+                if(!item.direct){
+                    if(item.extent>file_read_prefetch::Staging::limit-staged)return false;
+                    item.staged=staged;staged+=item.extent;
+                }
+                item.file=source.native;plan.push_back(std::move(item));return true;
+            };
+            if(!accept()){file_read_prefetch::note(file_read_prefetch::RingStopped);break;}
+        }
+        if(staged){
+            auto& spare=file_read_prefetch::staging();bytes=spare.prepare(staged);staging=spare.share();
+            if(bytes.empty())plan.erase(std::find_if(plan.begin(),plan.end(),[](const auto& item){return !item.direct;}),plan.end());
+        }
+        if(plan.empty())return;
+        ring.pending.erase(ring.pending.begin(),ring.pending.begin()+static_cast<std::ptrdiff_t>(plan.size()));
+    }
+    IoRingPrefetch result{handle};
+    const auto settle=[&]{
+        const std::lock_guard lock(file_read_prefetch::ring_mutex());
+        if(const auto ring=io_rings_.find(handle);ring!=io_rings_.end() && result.reads.size()<plan.size()){
+            std::vector<IoRingEntry> rest;
+            for(auto i=result.reads.size();i<plan.size();++i)rest.push_back(plan[i].entry);
+            ring->second.pending.insert(ring->second.pending.begin(),rest.begin(),rest.end());
+        }
+        if(!result.reads.empty())io_ring_prefetches_.insert_or_assign(teb,std::move(result));
+    };
+    try{
+        for(const auto& item:plan){
+            std::size_t transferred=0;
+            if(item.direct){
+                if(!unlocked_read_into(memory,guard,*item.file,item.address,item.extent,item.entry.offset,transferred))break;
+            }else{
+                guard.unlock();
+                const bool read=unlocked_read(*item.file,bytes.subspan(item.staged,item.extent),item.entry.offset,transferred);
+                guard.lock();
+                if(!read)break;
+                file_read_prefetch::note(file_read_prefetch::RingBounce);
+            }
+            result.reads.push_back({item.entry,item.address,static_cast<std::uint32_t>(transferred),
+                item.direct?nullptr:std::shared_ptr<const std::uint8_t[]>(staging,staging.get()+item.staged)});
+            file_read_prefetch::note(file_read_prefetch::RingRead);
+        }
+    }catch(...){settle();throw;}
+    settle();
+}
 std::optional<std::uint32_t> WindowsServices::invoke_file_lock(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
     const WindowsCall arg(state,memory,service);const auto symbol=service.symbol;
     const bool native=symbol.starts_with("Nt"),unlock=symbol=="NtUnlockFile" || symbol=="UnlockFile" || symbol=="UnlockFileEx";

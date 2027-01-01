@@ -9,6 +9,12 @@ inline constexpr unsigned avi_device=520,time_frames=3,video_reverse=0x20000,vid
 inline constexpr unsigned video_window=0x841,video_put=0x842,video_where=0x843,video_update=0x854,
     video_step=0x80e,video_set_audio=0x873;
 inline constexpr unsigned video_open_style=0x10000,video_open_parent=0x20000,video_open_nostatic=0x40000;
+// MCI_PUT／MCI_WHERE 的旗標；矩形的 right／bottom 是寬與高，不是座標。
+inline constexpr unsigned video_rect=0x10000,video_source=0x20000,video_destination=0x40000,video_frame=0x80000,
+    video_input=0x100000,video_display=0x200000,video_client=0x400000,video_where_max=0x400000;
+// 預設顯示視窗的類別，以及由其他執行緒要求擁有者銷毀該視窗的私有訊息。
+inline constexpr std::u16string_view video_window_class=u"AVIWnd32";
+inline constexpr unsigned video_window_release=0x7d43;
 struct AviDevice : DeviceControl {
     explicit AviDevice(std::unique_ptr<VideoPreview> movie):clip(std::move(movie)){
         if(auto track=clip->take_audio()){
@@ -23,11 +29,13 @@ struct AviDevice : DeviceControl {
     Mode mode{Mode::Stopped};
     std::u16string file,alias;
     std::uint64_t position{},anchor{},low{},high{},window{},notify_window{};
-    // MCI_DGV_OPEN_WS 指定的播放視窗樣式（0＝預設）。有 MCI_DGV_OPEN_PARENT 時畫面繪在父視窗的客戶區（WS_CHILD 的子視窗位置）。
-    std::uint32_t style{};
-    // MCI_WINDOW 的 MCI_DGV_WINDOW_STATE（SW_HIDE／SW_MINIMIZE 時不繪製）與 MCI_DGV_WINDOW_TEXT（播放視窗標題）。
+    // window 是目前的顯示視窗，own_window 是開檔時建立的預設視窗；parent、style 來自 MCI_DGV_OPEN_PARENT／MCI_DGV_OPEN_WS。
+    std::uint64_t own_window{},parent{};
+    std::optional<std::uint32_t> style;
+    // 播放前正在顯示預設視窗（顯示後重新執行同一個播放命令）。
+    bool showing{};
+    // DirectShow 的內部影片裝置：視訊視窗不可見時不自動繪製。
     bool hidden{};
-    std::u16string caption;
     GuiRect source{},target{};
     bool fixed_target{};
     bool letterbox{};

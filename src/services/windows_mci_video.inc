@@ -55,7 +55,7 @@
                 if(flags&mci::video_open_parent){
                     const auto parent=field(4*p+8,p);
                     if(!parent || !gui_.windows.contains(parent))throw mci::Error(mci::bad_constant);
-                    media->window=parent;
+                    media->parent=parent;
                 }
                 if(flags&0x400U){
                     media->alias=string(field(3*p+4,p));
@@ -70,8 +70,10 @@
                 const auto created=video_installable?id:bridge.allocate_device();
                 // 每個影片都有自己的呈現代號：播放中由 poll_mci 依時間自動繪到顯示視窗（經 winmm 開啟的 AVI 也是）。
                 media->presentation=bridge.next_presentation++;
+                const bool visual=media->clip->visual();
                 bridge.videos.emplace(created,std::move(media));
                 memory.store(GuestAddress{parameters+p},32,created);
+                if(visual)return open_video_window(created);
                 if(flags&mci::notify)notify_mci(created,callback,1);
                 return finish(0);
             }
@@ -93,7 +95,7 @@
                 if(flags&mci::video_open_parent){
                     const auto parent=field(4*p+8,p);
                     if(!parent || !gui_.windows.contains(parent))throw mci::Error(mci::bad_constant);
-                    media->window=parent;
+                    media->parent=parent;
                 }
                 if(flags&0x400U){
                     media->alias=string(field(3*p+4,p));
@@ -120,8 +122,10 @@
                 if(command==mci::close || command==mci::stop){
                     check_flags(0);
                     complete_mci_transport(id,4);
-                    if(command==mci::close)bridge.videos.erase(entry);
-                    return succeeded();
+                    if(command==mci::stop)return succeeded();
+                    const auto window=video.own_window;
+                    bridge.videos.erase(entry);
+                    return window?close_video_windows({window}):succeeded();
                 }
                 if(command==mci::play){
                     // MCI_MCIAVI_PLAY_WINDOW（0x01000000）：在顯示視窗播放，即預設行為。全螢幕（0x02000000）與 2 倍全螢幕（0x04000000）
@@ -135,6 +139,9 @@
                         backwards?std::min(video.length(),video.current(now)+1):video.length();
                     if(first>last || last>video.length())throw mci::Error(mci::out_of_range);
                     if(video.audible() && !output_available())throw mci::Error(mci::hardware);
+                    if(video.own_window && video.window==video.own_window && !video.showing)
+                        if(const auto display=gui_.windows.find(video.own_window);display!=gui_.windows.end() && !display->second.visible)
+                            return show_and_repeat(entry->second,(display->second.style&0xc0000000U)==0x40000000U);
                     complete_mci_transport(id,4);
                     video.play(first,last,backwards,flags&mci::video_repeat,now);
                     if(std::getenv("X64ARM_TRACE_MCI"))std::fprintf(stderr,"[mci-video] play id=%u first=%llu last=%llu length=%llu mode=%d audible=%d window=0x%llx\n",id,
@@ -236,6 +243,9 @@
                             throw mci::Error(265);
                     static_cast<mci::DeviceControl&>(*replacement)=video;
                     replacement->window=video.window;
+                    replacement->own_window=video.own_window;
+                    replacement->parent=video.parent;
+                    replacement->style=video.style;
                     replacement->alias=video.alias;
                     replacement->shareable=video.shareable;
                     replacement->format=video.format;
@@ -247,6 +257,16 @@
                     if(video.presentation)replacement->presentation=bridge.next_presentation++;
                     complete_mci_transport(id,4);
                     entry->second=std::move(replacement);
+                    if(entry->second->clip->visual() && !entry->second->own_window){
+                        // 開啟時沒有影片，載入後才建立預設視窗；已改用應用程式視窗者維持不變。
+                        const auto selected=entry->second->window;
+                        return window_steps(id,[id,video=entry->second,selected,create_video_window](const auto& api,GuestMemory& m,GuestScratch& scratch)
+                            ->service_callback::Task<std::uint32_t>{
+                            const auto error=co_await create_video_window(api,m,scratch,id,video);
+                            if(!error && selected)video->window=selected;
+                            co_return error;
+                        });
+                    }
                     return succeeded();
                 }
                 if(command==mci::cue){
@@ -294,44 +314,120 @@
                     // MCI_DGV_WINDOW_PARMS：dwCallback、hWnd、nCmdShow（UINT）、lpstrText；旗標 HWND 0x10000、STATE 0x40000、TEXT 0x80000。
                     check_flags(0xd0000U);
                     if(!(flags&0xd0000U))throw mci::Error(mci::missing_parameter);
-                    if(flags&0x10000U){
+                    std::uint64_t target=video.window,concealed=0;
+                    std::optional<std::uint32_t> show;
+                    std::optional<std::u16string> caption;
+                    if(flags&0x10000U){ // MCI_DGV_WINDOW_DEFAULT（0）換回開檔時建立的視窗
                         const auto hwnd=field(p,p);
                         if(hwnd && !gui_.windows.contains(hwnd))throw mci::Error(mci::bad_constant);
-                        video.window=hwnd;
+                        target=hwnd?hwnd:video.own_window;
+                        const auto own=gui_.windows.find(video.own_window);
+                        if(own!=gui_.windows.end()){
+                            if(target!=video.own_window && own->second.visible)concealed=video.own_window;
+                            if(target==video.own_window && !own->second.visible && video.mode!=mci::Mode::Stopped)show=8;
+                        }
                     }
                     if(flags&0x40000U){
-                        const auto show=static_cast<std::uint32_t>(field(2*p,4));
-                        if(show>11)throw mci::Error(mci::bad_constant);
-                        video.hidden=show==0 || show==2 || show==6 || show==7 || show==11;
+                        show=static_cast<std::uint32_t>(field(2*p,4));
+                        if(*show>11)throw mci::Error(mci::bad_constant);
                     }
-                    if(flags&0x80000U)video.caption=string(field(2*p+4,p));
+                    if(flags&0x80000U)caption=string(field(2*p+4,p));
+                    if((show || caption) && !gui_.windows.contains(target))throw mci::Error(mci::no_window);
+                    video.window=target;
                     video.presented_frame=UINT64_MAX;
-                    return succeeded();
+                    if(!concealed && !show && !caption)return succeeded();
+                    return window_steps(id,[target,concealed,show,caption](const auto& api,GuestMemory&,GuestScratch& scratch)->service_callback::Task<std::uint32_t>{
+                        if(concealed)(void)co_await api("user32.dll","ShowWindow",{concealed,0});
+                        if(caption){
+                            const auto text=scratch.text(*caption);
+                            if(!text)co_return mci::memory;
+                            (void)co_await api("user32.dll","SetWindowTextW",{target,text});
+                        }
+                        if(show)(void)co_await api("user32.dll","ShowWindow",{target,*show});
+                        co_return 0U;
+                    });
                 }
                 if(command==mci::video_put || command==mci::video_where){
                     const bool putting=command==mci::video_put;
-                    check_flags(putting?0x70000U:0x60000U);
-                    const auto choice=flags&0x60000U;
-                    if(choice!=0x20000U && choice!=0x40000U)throw mci::Error(mci::conflicting_flags);
-                    const bool source=choice==0x20000U;
-                    auto& rect=source?video.source:video.target;
-                    block(p+16);
+                    check_flags(mci::video_rect|mci::video_source|mci::video_destination|mci::video_frame|mci::video_input|mci::video_display|mci::video_client);
+                    const auto choice=flags&(mci::video_source|mci::video_destination|mci::video_frame|mci::video_input|mci::video_display);
+                    if(!choice || (choice&(choice-1)))throw mci::Error(mci::conflicting_flags);
+                    if(choice&(mci::video_frame|mci::video_input))throw mci::Error(mci::unsupported);
+                    const bool display=choice==mci::video_display,source=choice==mci::video_source;
+                    const auto found=gui_.windows.find(video.window);
+                    if(display && found==gui_.windows.end())throw mci::Error(mci::no_window);
+                    const GuiRect picture{0,0,static_cast<std::int32_t>(video.clip->width()),static_cast<std::int32_t>(video.clip->height())};
+                    const auto client=found==gui_.windows.end()?picture:
+                        GuiRect{0,0,static_cast<std::int32_t>(found->second.width),static_cast<std::int32_t>(found->second.height)};
                     if(putting){
-                        if(!(flags&0x10000U))throw mci::Error(mci::missing_parameter);
+                        const bool client_area=(flags&mci::video_client)!=0,given=(flags&mci::video_rect)!=0;
+                        if(client_area && !display)throw mci::Error(mci::conflicting_flags);
                         GuiRect requested{};
-                        for(unsigned i=0;i<4;++i)requested[i]=static_cast<std::int32_t>(field(p+4*i));
-                        if(requested[0]>=requested[2] || requested[1]>=requested[3] ||
-                           (source && (requested[0]<0 || requested[1]<0 ||
-                            requested[2]>static_cast<std::int32_t>(video.clip->width()) ||
-                            requested[3]>static_cast<std::int32_t>(video.clip->height()))))throw mci::Error(mci::out_of_range);
-                        rect=requested;
+                        if(given){
+                            for(unsigned i=0;i<4;++i)requested[i]=static_cast<std::int32_t>(field(p+4*i));
+                            for(const unsigned i:{0U,1U}){
+                                const auto edge=std::int64_t{requested[i]}+requested[i+2];
+                                if(requested[i+2]<(display?0:1) || edge>INT32_MAX)throw mci::Error(mci::out_of_range);
+                                requested[i+2]=static_cast<std::int32_t>(edge);
+                            }
+                        }
                         video.presented_frame=UINT64_MAX;
-                        if(!source)video.fixed_target=true;
-                    }else{
-                        memory.check(GuestAddress{parameters+p},16,Access::Write);
-                        for(unsigned i=0;i<4;++i)
-                            memory.store(GuestAddress{parameters+p+4*i},32,static_cast<std::uint32_t>(rect[i]));
+                        if(display){
+                            // 沒有矩形時恢復影片大小並顯示；寬高皆為 0 時只移動。CLIENT 指定的是客戶區，換算成外框後再套用。
+                            const auto target=video.window;
+                            const auto style=found->second.style;
+                            return window_steps(id,[target,style,given,client_area,requested,picture](const auto& api,GuestMemory& m,GuestScratch& scratch)
+                                ->service_callback::Task<std::uint32_t>{
+                                const auto block=scratch.allocate(16);
+                                if(!block)co_return mci::memory;
+                                auto rect=given?requested:picture;
+                                const bool fixed_size=rect[0]==rect[2] && rect[1]==rect[3];
+                                if(client_area || !given){
+                                    for(unsigned i=0;i<4;++i)m.store(GuestAddress{block+4*i},32,static_cast<std::uint32_t>(rect[i]));
+                                    (void)co_await api("user32.dll","AdjustWindowRect",{block,style,0});
+                                    for(unsigned i=0;i<4;++i)rect[i]=static_cast<std::int32_t>(m.load(GuestAddress{block+4*i},32));
+                                }
+                                const std::uint64_t options=0x14U|(given?0U:0x42U)|(fixed_size?1U:0U); // NOZORDER、NOACTIVATE；SHOWWINDOW、NOMOVE；NOSIZE
+                                const auto moved=co_await api("user32.dll","SetWindowPos",{target,0,static_cast<std::uint32_t>(rect[0]),static_cast<std::uint32_t>(rect[1]),
+                                    static_cast<std::uint32_t>(rect[2]-rect[0]),static_cast<std::uint32_t>(rect[3]-rect[1]),options});
+                                co_return moved?0U:mci::no_window;
+                            });
+                        }
+                        if(source && given && (requested[0]<0 || requested[1]<0 || requested[2]>picture[2] || requested[3]>picture[3]))
+                            throw mci::Error(mci::out_of_range);
+                        if(source)video.source=given?requested:picture;
+                        else{
+                            video.target=given?requested:picture;
+                            video.fixed_target=given;
+                        }
+                        return succeeded();
                     }
+                    const bool maximum=(flags&mci::video_where_max)!=0;
+                    memory.check(GuestAddress{parameters+p},16,Access::Write);
+                    const auto output=GuestAddress{parameters+p};
+                    if(display){
+                        const auto target=video.window,parent=(found->second.style&0x40000000U)?found->second.parent:0;
+                        return window_steps(id,[target,parent,output,maximum](const auto& api,GuestMemory& m,GuestScratch& scratch)->service_callback::Task<std::uint32_t>{
+                            const auto block=scratch.allocate(16);
+                            if(!block)co_return mci::memory;
+                            m.fill(GuestAddress{block},0,16);
+                            if(maximum){
+                                for(const unsigned i:{0U,1U})m.store(GuestAddress{block+8+4*i},32,co_await api("user32.dll","GetSystemMetrics",{i}));
+                            }else{
+                                if(!(co_await api("user32.dll","GetWindowRect",{target,block})))co_return mci::no_window;
+                                if(parent)(void)co_await api("user32.dll","MapWindowPoints",{0,parent,block,2});
+                            }
+                            for(unsigned i=0;i<4;++i){
+                                const auto value=static_cast<std::uint32_t>(m.load(GuestAddress{block+4*i},32));
+                                const auto origin=i<2?0U:static_cast<std::uint32_t>(m.load(GuestAddress{block+4*(i-2)},32));
+                                m.store(GuestAddress{output.value+4*i},32,value-origin);
+                            }
+                            co_return 0U;
+                        });
+                    }
+                    const auto rect=maximum?(source?picture:client):source?video.source:video.fixed_target?video.target:client;
+                    for(unsigned i=0;i<4;++i)
+                        memory.store(GuestAddress{output.value+4*i},32,static_cast<std::uint32_t>(i<2?rect[i]:rect[i]-rect[i-2]));
                     return succeeded();
                 }
                 if(command==mci::video_update){

@@ -32,6 +32,6 @@
             }catch(...){release(device->root);throw;}
         }else if(service.family=="internal-d3d10" && (symbol=="SetTextFilterSize" || symbol=="GetTextFilterSize")){
             graphics_handled=true;auto device=typed(arg(0),Kind::Device);
-            if(symbol=="SetTextFilterSize"){require(u32(1)>0 && u32(2)>0);device->text_filter_size={u32(1),u32(2)};}
-            else {if(arg(1))memory.store(GuestAddress{arg(1)},32,device->text_filter_size[0]);if(arg(2))memory.store(GuestAddress{arg(2)},32,device->text_filter_size[1]);}
+            if(symbol=="SetTextFilterSize"){require(u32(1)>0 && u32(2)>0);device->swap_fields->text_filter_size={u32(1),u32(2)};}
+            else {if(arg(1))memory.store(GuestAddress{arg(1)},32,device->swap_fields->text_filter_size[0]);if(arg(2))memory.store(GuestAddress{arg(2)},32,device->swap_fields->text_filter_size[1]);}
         }

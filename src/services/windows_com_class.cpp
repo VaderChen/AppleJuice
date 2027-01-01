@@ -25,7 +25,8 @@ std::uint64_t method(const GuestMemory& memory,std::uint64_t object,unsigned ind
 std::optional<std::uint64_t> WindowsServices::com_apartment(std::uint64_t thread) const {
     if(auto entered=runtime_.com_contexts.entered_apartment(thread))return entered;
     const auto found=gui_.com_initializations.find(thread);
-    if(found==gui_.com_initializations.end() || found->second<16)return std::nullopt;
+    // 沒有自行初始化的執行緒在程序已有 MTA 時隱含屬於該 MTA，可直接建立與使用 COM 物件。
+    if(found==gui_.com_initializations.end() || found->second<16)return mta_alive()?std::optional<std::uint64_t>{0}:std::nullopt;
     return (found->second&2U)?thread:0;
 }
 bool WindowsServices::mta_alive(std::optional<std::uint64_t> except) const {

@@ -1,7 +1,9 @@
+#include "cold_fields.hpp"
 #include "ansi_codepage.hpp"
 #include "autorelease_scope.hpp"
 #include "service_callback_task.hpp"
 #include "d3d_format_support.hpp"
+#include "dxgi_frame_statistics.hpp"
 #include "x64arm/windows_paths.hpp"
 #include "x64arm/zeroed_array.hpp"
 #include "d3d11on12_bridge.hpp"
@@ -314,24 +316,56 @@ struct D3D11PipelineState {
     std::shared_ptr<GraphicsPipelineStatistics> pipeline_statistics{std::make_shared<GraphicsPipelineStatistics>()};
     std::vector<std::uint64_t> pipeline_queries;
 };
+// 常數緩衝最後一次整份更新的內容。許多程式每次繪製都重送同一份常數；與目前內容相同的更新沒有可觀察的效果，略過後不必複製內容、
+// 排入命令執行緒，也不必重新綁定。只用於只能當常數緩衝的 DEFAULT 緩衝：內容只會由 UpdateSubresource、Copy*、CopyStructureCount 與命令清單改變，
+// 前三者以 forget() 作廢這一份，命令清單重播以 epoch 作廢全部。很少重複的緩衝連續幾次不同後暫停比對，一直不重複就暫停得更久，不為它們付出複製成本。
+// 直接放在 Identity 內：暫停期間只碰更新本來就要讀寫的快取線。
+class D3D11RepeatedUpdate {
+public:
+    static constexpr std::uint32_t limit=1024;
+    static bool enabled() noexcept {
+        static const bool value=[] {const auto* text=std::getenv("X64ARM_D3D11_REPEATED_UPDATES");return !text || std::string_view(text)!="0";}();
+        return value;
+    }
+    void track(std::uint32_t size){size_=size;bytes_=std::make_unique_for_overwrite<std::uint8_t[]>(size);}
+    // 回傳 true 表示與目前內容相同；否則記下新內容，呼叫端接著寫入。
+    [[nodiscard]] bool same(std::span<const std::uint8_t> data,std::uint64_t epoch) noexcept {
+        if(!size_)return false;
+        if(paused_){--paused_;return false;}
+        if(data.size()!=size_){known_=false;return false;}
+        if(known_ && epoch_==epoch){
+            if(!std::memcmp(bytes_.get(),data.data(),size_)){changes_=pauses_=0;return true;}
+            if(++changes_==(pauses_?4:8)){changes_=0;paused_=static_cast<std::uint8_t>(32U<<pauses_);if(pauses_<2)++pauses_;known_=false;return false;}
+        }
+        std::memcpy(bytes_.get(),data.data(),size_);known_=true;epoch_=epoch;return false;
+    }
+    void forget() noexcept {known_=false;}
+private:
+    std::uint32_t size_{};bool known_{};std::uint8_t changes_{},paused_{},pauses_{};std::uint64_t epoch_{};std::unique_ptr<std::uint8_t[]> bytes_;
+};
 struct Identity {
     explicit Identity(Kind type):kind(type) {
         // 每個資源與檢視都有獨立身分。專屬資料只由對應身分持有，介面別名仍共用同一份。
+        // 各組欄位（見結構尾端）由用得到的種類在此配置，其餘種類只在真的寫入時才配置。
+        if(type<=Kind::EffectPass10)effect_fields.prepare();
         switch(type){
-        case Kind::Context:case Kind::StateBlock10:case Kind::ContextState:pipeline=std::make_unique<D3D11PipelineState>();break;
-        case Kind::ClassLinkage:class_linkage=std::make_unique<LinkageState>();break;
-        case Kind::ClassInstance:class_instance=std::make_unique<InstanceState>();break;
-        case Kind::Sprite10:sprite_state=std::make_unique<SpriteState>();break;
-        case Kind::Font10:font_state=std::make_unique<FontState>();break;
-        case Kind::DataLoader:data_loader=std::make_unique<DataLoader>();break;
+        case Kind::Context:pipeline=std::make_unique<D3D11PipelineState>();context_fields.prepare();query_fields.prepare();break;
+        case Kind::StateBlock10:case Kind::ContextState:pipeline=std::make_unique<D3D11PipelineState>();context_fields.prepare();break;
+        case Kind::Device:context_fields.prepare();swap_fields.prepare();video_fields.prepare();break;
+        case Kind::SwapChain:swap_fields.prepare();break;
+        case Kind::Query:case Kind::Predicate:case Kind::Fence:query_fields.prepare();break;
+        case Kind::Reflection:case Kind::Reflection10_1:case Kind::ReflectionBuffer:case Kind::ReflectionVariable:case Kind::ReflectionType:reflection_fields.prepare();break;
+        case Kind::Decoder:case Kind::View:case Kind::VideoEnumerator:case Kind::VideoProcessor:video_fields.prepare();break;
+        case Kind::ClassLinkage:effect_fields->class_linkage=std::make_unique<LinkageState>();break;
+        case Kind::ClassInstance:effect_fields->class_instance=std::make_unique<InstanceState>();break;
+        case Kind::DataLoader:effect_fields->data_loader=std::make_unique<DataLoader>();break;
+        case Kind::DataProcessor:effect_fields.prepare();break;
         default:break;
         }
+        if(type==Kind::Sprite10)effect_fields->sprite_state=std::make_unique<SpriteState>();
+        if(type==Kind::Font10)effect_fields->font_state=std::make_unique<FontState>();
     }
     std::unique_ptr<D3D11PipelineState> pipeline;
-    std::shared_ptr<SwapPresentation> presentation;
-    std::vector<std::uint64_t> on12_refs;
-    bool wrapped_acquired{};
-    std::uint32_t wrapped_in{},wrapped_out{};
     struct LinkageState {
         std::map<std::pair<std::string,std::uint32_t>,std::pair<std::uint32_t,std::uint64_t>> instances;
         std::map<std::string,std::uint32_t> types;
@@ -341,53 +375,22 @@ struct Identity {
         std::string name,type;
         std::array<std::uint32_t,8> desc{};
     };
-    std::unique_ptr<LinkageState> class_linkage;
-    std::unique_ptr<InstanceState> class_instance;
-    std::shared_ptr<dxbc::Reflection> reflection;
-    std::map<std::string,std::uint64_t> reflection_strings;
-    std::map<std::uint64_t,std::uint64_t> reflection_initials; // (常數緩衝<<32|變數) → 預設值區塊；GetDesc 每次回傳同一指標
-    std::uint64_t reflection_owner{};
-    std::uint32_t reflection_buffer{UINT32_MAX},reflection_variable{UINT32_MAX},reflection_offset{};
-    const dxbc::Type* reflection_type{};
 
     Kind kind{};
     bool api10{},predicate_value{},weak_bindings{};
     std::uint64_t pipeline_state_serial{};
-    std::shared_ptr<fx10::Program> effect;
-    std::shared_ptr<fx10::Type> effect_type;
-    const fx10::Annotation* effect_annotation{};
-    std::vector<std::uint8_t> effect_annotation_data;
-    std::uint64_t effect_owner{};
-    std::uint32_t effect_variable{UINT32_MAX},effect_buffer{UINT32_MAX},effect_technique{UINT32_MAX},effect_pass{UINT32_MAX},effect_element{},effect_offset{};
-    bool effect_valid{true},effect_optimized{},effect_anonymous{},effect_is_pool{};
-    std::uint64_t effect_pool{};
-    std::uint64_t effect_inline_shader{};
-    std::map<std::string,std::uint64_t> effect_handles;
-
-    std::shared_ptr<D3D10MeshData> mesh;
     struct SpriteState : D3D10SpriteData { std::shared_ptr<Identity> saved; };
     struct FontState {
         std::uint64_t dc{},handle{};
         std::map<unsigned,std::array<std::int32_t,4>> glyph_bounds;
         D3dxFontDrawCache draw_cache;
     };
-    std::unique_ptr<SpriteState> sprite_state;
-    std::unique_ptr<FontState> font_state;
     // D3D10 裝置擁有私有內容。D3D11 僅記位址，內容反向持有裝置，銷毀前清除此欄。
     std::uint64_t immediate_context{};
-    // 立即內容目前使用中的 ID3DDeviceContextState（內容持有參照；0 表示還沒切換過，使用裝置的預設狀態）。使用中的狀態存放在內容本身，
-    // 切換出去才移到狀態物件。
-    std::uint64_t active_state{};
-    std::array<std::uint32_t,2> text_filter_size{1,1};
     std::shared_ptr<NativeOpenGlContext> native;
     std::shared_ptr<GraphicsResource> resource;
-    // 交換鏈的完整前幀與下一幀；Present1 局部更新不能讀取未更新的 backbuffer 區域。
-    std::shared_ptr<GraphicsResource> present_frame,present_spare;
-    // 最後一次 Present 的 QPC 時間（10 MHz）、IDXGISwapChain1 背景色（DXGI_RGBA）與旋轉。
-    std::uint64_t present_ticks{};std::array<std::uint8_t,16> background_color{};std::uint32_t rotation{1};
     std::shared_ptr<GraphicsShader> shader;
     std::shared_ptr<GraphicsShader> normal_map_shader;
-    ShCubeShaders sh_cube_shaders;
     std::shared_ptr<GraphicsSampler> sampler;
     GraphicsView graphics_view;
     std::vector<GraphicsElement> layout;
@@ -395,65 +398,30 @@ struct Identity {
     // 前置快路徑的 bindings 節點快取：std::map 節點位址穩定，依名稱存取與快取指向同一向量。只建立在非弱綁定的 D3D11 裝置內容上
     //（D3D10 sprite 會整份換掉的是弱綁定內容）；bindings 整體被移走時（clear_bindings）要一併清掉。
     std::unique_ptr<D3D11FixedBindings> fixed_bindings;
-    std::shared_ptr<D3D11DeferredDrawPool> deferred_draw_pool; // 延遲內容才建立。
-    // 延遲內容的次要命令環（見 d3d11_command_stream.inc 的 D3D11DeferredStreams）：不在錄製執行緒上錄下的命令先放 side_commands，
-    // 標記是當時環的 head，由錄製執行緒依序併入 commands。兩者都只在圖形鎖內存取。
-    struct D3D11CommandStream* record_stream{};
-    std::deque<std::pair<std::uint64_t,RecordedGraphicsCommand>> side_commands;
     std::map<Guid,std::vector<std::uint8_t>> private_data;
     std::map<Guid,std::uint64_t> private_interfaces;
     std::vector<std::array<float,6>> viewports;
     std::vector<std::array<std::int32_t,4>> scissors;
     std::array<float,4> blend_factor{1,1,1,1};
-    GraphicsStreamStatistics stream_begin;
     bool warp_adapter{}; // 配接器：EnumWarpAdapter 建立的 WARP 身分（見 display_identity::warp_adapter_description）。
     // 查詢物件持有 Begin／End 快照，內容另持有累計計數。
     struct QueryStatistics { GraphicsPipelineStatistics begin,end; };
-    std::unique_ptr<QueryStatistics> query_statistics;
     std::uint32_t topology{},index_format{42},index_offset{},sample_mask{UINT32_MAX},stencil_reference{},priority{},query_size{},context_type{};
     std::uint64_t window{},factory{},adapter{},frames{},draws{},dispatches{};
-    bool remote_window{};
-    bool composition{}; // CreateSwapChainForComposition：沒有 HWND，window 為合成層繫結的視窗（0 表示只保留後方緩衝供合成）。
     std::vector<RecordedGraphicsCommand> commands;
-    std::map<std::pair<std::uint64_t,std::uint32_t>,DeferredGraphicsMap> deferred_maps;
     bool offered{};
-    std::vector<std::uint8_t> query_data;
-    // 事件查詢（D3D11_QUERY_EVENT）以後端完成旗標判定就緒，End 不等待 GPU。
-    std::shared_ptr<const std::atomic<bool>> query_fence;
     // staging 資源最後一次 GPU 存取（Copy*／UpdateSubresource／Unmap 上傳）的完成旗標，依序排在該命令之後。
     // Map 帶 D3D11_MAP_FLAG_DO_NOT_WAIT 時未完成即回 DXGI_ERROR_WAS_STILL_DRAWING；已完成的緩衝讀回不必等命令執行緒排空。
     std::shared_ptr<const std::atomic<bool>> gpu_fence;
     // STAGING 資源建立時沒有初始資料，之後也沒被 Copy*／UpdateSubresource 寫入或寫入型 Map：內容未定義（D3D11），
     // Map 直接回零填的區塊，不必等命令執行緒與 GPU 讀回。STAGING 不能綁到管線，GPU 寫入只來自複製目的。
     bool pristine{};
+    D3D11RepeatedUpdate repeated_update;
     // 曾在延遲內容錄製過以這個 STAGING 資源為目的的複製：內容在 ExecuteCommandList 重播時才改變，
     // 之後的寫入型 Map 不再保留區塊（保留的區塊可能是重播之前的內容）。
     bool deferred_staging_write{};
-    std::shared_ptr<const GraphicsTimestampFuture> query_timestamp;
-    // 遮蔽查詢：End 只記錄 fence 與取樣序號，GetData 在 fence 完成後才讀回可見度緩衝區。
-    std::uint64_t query_pending_sequence{};
-    std::uint32_t visibility_planned{}; // 遮蔽查詢可見度緩衝已排入清零的位元組數（Begin 歸零）。
-    // 立即內容的 OCCLUSION 查詢改用裝置內容共用的可見度池（d3d11_visibility_pool_enabled）：槽位只遞增不重用，
-    // 池建立時已清零；查詢以 {緩衝, 起始位元組, 槽數} 記錄取樣範圍（池用完換新池時分段）。
-    struct VisibilitySegment {std::shared_ptr<GraphicsResource> buffer;std::uint32_t base{},count{};};
-    std::vector<VisibilitySegment> visibility_segments;
-    std::shared_ptr<GraphicsResource> visibility_pool; // 裝置內容：目前的可見度池。
-    std::uint32_t visibility_cursor{}; // 裝置內容：池內下一個可用位元組。
-    bool visibility_pooled{}; // 查詢：本次 Begin 使用共用池。
-    std::uint32_t query_polls{}; // GetData 連續輪詢仍未完成的次數；達門檻時的保底提交見 GetData，避免永不完成。
-    std::uint64_t query_end_ticket{}; // 查詢：End 排入命令後的命令序號（0：同步後端，或延遲內容的 End 尚未重播）。
     std::uint64_t flush_ticket{}; // 立即內容：最後一次非等待提交排入後的命令序號；不大於此值的命令都已被提交涵蓋。
-    bool query_active{},query_ready{},query_issued{},fullscreen{}; // query_issued：建立後至少 End 過一次。
-    std::uint64_t fullscreen_output{};
-    std::array<std::int32_t,4> windowed_rect{};
-    std::uint32_t windowed_style{},windowed_ex_style{};
-    std::optional<std::array<std::uint32_t,4>> windowed_insets;
-    std::vector<std::uint8_t> target_mode;
-    std::chrono::steady_clock::time_point present_trace{};
     float min_lod{};
-    // ID3D11Query1 的 ContextType、ID3D11DeviceContext3 的硬體保護狀態、ID3D11Fence 已完成值與待觸發事件（值, 事件）。
-    std::uint32_t query_context{};bool hardware_protection{};
-    std::uint64_t fence_value{};std::vector<std::pair<std::uint64_t,std::uint64_t>> fence_events;GpuEventDelivery fence_delivery;
 
     std::uint64_t root{}, device{}, texture{}, current_view{}, mapped{}, lock_address{};
     // COM 引用計數所在的客體格位（見 reference_count）；建立根介面時配置。
@@ -462,7 +430,6 @@ struct Identity {
     // 內部持有者只在 graphics_mutex 下修改；外部計數仍共用 resident AOT 的原子格位。
     std::uint32_t internal_references{};
     bool internal_texture{};
-    std::uint64_t dxgi_layer{},dxgi_layer_storage{};
     std::uint32_t slice{}, creation_flags{}, feature_level{0xb000}, exception_mode{};
     struct SubresourceMap { std::uint64_t pointer{};std::size_t size{};std::uint32_t type{}; };
     // 每個 mip／array slice 的 CPU 映射獨立，不把整個資源當成單一鎖。
@@ -477,24 +444,14 @@ struct Identity {
     std::vector<std::uint64_t> allocations;
     std::array<std::uint32_t,11> texture_desc{};
     std::vector<std::vector<std::uint8_t>> pixels;
-    std::vector<video::DecodedFrame> video_frames;
     std::vector<std::uint64_t> generations;
     std::shared_ptr<GpuMemoryReservation> gpu_allocation;
-    std::vector<std::uint8_t> desc, config, view_desc;
-    // 影片處理器家族（d3d11_video_processor.inc）：Kind::View 的角色（0 解碼輸出、1 處理器輸入、2 處理器輸出）、
-    // 處理器的狀態，以及裝置上各處理器共用的轉換核心（第一次 Blt 時建立）。
-    std::uint32_t video_role{};
-    std::shared_ptr<d3d11_video::State> video_processor;
-    std::shared_ptr<std::shared_ptr<GraphicsShader>> video_shader;
-    std::map<std::uint32_t,Buffer> buffers;
-    std::unique_ptr<video::HardwareDecoder> codec;
-    std::vector<std::vector<std::uint8_t>> parameter_sets;
-    std::map<std::uint8_t,ReferenceSurface> reference_poc;
-    bool frame_active{}, submitted{}, protected_threads{};
-    std::uint64_t sequence{};
+    std::vector<std::uint8_t> desc, view_desc;
+    bool hardware_protection{}; // ID3D11DeviceContext3
+    bool protected_threads{};
+    std::uint64_t sequence{}; // 解碼器的影格序號、遮蔽查詢用掉的槽數、編譯結果的大小。
     // ID3DX10／ID3DX11DataLoader：來源（1 檔案、2 記憶體、3 資源）、檔案路徑，以及 Decompress 回傳的資料位址與長度（檔案載入器的資料在 allocations 內）。
     struct DataLoader { std::uint32_t source{};std::string path;std::uint64_t data{},size{};bool loaded{},d3d10{}; };
-    std::unique_ptr<DataLoader> data_loader;
     struct DataProcessor {
         bool info_only{},view{};
         std::uint64_t info_pointer{};
@@ -502,9 +459,112 @@ struct Identity {
         D3dxPreparedTexture prepared;
         std::optional<texture_image::Decoded> decoded;
     };
-    std::unique_ptr<DataProcessor> data_processor;
+    // 以下各組只有特定種類的物件用得到；緩衝、貼圖、檢視與著色器數量最多，不為它們保留空間。
+    struct EffectFields {
+        std::shared_ptr<fx10::Program> effect;
+        std::shared_ptr<fx10::Type> effect_type;
+        const fx10::Annotation* effect_annotation{};
+        std::vector<std::uint8_t> effect_annotation_data;
+        std::uint64_t effect_owner{};
+        std::uint32_t effect_variable{UINT32_MAX},effect_buffer{UINT32_MAX},effect_technique{UINT32_MAX},effect_pass{UINT32_MAX},effect_element{},effect_offset{};
+        bool effect_valid{true},effect_optimized{},effect_anonymous{},effect_is_pool{};
+        std::uint64_t effect_pool{};
+        std::uint64_t effect_inline_shader{};
+        std::map<std::string,std::uint64_t> effect_handles;
+        std::shared_ptr<D3D10MeshData> mesh;
+        std::unique_ptr<SpriteState> sprite_state;
+        std::unique_ptr<FontState> font_state;
+        std::unique_ptr<LinkageState> class_linkage;
+        std::unique_ptr<InstanceState> class_instance;
+        std::unique_ptr<DataLoader> data_loader;
+        std::unique_ptr<DataProcessor> data_processor;
+    };
+    struct ReflectionFields {
+        std::shared_ptr<dxbc::Reflection> reflection;
+        std::map<std::string,std::uint64_t> reflection_strings;
+        std::map<std::uint64_t,std::uint64_t> reflection_initials; // (常數緩衝<<32|變數) → 預設值區塊；GetDesc 每次回傳同一指標
+        std::uint64_t reflection_owner{};
+        std::uint32_t reflection_buffer{UINT32_MAX},reflection_variable{UINT32_MAX},reflection_offset{};
+        const dxbc::Type* reflection_type{};
+    };
+    struct SwapFields {
+        std::shared_ptr<SwapPresentation> presentation;
+        std::vector<std::uint64_t> on12_refs;
+        bool wrapped_acquired{},remote_window{},fullscreen{};
+        std::uint32_t wrapped_in{},wrapped_out{};
+        std::array<std::uint32_t,2> text_filter_size{1,1};
+        // 交換鏈的完整前幀與下一幀；Present1 局部更新不能讀取未更新的 backbuffer 區域。
+        std::shared_ptr<GraphicsResource> present_frame,present_spare;
+        // 最後一次 Present 的 QPC 時間（10 MHz）、IDXGISwapChain1 背景色（DXGI_RGBA）與旋轉。
+        std::uint64_t present_ticks{};std::array<std::uint8_t,16> background_color{};std::uint32_t rotation{1};
+        bool composition{}; // CreateSwapChainForComposition：沒有 HWND，window 為合成層繫結的視窗（0 表示只保留後方緩衝供合成）。
+        std::uint64_t fullscreen_output{};
+        std::array<std::int32_t,4> windowed_rect{};
+        std::uint32_t windowed_style{},windowed_ex_style{};
+        std::optional<std::array<std::uint32_t,4>> windowed_insets;
+        std::vector<std::uint8_t> target_mode;
+        std::chrono::steady_clock::time_point present_trace{};
+        std::uint64_t dxgi_layer{},dxgi_layer_storage{};
+    };
+    struct ContextFields {
+        // 立即內容目前使用中的 ID3DDeviceContextState（內容持有參照；0 表示還沒切換過，使用裝置的預設狀態）。使用中的狀態存放在內容本身，
+        // 切換出去才移到狀態物件。
+        std::uint64_t active_state{};
+        ShCubeShaders sh_cube_shaders;
+        std::shared_ptr<D3D11DeferredDrawPool> deferred_draw_pool; // 延遲內容才建立。
+        // 延遲內容的次要命令環（見 d3d11_command_stream.inc 的 D3D11DeferredStreams）：不在錄製執行緒上錄下的命令先放 side_commands，
+        // 標記是當時環的 head，由錄製執行緒依序併入 commands。兩者都只在圖形鎖內存取。
+        struct D3D11CommandStream* record_stream{};
+        std::deque<std::pair<std::uint64_t,RecordedGraphicsCommand>> side_commands;
+        std::map<std::pair<std::uint64_t,std::uint32_t>,DeferredGraphicsMap> deferred_maps;
+    };
+    struct QueryFields {
+        std::unique_ptr<QueryStatistics> query_statistics;
+        GraphicsStreamStatistics stream_begin;
+        std::vector<std::uint8_t> query_data;
+        bool query_active{},query_ready{},query_issued{}; // query_issued：建立後至少 End 過一次。
+        // 事件查詢（D3D11_QUERY_EVENT）以後端完成旗標判定就緒，End 不等待 GPU。
+        std::shared_ptr<const std::atomic<bool>> query_fence;
+        std::shared_ptr<const GraphicsTimestampFuture> query_timestamp;
+        // 遮蔽查詢：End 只記錄 fence 與取樣序號，GetData 在 fence 完成後才讀回可見度緩衝區。
+        std::uint64_t query_pending_sequence{};
+        std::uint32_t visibility_planned{}; // 遮蔽查詢可見度緩衝已排入清零的位元組數（Begin 歸零）。
+        // 立即內容的 OCCLUSION 與 OCCLUSION_PREDICATE 查詢改用裝置內容共用的可見度池（d3d11_visibility_pool_enabled）：槽位只遞增不重用，
+        // 池建立時已清零；查詢以 {緩衝, 起始位元組, 槽數} 記錄取樣範圍（池用完換新池時分段）。
+        struct VisibilitySegment {std::shared_ptr<GraphicsResource> buffer;std::uint32_t base{},count{};};
+        std::vector<VisibilitySegment> visibility_segments;
+        std::shared_ptr<GraphicsResource> visibility_pool; // 裝置內容：目前的可見度池。
+        std::uint32_t visibility_cursor{}; // 裝置內容：池內下一個可用位元組。
+        bool visibility_pooled{}; // 查詢：本次 Begin 使用共用池。
+        std::uint32_t query_polls{}; // GetData 連續輪詢仍未完成的次數；達門檻時的保底提交見 GetData，避免永不完成。
+        std::uint64_t query_end_ticket{}; // 查詢：End 排入命令後的命令序號（0：同步後端，或延遲內容的 End 尚未重播）。
+        // ID3D11Query1 的 ContextType、ID3D11Fence 已完成值與待觸發事件（值, 事件）。
+        std::uint32_t query_context{};
+        std::uint64_t fence_value{};std::vector<std::pair<std::uint64_t,std::uint64_t>> fence_events;GpuEventDelivery fence_delivery;
+    };
+    struct VideoFields {
+        std::vector<video::DecodedFrame> video_frames;
+        std::vector<std::uint8_t> config;
+        // 影片處理器家族（d3d11_video_processor.inc）：Kind::View 的角色（0 解碼輸出、1 處理器輸入、2 處理器輸出）、
+        // 處理器的狀態，以及裝置上各處理器共用的轉換核心（第一次 Blt 時建立）。
+        std::uint32_t video_role{};
+        std::shared_ptr<d3d11_video::State> video_processor;
+        std::shared_ptr<std::shared_ptr<GraphicsShader>> video_shader;
+        std::map<std::uint32_t,Buffer> buffers;
+        std::unique_ptr<video::HardwareDecoder> codec;
+        std::vector<std::vector<std::uint8_t>> parameter_sets;
+        std::map<std::uint8_t,ReferenceSurface> reference_poc;
+        bool frame_active{},submitted{};
+    };
+    ColdFields<EffectFields> effect_fields;
+    ColdFields<ReflectionFields> reflection_fields;
+    ColdFields<SwapFields> swap_fields;
+    ColdFields<ContextFields> context_fields;
+    ColdFields<QueryFields> query_fields;
+    ColdFields<VideoFields> video_fields;
 };
 struct Object { Kind kind; std::shared_ptr<Identity> identity; };
+Identity::SwapFields& fullscreen_fields(Identity& id){return *id.swap_fields.operator->();} // 見 graphics_fullscreen_window.inc
 // COM 引用計數存放在客體記憶體：每個身分一格 32 位元（建立根介面時配置、初值 1），各介面物件 [this+指標寬] 指向它。
 // x64 的 AddRef 與非最後一次 Release 由客體常式直接以原子指令完成（guest_thread_x64.s 的 ComBridgeAddRef／ComBridgeRelease），
 // 宿主讀寫同一格也一律使用原子操作；格位不在可原生存取的單頁內時退回一般讀寫（此時沒有客體常式能同時存取）。
@@ -517,10 +577,10 @@ std::optional<std::uint32_t> adjust_references(GuestMemory& memory,const Identit
 template<class Hold>
 void write_fullscreen_state(GuestMemory& memory,const Identity& swap,std::uint64_t flag,std::uint64_t target,
                             std::uint8_t pointer_bits,Hold&& hold){
-    if(flag)memory.store(GuestAddress{flag},32,swap.fullscreen?1:0);
+    if(flag)memory.store(GuestAddress{flag},32,swap.swap_fields->fullscreen?1:0);
     if(!target)return;
     memory.check(GuestAddress{target},pointer_bits/8,Access::Write);
-    const auto output=swap.fullscreen?swap.fullscreen_output:0;
+    const auto output=swap.swap_fields->fullscreen?swap.swap_fields->fullscreen_output:0;
     if(output)hold(output);
     memory.store(GuestAddress{target},pointer_bits,output);
 }
@@ -554,7 +614,7 @@ void put_word(std::vector<std::uint8_t>& data,std::size_t at,std::uint32_t value
 // IDXGISwapChain1::GetFullscreenDesc 與 D3D12 交換鏈的 GetDesc（見 dxgi_display_swap_fullscreen_desc）共用。
 std::vector<std::uint8_t> swap_fullscreen_desc(const Identity& swap) {
     std::vector<std::uint8_t> desc(20);
-    std::copy_n(swap.target_mode.begin()+8,8,desc.begin());put_word(desc,8,word(swap.target_mode,20));put_word(desc,12,word(swap.target_mode,24));put_word(desc,16,swap.fullscreen?0:1);
+    std::copy_n(swap.swap_fields->target_mode.begin()+8,8,desc.begin());put_word(desc,8,word(swap.swap_fields->target_mode,20));put_word(desc,12,word(swap.swap_fields->target_mode,24));put_word(desc,16,swap.swap_fields->fullscreen?0:1);
     return desc;
 }
 std::vector<std::uint8_t> decoder_config() {
@@ -742,6 +802,7 @@ struct D3D11State {
     // IDXGIOutput::TakeOwnership 的持有裝置（單一公開輸出）；ReleaseOwnership 或裝置釋放前保留。
     std::uint64_t output_owner{};bool output_owner_exclusive{};
     std::uint64_t linkage_draws{},linkage_cache_hits{},linkage_uploads{},linkage_readback_bytes{};
+    std::uint64_t command_list_epoch{},repeated_updates{}; // 見 D3D11RepeatedUpdate。
     std::uint64_t destroyed_objects{},draw_cache_full{},draw_cache_incremental{},draw_cache_refresh{};
     std::uint64_t rejected_view_releases{};
     std::array<std::uint64_t,6> unmap_calls{},unmap_bytes{}; // 依 Map 類型累計上傳次數與位元組（診斷 X64ARM_TRACE_GRAPHICS_STATS）。
@@ -836,7 +897,7 @@ bool WindowsServices::d3d12_swap_query_local(std::uint64_t swap) const {
     const auto found=d3d11_->display_swaps.find(swap);
     if(found==d3d11_->display_swaps.end())return false;
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_LOCAL_DXGI_OUTPUT");return !value || std::string_view(value)!="0";}();
-    return !found->second->fullscreen || (enabled && found->second->fullscreen_output);
+    return !found->second->swap_fields->fullscreen || (enabled && found->second->swap_fields->fullscreen_output);
 }
 namespace detail {
 std::shared_ptr<void> host_anonymous_pages(std::size_t size); // windows_mapping.cpp
@@ -914,7 +975,7 @@ template<class Arguments>
 std::uint32_t d3d11_read_issued_query(GuestMemory& memory,const std::shared_ptr<Identity>& context,
     const std::shared_ptr<Identity>& query,std::uint32_t type,const Arguments& arg){
     const auto u32=[&](unsigned i){return static_cast<std::uint32_t>(arg(i));};
-    if(query->query_fence && query->query_fence->load(std::memory_order_acquire)){
+    if(query->query_fields->query_fence && query->query_fields->query_fence->load(std::memory_order_acquire)){
         if(type==1 || type==5){
             // fence 已完成：只讀本查詢的取樣範圍，不等待同一緩衝上較新的批次，也不排空命令執行緒。
             std::uint64_t total=0;
@@ -923,51 +984,51 @@ std::uint32_t d3d11_read_issued_query(GuestMemory& memory,const std::shared_ptr<
                 const auto samples=context->native->graphics_read_completed(view);
                 for(std::size_t i=0;i<count && (i+1)*8<=samples.size();++i){std::uint64_t value=0;std::memcpy(&value,samples.data()+i*8,8);total+=value;}
             };
-            if(query->visibility_pooled)for(const auto& segment:query->visibility_segments)add(segment.buffer,segment.base,segment.count);
-            else add(query->resource,0,query->query_pending_sequence);
-            std::fill(query->query_data.begin(),query->query_data.end(),0);
-            if(type==5)put_word(query->query_data,0,total?1U:0U);else std::memcpy(query->query_data.data(),&total,8);
+            if(query->query_fields->visibility_pooled)for(const auto& segment:query->query_fields->visibility_segments)add(segment.buffer,segment.base,segment.count);
+            else add(query->resource,0,query->query_fields->query_pending_sequence);
+            std::fill(query->query_fields->query_data.begin(),query->query_fields->query_data.end(),0);
+            if(type==5)put_word(query->query_fields->query_data,0,total?1U:0U);else std::memcpy(query->query_fields->query_data.data(),&total,8);
         }
         if(type==4){
             // 可見度計數是通過深度／模板測試的樣本數（多重取樣時每樣本一計），作為像素著色器呼叫數；其餘欄位是 End 與 Begin 快照的差。
             std::uint64_t pixels=0;
-            for(const auto& segment:query->visibility_segments){
+            for(const auto& segment:query->query_fields->visibility_segments){
                 if(!segment.count)continue;GraphicsView view{segment.buffer};view.first=segment.base;view.count=segment.count*8U;
                 const auto samples=context->native->graphics_read_completed(view);
                 for(std::size_t i=0;i<segment.count && (i+1)*8<=samples.size();++i){std::uint64_t value=0;std::memcpy(&value,samples.data()+i*8,8);pixels+=value;}
             }
-            const auto& a=query->query_statistics->begin;const auto& b=query->query_statistics->end;
+            const auto& a=query->query_fields->query_statistics->begin;const auto& b=query->query_fields->query_statistics->end;
             const std::array<std::uint64_t,11> values{b.ia_vertices-a.ia_vertices,b.ia_primitives-a.ia_primitives,b.vs_invocations-a.vs_invocations,
                 b.gs_invocations-a.gs_invocations,b.gs_primitives-a.gs_primitives,b.c_invocations-a.c_invocations,b.c_primitives-a.c_primitives,
                 pixels,b.hs_invocations-a.hs_invocations,b.ds_invocations-a.ds_invocations,b.cs_invocations-a.cs_invocations};
-            std::memcpy(query->query_data.data(),values.data(),sizeof values);
+            std::memcpy(query->query_fields->query_data.data(),values.data(),sizeof values);
         }
-        query->query_ready=true;query->query_fence.reset();
+        query->query_fields->query_ready=true;query->query_fields->query_fence.reset();
     }
-    if(query->query_timestamp && query->query_timestamp->done.load(std::memory_order_acquire)){
-        const auto& stamp=query->query_timestamp->value;
-        if(type==2)std::memcpy(query->query_data.data(),&stamp.ticks,8);
-        else {std::memcpy(query->query_data.data(),&stamp.frequency,8);put_word(query->query_data,8,stamp.disjoint?1U:0U);}
-        query->query_ready=true;query->query_timestamp.reset();
+    if(query->query_fields->query_timestamp && query->query_fields->query_timestamp->done.load(std::memory_order_acquire)){
+        const auto& stamp=query->query_fields->query_timestamp->value;
+        if(type==2)std::memcpy(query->query_fields->query_data.data(),&stamp.ticks,8);
+        else {std::memcpy(query->query_fields->query_data.data(),&stamp.frequency,8);put_word(query->query_fields->query_data,8,stamp.disjoint?1U:0U);}
+        query->query_fields->query_ready=true;query->query_fields->query_timestamp.reset();
     }
     // D3D11 契約：未完成回 S_FALSE；GetData 沒帶 D3D11_ASYNC_GETDATA_DONOTFLUSH 才隱含提交，End 已被先前的提交涵蓋就不重複（見 d3d11_flush_covering）。
     // 連續輪詢 32 次仍未完成的保底，避免永不完成：沒帶旗標者實際提交一次（涵蓋提交曾失敗等未預期情況）；帶旗標者只在 End 尚未被任何提交涵蓋時
     // 提交，相當於 runtime 自行送出命令（Flush 文件），其餘輪詢不提交。X64ARM_D3D11_QUERY_DONOTFLUSH_BACKSTOP=0 帶旗標時完全不提交（可能如文件所述永遠未完成）。
-    if(!query->query_ready){
+    if(!query->query_fields->query_ready){
         static const bool donotflush_backstop=[] {const auto* value=std::getenv("X64ARM_D3D11_QUERY_DONOTFLUSH_BACKSTOP");return !value || std::string_view(value)!="0";}();
-        const bool backstop=++query->query_polls>=32U;
+        const bool backstop=++query->query_fields->query_polls>=32U;
         static const bool trace_stall=std::getenv("X64ARM_TRACE_METAL_TIMESTAMP")!=nullptr;
-        if(trace_stall && (query->query_polls==1U || query->query_polls==6U || backstop))std::fprintf(stderr,"[ts] getdata type=%u flags=%u polls=%u end=%llu flushed=%llu now=%llu ts=%p fence=%d\n",type,u32(4),query->query_polls,
-            static_cast<unsigned long long>(query->query_end_ticket),static_cast<unsigned long long>(context->flush_ticket),static_cast<unsigned long long>(context->native->graphics_ticket()),
-            static_cast<const void*>(query->query_timestamp.get()),query->query_fence?1:0);
-        if(backstop)query->query_polls=0;
-        if(!(u32(4)&1U))d3d11_flush_covering(context,backstop?0:query->query_end_ticket);
-        else if(backstop && donotflush_backstop)d3d11_flush_covering(context,query->query_end_ticket);
+        if(trace_stall && (query->query_fields->query_polls==1U || query->query_fields->query_polls==6U || backstop))std::fprintf(stderr,"[ts] getdata type=%u flags=%u polls=%u end=%llu flushed=%llu now=%llu ts=%p fence=%d\n",type,u32(4),query->query_fields->query_polls,
+            static_cast<unsigned long long>(query->query_fields->query_end_ticket),static_cast<unsigned long long>(context->flush_ticket),static_cast<unsigned long long>(context->native->graphics_ticket()),
+            static_cast<const void*>(query->query_fields->query_timestamp.get()),query->query_fields->query_fence?1:0);
+        if(backstop)query->query_fields->query_polls=0;
+        if(!(u32(4)&1U))d3d11_flush_covering(context,backstop?0:query->query_fields->query_end_ticket);
+        else if(backstop && donotflush_backstop)d3d11_flush_covering(context,query->query_fields->query_end_ticket);
         return 1;
     }
     if(const auto data=arg(2)){
         if(u32(3)!=query->query_size)throw std::invalid_argument("D3D11 參數或狀態不合法：GetData");
-        memory.write(GuestAddress{data},query->query_data);
+        memory.write(GuestAddress{data},query->query_fields->query_data);
     }
     return 0;
 }
@@ -1035,14 +1096,14 @@ std::optional<MediaSurface> WindowsServices::media_graphics_surface(std::uint64_
         const auto width=id->texture_desc[0],height=id->texture_desc[1];const auto size=static_cast<std::uint64_t>(width)*height*3/2;if(size>256U*1024U*1024U)return {};
         result.row_pitch=width;result.height=height;result.size=static_cast<std::uint32_t>(size);result.format=103;
         result.read=[id,index,width,height,size]{
-            if(!id->pixels[index].empty())return id->pixels[index];const auto& frame=id->video_frames[index];
+            if(!id->pixels[index].empty())return id->pixels[index];const auto& frame=id->video_fields->video_frames[index];
             if(!frame.native)return std::vector<std::uint8_t>(static_cast<std::size_t>(size));
             auto bytes=frame.native->copy_nv12();if(frame.width==width && frame.height==height)return bytes;
             if(frame.width>width || frame.height>height)throw std::invalid_argument("MF surface 的影格尺寸不符");std::vector<std::uint8_t> output(static_cast<std::size_t>(size));
             for(unsigned y=0;y<frame.height;++y)std::copy_n(bytes.begin()+static_cast<std::ptrdiff_t>(y*frame.width),frame.width,output.begin()+static_cast<std::ptrdiff_t>(y*width));
             for(unsigned y=0;y<frame.height/2;++y)std::copy_n(bytes.begin()+static_cast<std::ptrdiff_t>((frame.height+y)*frame.width),frame.width,output.begin()+static_cast<std::ptrdiff_t>((height+y)*width));return output;
         };
-        result.write=[id,index,size](std::span<const std::uint8_t> bytes){if(bytes.size()!=size)throw std::invalid_argument("MF NV12 資料長度不符");id->pixels[index].assign(bytes.begin(),bytes.end());id->video_frames[index]={};++id->generations[index];};
+        result.write=[id,index,size](std::span<const std::uint8_t> bytes){if(bytes.size()!=size)throw std::invalid_argument("MF NV12 資料長度不符");id->pixels[index].assign(bytes.begin(),bytes.end());id->video_fields->video_frames[index]={};++id->generations[index];};
     }
     return result;
 }
@@ -1268,8 +1329,8 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
         const auto self=d3d11_->objects.find_fast(call(0));
         if(self==d3d11_->objects.end() || !self->second.identity)return verdict(0,false);
         const auto& id=*self->second.identity;
-        if(id.api10 || id.effect_is_pool)return verdict(1,false);
-        if(id.dxgi_layer)return verdict(2,false);
+        if(id.api10 || id.effect_fields->effect_is_pool)return verdict(1,false);
+        if(id.swap_fields->dxgi_layer)return verdict(2,false);
         if(id.kind!=self->second.kind)return verdict(3,false);
         if(!id.interfaces.contains(id.kind))return verdict(4,false);
         // 輸出指標所在頁不可是寫入時複製頁（共用映射鎖下不能私有化）。
@@ -1290,7 +1351,7 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
     if(symbol=="SwapDeviceContextState"){
         const WindowsCall call(state,memory,service);
         const auto self=d3d11_->objects.find_fast(call(0));
-        if(self==d3d11_->objects.end() || self->second.kind!=Kind::Context || !self->second.identity || !self->second.identity->active_state)return false;
+        if(self==d3d11_->objects.end() || self->second.kind!=Kind::Context || !self->second.identity || !self->second.identity->context_fields->active_state)return false;
     }
     // worker 上：FinishCommandList 只取預備槽建立命令清單物件（vtable 已快取、至少 6 個槽且頁面不是寫入時複製頁），
     // ExecuteCommandList 只在立即內容重播；釋放進延後清單。X64ARM_D3D11_COMMAND_LIST_WORKER=0 交回協調者本地路徑。
@@ -1318,7 +1379,7 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
         case Kind::Reflection:case Kind::Reflection10_1:case Kind::ReflectionBuffer:case Kind::ReflectionVariable:case Kind::ReflectionType:break;
         default:return false;
         }
-        if(!found->second.identity || !found->second.identity->reflection)return false;
+        if(!found->second.identity || !found->second.identity->reflection_fields->reflection)return false;
         d3d11_local_refusal=nullptr;return true;
     }
     // 診斷：X64ARM_TRACE_D3D11_COORDINATED=1 統計到達協調者本地路徑的 Map／Unmap／CreateTexture2D 的資源型態與參數
@@ -1388,10 +1449,10 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
                 const auto& context=*found->second.identity;const auto& id=*resource->second.identity;const auto& d=id.resource->desc;
                 const auto index=static_cast<std::uint32_t>(arg(2));
                 if(!d.levels || index>=d.levels*d.layers)return false;
-                const auto found_map=context.deferred_maps.find(std::pair{id.root,index});
+                const auto found_map=context.context_fields->deferred_maps.find(std::pair{id.root,index});
                 // 免複製更名：WRITE_DISCARD 有現成配對、NO_OVERWRITE／Unmap 沿用這個內容上的配對時，worker 不碰 heap 即可完成；
                 // 沒有配對而池未滿時交協調者建立。判斷與 d3d11_deferred_handlers.inc 相同。
-                const bool alias_mapped=found_map!=context.deferred_maps.end() && found_map->second.alias;
+                const bool alias_mapped=found_map!=context.context_fields->deferred_maps.end() && found_map->second.alias;
                 bool alias_path=false;
                 if(symbol=="Map"){
                     const auto type=static_cast<std::uint32_t>(arg(3));
@@ -1412,7 +1473,7 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
                     const auto block=blocks->second.back();
                     if(memory.is_copy_on_write(GuestAddress{block}) || memory.is_copy_on_write(GuestAddress{block+size-1}))return false;
                 }else{
-                    if(found_map==context.deferred_maps.end() || !found_map->second.pointer)return false;
+                    if(found_map==context.context_fields->deferred_maps.end() || !found_map->second.pointer)return false;
                     const auto size=found_map->second.bytes.size();
                     if(!size || size>(std::size_t{4}<<20) || d3d11_->map_block_bytes+size>(std::size_t{64}<<20))return false;
                     const auto live=allocations_.find(found_map->second.pointer);if(live==allocations_.end() || live->second!=d3d11_block_logical(size))return false;
@@ -1503,8 +1564,14 @@ bool WindowsServices::d3d11_local_eligible(const GuestState& state,GuestMemory& 
             if(static_cast<std::uint32_t>(memory.load(GuestAddress{desc+misc_at},32))&~5U)return false;
         }
     }
-    // 交換鏈的全螢幕狀態查詢（UE 每幀一次）只讀狀態；要取回輸出時會持有物件參照，交完整路徑。
-    if(symbol=="GetFullscreenState")return found->second.kind==Kind::SwapChain && !arg(2);
+    // 交換鏈的全螢幕狀態查詢（UE 每幀一次）只讀狀態。同時要取回輸出時，視窗模式只寫回空指標；全螢幕要增加輸出物件的參照，
+    // 只在協調者本地完成。
+    if(symbol=="GetFullscreenState"){
+        if(found->second.kind!=Kind::SwapChain)return false;
+        if(!arg(2))return true;
+        const auto& swap=*found->second.identity;
+        return detail::local_query_enabled(16) && (!swap.swap_fields->fullscreen || !swap.swap_fields->fullscreen_output || (coordinator && d3d11_->objects.contains(swap.swap_fields->fullscreen_output)));
+    }
     // 交換鏈描述同樣只讀狀態並寫回參數緩衝區；呈現次數要等已排入的命令完成，只在協調者（已先清空命令串流）本地完成。
     // 無效指標與種類不符交完整路徑回報。
     if(symbol=="SwapGetDesc" || symbol=="SwapGetDesc1" || symbol=="GetFullscreenDesc" || symbol=="GetHwnd" || symbol=="GetRotation" ||
@@ -1555,6 +1622,56 @@ bool WindowsServices::dxgi_guest_layers() const noexcept {
 // 延後銷毀清單待處理、比對模式）一律交給完整路徑，例外與錯誤回報不變。X64ARM_D3D11_FRONT_PATH=0 關閉。
 // IA／*Set* 狀態設定同樣先走前置路徑（d3d11_setter_front_path.inc）；X64ARM_D3D11_SETTER_FRONT_PATH=0 只關閉這一段。
 std::optional<std::uint32_t> WindowsServices::invoke_d3d11(GuestState& state,GuestMemory& memory,const WindowsServiceDescriptor& service) {
+    static const bool front_path=[] {const auto* value=std::getenv("X64ARM_D3D11_FRONT_PATH");return !value || std::string_view(value)!="0";}();
+    static const bool setter_front_path=[] {const auto* value=std::getenv("X64ARM_D3D11_SETTER_FRONT_PATH");return front_path && (!value || std::string_view(value)!="0");}();
+    static const bool draw_front_path=[] {const auto* value=std::getenv("X64ARM_D3D11_DRAW_FRONT_PATH");return front_path && (!value || std::string_view(value)!="0");}();
+    const auto symbol=service.symbol;
+    // 狀態設定、繪製與緩衝更新的前置路徑；回傳 true 表示已完成並返回客體。
+    const auto front_call=[&]()->bool {
+        if(const auto setter=setter_front_path?d3d11_setter_method(service):D3D11SetterMethod{};setter.kind!=D3D11Setter::None && d3d11_ && service.family=="internal-d3d11"){
+            std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
+            auto& bridge=*d3d11_;
+            if(runtime_.network.external_io && (graphics_local() || bridge.deferred_releases.empty())){
+                const WindowsCall arg(state,memory,service);
+                if(d3d11_setter_front_path(bridge,memory,arg,[&](std::uint64_t at,std::uint8_t bits){return memory.load(GuestAddress{at},bits);},setter,x86_)){++bridge.setter_front_hits;arg.return_to(state,0);return true;}
+                ++bridge.setter_front_fallbacks;
+            }
+        }
+        if(const auto method=draw_front_path?d3d11_draw_method(service):D3D11DrawMethod::None;method!=D3D11DrawMethod::None && d3d11_ && service.family=="internal-d3d11"){
+            std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
+            auto& bridge=*d3d11_;
+            if(runtime_.network.external_io && (graphics_local() || bridge.deferred_releases.empty())){
+                const WindowsCall arg(state,memory,service);
+                std::array<std::uint64_t,6> values{};for(unsigned i=0;i<std::min<unsigned>(service.arguments,values.size());++i)values[i]=arg(i);
+                // 繪製不碰客體記憶體，卻可能等命令執行緒：通過資格後放開 worker 持有的映射共用鎖，寫者不必等這段（否則所有 worker 服務都跟著等）。
+                // 返回位址先讀好；x86 由 return_to 處理堆疊參數，維持持鎖。
+                auto* const guard=x86_?nullptr:detail::d3d11_worker_mapping_guard();std::uint64_t return_target=0;
+                const auto release_mapping=[&]{if(guard){return_target=memory.load(GuestAddress{state.reg(Gpr::Rsp)},64);guard->unlock();}};
+                const bool done=!d3d11_front_exception && d3d11_draw_front_path(bridge,values,method,symbol,release_mapping);
+                if(done){
+                    ++bridge.draw_front_hits;
+                    if(guard && !guard->owns_lock()){state.rip=GuestAddress{return_target};state.reg(Gpr::Rax)=0;state.reg(Gpr::Rsp)+=8;}
+                    else arg.return_to(state,0);
+                    return true;
+                }
+                ++bridge.draw_front_fallbacks;
+                if(guard && !guard->owns_lock())throw detail::D3D11RelockMapping{};
+            }
+        }
+        if(front_path && symbol=="UpdateSubresource" && d3d11_ && service.family=="internal-d3d11" && !d3d11_front_exception){
+            std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
+            auto& bridge=*d3d11_;
+            if(runtime_.network.external_io && (graphics_local() || bridge.deferred_releases.empty())){
+                const WindowsCall arg(state,memory,service);
+                const auto bytes=[&](std::uint64_t at,std::size_t size){return memory.readable_prefix(GuestAddress{at},size);};
+                if(d3d11_update_front_path(bridge,bytes,std::array{arg(0),arg(1),arg(2),arg(3),arg(4)})){arg.return_to(state,0);return true;}
+            }
+        }
+        return false;
+    };
+    // 本地路徑（worker、協調者本地、串流執行緒）不經下面的排空、統計與建立類轉接，直接先試；每幀上萬次的呼叫不必逐一比對那些名稱。
+    const bool front_tried=graphics_local() && d3d11_ && service.family=="internal-d3d11" && !dxgi_guest_layers();
+    if(front_tried && front_call())return std::nullopt;
     if(dxgi_guest_layers() &&
        service_callback::completed(this,threads_.current,"DXGI 聚合物件",state))
         return nested_continuation(state,memory,"DXGI 聚合物件",[](GuestState&,GuestMemory&)
@@ -1653,10 +1770,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11(GuestState& state,Gue
        !dxgi_guest_layers() && d3d11_stream_full_enqueue(state,memory,service))return std::nullopt;
     // 完整服務要看到佇列裡所有命令的結果（worker、協調者本地與串流執行緒自己都是本地路徑，各有處理）；擁有者自己的 Map／Unmap 只等同一資源。
     if(d3d11_stream_ && !graphics_local() && !d3d11_stream_owner_resource_sync(state,memory,service))d3d11_stream_full_service_sync(service);
-    static const bool front_path=[] {const auto* value=std::getenv("X64ARM_D3D11_FRONT_PATH");return !value || std::string_view(value)!="0";}();
-    static const bool setter_front_path=[] {const auto* value=std::getenv("X64ARM_D3D11_SETTER_FRONT_PATH");return front_path && (!value || std::string_view(value)!="0");}();
-    static const bool draw_front_path=[] {const auto* value=std::getenv("X64ARM_D3D11_DRAW_FRONT_PATH");return front_path && (!value || std::string_view(value)!="0");}();
-    const auto symbol=service.symbol;
 #include "d3d_creation_exports.inc"
 #include "d3d_layer_creation.inc"
     if(front_path && symbol=="Map" && graphics_local() && d3d11_ && service.family=="internal-d3d11" &&
@@ -1665,36 +1778,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11(GuestState& state,Gue
         const WindowsCall arg(state,memory,service);
         if(enabled && d3d11_append_map(*d3d11_,memory,arg,x86_)){arg.return_to(state,0);return std::nullopt;}
     }
-    if(const auto setter=setter_front_path?d3d11_setter_method(service):D3D11SetterMethod{};setter.kind!=D3D11Setter::None && d3d11_ && service.family=="internal-d3d11"){
-        std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
-        auto& bridge=*d3d11_;
-        if(runtime_.network.external_io && (graphics_local() || bridge.deferred_releases.empty())){
-            const WindowsCall arg(state,memory,service);
-            if(d3d11_setter_front_path(bridge,memory,arg,setter,x86_)){++bridge.setter_front_hits;arg.return_to(state,0);return std::nullopt;}
-            ++bridge.setter_front_fallbacks;
-        }
-    }
-    if(const auto method=draw_front_path?d3d11_draw_method(service):D3D11DrawMethod::None;method!=D3D11DrawMethod::None && d3d11_ && service.family=="internal-d3d11"){
-        std::unique_lock<GraphicsMutex> graphics_lock(graphics_mutex(),std::defer_lock);lock_graphics(graphics_lock);
-        auto& bridge=*d3d11_;
-        if(runtime_.network.external_io && (graphics_local() || bridge.deferred_releases.empty())){
-            const WindowsCall arg(state,memory,service);
-            std::array<std::uint64_t,6> values{};for(unsigned i=0;i<std::min<unsigned>(service.arguments,values.size());++i)values[i]=arg(i);
-            // 繪製不碰客體記憶體，卻可能等命令執行緒：通過資格後放開 worker 持有的映射共用鎖，寫者不必等這段（否則所有 worker 服務都跟著等）。
-            // 返回位址先讀好；x86 由 return_to 處理堆疊參數，維持持鎖。
-            auto* const guard=x86_?nullptr:detail::d3d11_worker_mapping_guard();std::uint64_t return_target=0;
-            const auto release_mapping=[&]{if(guard){return_target=memory.load(GuestAddress{state.reg(Gpr::Rsp)},64);guard->unlock();}};
-            const bool done=!d3d11_front_exception && d3d11_draw_front_path(bridge,values,method,symbol,release_mapping);
-            if(done){
-                ++bridge.draw_front_hits;
-                if(guard && !guard->owns_lock()){state.rip=GuestAddress{return_target};state.reg(Gpr::Rax)=0;state.reg(Gpr::Rsp)+=8;}
-                else arg.return_to(state,0);
-                return std::nullopt;
-            }
-            ++bridge.draw_front_fallbacks;
-            if(guard && !guard->owns_lock())throw detail::D3D11RelockMapping{};
-        }
-    }
+    if(!front_tried && front_call())return std::nullopt;
     const bool com=symbol=="AddRef" || symbol=="Release";
     const bool texture_desc=resource_queries_enabled() && (symbol=="TextureGetDesc" || symbol=="Texture2DGetDesc1");
     const bool desc=!com && (texture_desc || symbol=="BufferGetDesc" || symbol=="Texture1DGetDesc" || symbol=="Texture3DGetDesc" || symbol=="GraphicsGetDesc");
@@ -1730,7 +1814,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11(GuestState& state,Gue
                                 const auto item=bridge.objects.find_fast(arg(1));
                                 if(item!=bridge.objects.end() && item->second.identity){
                                     const auto& query=item->second.identity;
-                                    if(query->device==id.device && query->query_size && query->query_issued && !query->query_active){
+                                    if(query->device==id.device && query->query_size && query->query_fields->query_issued && !query->query_fields->query_active){
                                         try{
                                             const auto result=d3d11_read_issued_query(memory,found->second.identity,query,word(query->desc,0),arg);
                                             arg.return_to(state,result);return std::nullopt;
@@ -1790,7 +1874,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
     };
 #include "graphics_fullscreen_window.inc"
     const auto restore_fullscreen=[&](const std::shared_ptr<Identity>& id){
-        if(!id->fullscreen)return true;
+        if(!id->swap_fields->fullscreen)return true;
         if(!restore_graphics_fullscreen(*id))return false;
         put_word(id->desc,x86_?48:56,1);return true;
     };
@@ -1869,12 +1953,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         }
         const bool last=references==(internal?0U:1U) && id->internal_references==(internal?1U:0U);
         if(graphics_local() && last){bridge.note('D',address,internal,true,x86_?state.fs_base:state.gs_base);bridge.deferred_releases.emplace_back(address,internal);return 0;}
-        if(last && id->fullscreen && !restore_fullscreen(id))throw WindowPresentationFault("無法恢復 DXGI 全螢幕視窗");
+        if(last && id->swap_fields.peek().fullscreen && !restore_fullscreen(id))throw WindowPresentationFault("無法恢復 DXGI 全螢幕視窗");
         if(last && id->lock_address && runtime_.critical_sections.at(id->lock_address).owner)throw HostCallFault("不可釋放仍鎖定的 D3D11 裝置");
-        if(last && id->dxgi_layer){
+        if(last && id->swap_fields.peek().dxgi_layer){
             // 聚合的內層先執行自己的 Release，外層及工作儲存維持到回呼完成。
-            layer_releases.push_back({address,id->dxgi_layer,id->dxgi_layer_storage,internal});
-            id->dxgi_layer=id->dxgi_layer_storage=0;
+            layer_releases.push_back({address,id->swap_fields.peek().dxgi_layer,id->swap_fields.peek().dxgi_layer_storage,internal});
+            id->swap_fields->dxgi_layer=id->swap_fields->dxgi_layer_storage=0;
             return 0;
         }
         // 以原子遞減觀察到的值回覆，避免再查表或從先前讀到的數值推算。
@@ -1887,7 +1971,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             auto& slot=object(id->device).identity->immediate_context;
             if(slot==id->root)slot=0;
         }
-        for(auto ref=id->on12_refs.rbegin();ref!=id->on12_refs.rend();++ref)on12_reference(*ref,false);
+        for(auto ref=id->swap_fields.peek().on12_refs.rbegin();ref!=id->swap_fields.peek().on12_refs.rend();++ref)on12_reference(*ref,false);
         ++bridge.destroyed_objects;
         if(d3d11_stream_ && !id->persistent_maps.empty()){const std::lock_guard lock(d3d11_stream_->front_dropped_mutex);d3d11_stream_->front_dropped.push_back(address);d3d11_stream_->front_epoch.fetch_add(1,std::memory_order_release);}
         // 位址可能被新物件重用，命令串流不得再認得這個內容（協調者本地路徑的銷毀不經全停）。
@@ -1895,11 +1979,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         if(id->kind==Kind::Context && id->context_type){
             d3d11_deferred_contexts().remove(id->root);d3d11_deferred_contexts().remove(address);
             // 次要命令環歸還給下一個延遲內容（銷毀只在協調者的同步點之後，環已清空）。
-            if(id->record_stream){
+            if(id->context_fields.peek().record_stream){
                 auto& table=d3d11_deferred_streams();
-                for(std::size_t i=0;i<table.capacity;++i)if(table.items[i].load(std::memory_order_relaxed)==id->record_stream)table.contexts[i].store(0,std::memory_order_release);
-                id->record_stream->context.store(0,std::memory_order_relaxed);id->record_stream->owner.store(0,std::memory_order_relaxed);
-                id->record_stream->side_pending.store(0,std::memory_order_relaxed);id->record_stream=nullptr;
+                for(std::size_t i=0;i<table.capacity;++i)if(table.items[i].load(std::memory_order_relaxed)==id->context_fields.peek().record_stream)table.contexts[i].store(0,std::memory_order_release);
+                id->context_fields.peek().record_stream->context.store(0,std::memory_order_relaxed);id->context_fields.peek().record_stream->owner.store(0,std::memory_order_relaxed);
+                id->context_fields.peek().record_stream->side_pending.store(0,std::memory_order_relaxed);id->context_fields->record_stream=nullptr;
             }
         }
         // 位址也可能變成別的緩衝：可排入更新的緩衝要重新核對。
@@ -1925,14 +2009,14 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 if(bound && std::any_of(id->interfaces.begin(),id->interfaces.end(),[&](const auto& item){return item.second==bound;}))bound=0;}
         }
         if(!id->weak_bindings)for(auto& [name,values]:id->bindings){for(auto pointer:values)if(pointer)self(self,pointer,internal_binding(*id,name));}
-        if(id->active_state)self(self,id->active_state);
-        if(id->sprite_state)for(const auto& item:id->sprite_state->items)if(item.retained)self(self,item.texture);
+        if(id->context_fields.peek().active_state)self(self,id->context_fields.peek().active_state);
+        if(id->effect_fields.peek().sprite_state)for(const auto& item:id->effect_fields.peek().sprite_state->items)if(item.retained)self(self,item.texture);
         for(auto& [guid,pointer]:id->private_interfaces){(void)guid;if(pointer)self(self,pointer);}
-        if(id->font_state && id->font_state->dc){const auto found=gui_.contexts.find(id->font_state->dc);if(found!=gui_.contexts.end()){const auto bitmap=found->second.bitmap;rasters_.erase(bitmap);gui_.bitmaps.erase(bitmap);erase_gui_dc(id->font_state->dc);}gui_.fonts.erase(id->font_state->handle);}
-        if(id->sprite_state && id->sprite_state->saved)for(const auto& [key,values]:id->sprite_state->saved->bindings){(void)key;for(auto pointer:values)if(pointer)self(self,pointer);}
+        if(id->effect_fields.peek().font_state && id->effect_fields.peek().font_state->dc){const auto found=gui_.contexts.find(id->effect_fields.peek().font_state->dc);if(found!=gui_.contexts.end()){const auto bitmap=found->second.bitmap;rasters_.erase(bitmap);gui_.bitmaps.erase(bitmap);erase_gui_dc(id->effect_fields.peek().font_state->dc);}gui_.fonts.erase(id->effect_fields.peek().font_state->handle);}
+        if(id->effect_fields.peek().sprite_state && id->effect_fields.peek().sprite_state->saved)for(const auto& [key,values]:id->effect_fields.peek().sprite_state->saved->bindings){(void)key;for(auto pointer:values)if(pointer)self(self,pointer);}
         if(id->factory)self(self,id->factory);
         if(id->adapter)self(self,id->adapter);
-        if(id->fullscreen_output)self(self,id->fullscreen_output);
+        if(id->swap_fields.peek().fullscreen_output)self(self,id->swap_fields.peek().fullscreen_output);
         if(id->lock_address)runtime_.critical_sections.erase(id->lock_address);
         for(const auto& [kind,pointer]:id->interfaces){bridge.note('X',pointer,static_cast<std::uint64_t>(kind),graphics_local(),x86_?state.fs_base:state.gs_base);bridge.objects.erase(pointer);}
         for(const auto pointer:id->allocations){
@@ -2173,7 +2257,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
         // 診斷：X64ARM_TRACE_D3D11_DEFERRED_STREAM=1 列出掛上的結果，裝置銷毀時輸出各環的統計。
         static const bool trace_record_stream=std::getenv("X64ARM_TRACE_D3D11_DEFERRED_STREAM")!=nullptr;
         const auto attach_record_stream=[&](const std::shared_ptr<Identity>& context){
-            if(!d3d11_stream_ || x86_ || graphics_local() || !d3d11_deferred_stream_enabled() || context->record_stream)return;
+            if(!d3d11_stream_ || x86_ || graphics_local() || !d3d11_deferred_stream_enabled() || context->context_fields->record_stream)return;
             auto& table=d3d11_deferred_streams();std::size_t index=table.capacity;
             const auto count=table.count.load(std::memory_order_relaxed);
             for(std::size_t i=0;i<count && index==table.capacity;++i)if(!table.contexts[i].load(std::memory_order_relaxed))index=i;
@@ -2196,7 +2280,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             auto* const record=table.items[index].load(std::memory_order_relaxed);
             record->owner.store(0,std::memory_order_relaxed);record->context.store(context->root,std::memory_order_relaxed);
             record->shadow_valid=false;record->constant_epoch.fetch_add(1,std::memory_order_release);
-            context->record_stream=record;table.contexts[index].store(context->root,std::memory_order_release);
+            context->context_fields->record_stream=record;table.contexts[index].store(context->root,std::memory_order_release);
         };
         if(!graphics_local() && !bridge.record_pending.empty()){
             auto pending=std::move(bridge.record_pending);bridge.record_pending.clear();
@@ -2275,7 +2359,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                     catch(const std::exception& error){
                         // 視窗無法還原（原生層拒絕）時仍要銷毀身分，否則殘留的全螢幕狀態會擋住之後的交換鏈。
                         bridge.last_error=error.what();if(std::getenv("X64ARM_TRACE_GRAPHICS_ERRORS"))std::fprintf(stderr,"[d3d11] D3D12 交換鏈顯示身分釋放：%s\n",error.what());
-                        identity->fullscreen=false;try{release(identity->root);}catch(const std::exception&){}
+                        identity->swap_fields->fullscreen=false;try{release(identity->root);}catch(const std::exception&){}
                     }
                 }
                 return std::nullopt;
@@ -2334,7 +2418,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             // 從 DXGI 資源介面查回 Direct3D 資源須回到原生 vtable，保留同一 controlling IUnknown。
             Kind target=value.kind==Kind::DxgiSurface || value.kind==Kind::DxgiResource?id->kind:value.kind;
             bool supported=false;auto source=id; // 立即內容的多執行緒保護介面屬於裝置。
-            if(id->effect_is_pool){target=Kind::EffectPool10;supported=guid==IID_IUnknown || guid==d3d10_guid::IID_ID3D10EffectPool;}
+            if(id->effect_fields.peek().effect_is_pool){target=Kind::EffectPool10;supported=guid==IID_IUnknown || guid==d3d10_guid::IID_ID3D10EffectPool;}
             else if(guid==IID_IUnknown){target=id->kind;supported=true;}
             else if(id->api10){
                 switch(id->kind){
@@ -2369,7 +2453,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 if(graphics_view_kind(id->kind) && guid==d3d10_guid::IID_ID3D10View)supported=true;
                 if(id->kind==Kind::Device){if(dxgi_device_guid(guid) || guid==IID_IDXGIObject){target=Kind::DxgiDevice;supported=true;}if(guid==IID_ID3D10Multithread){target=Kind::Multithread;supported=true;}}
             } else if(id->kind==Kind::Device){
-                if(guid==on12_iid && !id->on12_refs.empty()){target=Kind::On12Device;supported=true;}
+                if(guid==on12_iid && !id->swap_fields->on12_refs.empty()){target=Kind::On12Device;supported=true;}
                 // ID3D11Device1～5 的 vtable 是同一份延伸表。
                 if(guid==IID_ID3D11Device || guid==IID_ID3D11Device1 || guid==IID_ID3D11Device2 || guid==IID_ID3D11Device3 ||
                    guid==IID_ID3D11Device4 || guid==IID_ID3D11Device5){target=Kind::Device;supported=true;}
@@ -2388,7 +2472,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             else if(id->kind==Kind::Fence)supported=guid==IID_ID3D11Fence || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::ContextState)supported=guid==IID_ID3DDeviceContextState || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Decoder)supported=guid==IID_ID3D11VideoDecoder || guid==IID_ID3D11DeviceChild;
-            else if(id->kind==Kind::View)supported=guid==(id->video_role==1?IID_ID3D11VideoProcessorInputView:id->video_role==2?IID_ID3D11VideoProcessorOutputView:IID_ID3D11VideoDecoderOutputView) || guid==IID_ID3D11View || guid==IID_ID3D11DeviceChild;
+            else if(id->kind==Kind::View)supported=guid==(id->video_fields->video_role==1?IID_ID3D11VideoProcessorInputView:id->video_fields->video_role==2?IID_ID3D11VideoProcessorOutputView:IID_ID3D11VideoDecoderOutputView) || guid==IID_ID3D11View || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::VideoEnumerator)supported=guid==IID_ID3D11VideoProcessorEnumerator || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::VideoProcessor)supported=guid==IID_ID3D11VideoProcessor || guid==IID_ID3D11DeviceChild;
             else if(id->kind==Kind::Reflection){
@@ -2414,11 +2498,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             }
             if(!supported){
                 result=no_interface;
-                if(id->dxgi_layer){
-                    const auto table=memory.load(GuestAddress{id->dxgi_layer},pointer_bits);
+                if(id->swap_fields.peek().dxgi_layer){
+                    const auto table=memory.load(GuestAddress{id->swap_fields->dxgi_layer},pointer_bits);
                     const auto callback=memory.load(GuestAddress{table},pointer_bits);
                     memory.check(GuestAddress{callback},1,Access::Execute);
-                    layer_query=GuestCallback{callback,{id->dxgi_layer,arg(1),arg(2)}};
+                    layer_query=GuestCallback{callback,{id->swap_fields->dxgi_layer,arg(1),arg(2)}};
                 }
             }
             else {const auto pointer=interface(source,target);hold(pointer);memory.store(GuestAddress{arg(2)},pointer_bits,pointer);}
@@ -2576,7 +2660,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 }
                 if(!valid)result=invalid;
                 else if(!arg(3))result=1; // S_FALSE：合法的僅驗證呼叫。
-                else {auto allocation=reserve_gpu_memory(static_cast<std::size_t>(size*desc[3]));std::vector<std::uint64_t> generations(desc[3]);auto texture=create(Kind::Texture,device->root);texture->gpu_allocation=std::move(allocation);texture->texture_desc=desc;texture->pixels=std::move(pixels);texture->video_frames.resize(desc[3]);texture->generations=std::move(generations);memory.store(GuestAddress{arg(3)},pointer_bits,texture->root);}
+                else {auto allocation=reserve_gpu_memory(static_cast<std::size_t>(size*desc[3]));std::vector<std::uint64_t> generations(desc[3]);auto texture=create(Kind::Texture,device->root);texture->gpu_allocation=std::move(allocation);texture->texture_desc=desc;texture->pixels=std::move(pixels);texture->video_fields->video_frames.resize(desc[3]);texture->generations=std::move(generations);memory.store(GuestAddress{arg(3)},pointer_bits,texture->root);}
             }
         } else if(symbol=="TextureGetDesc" || symbol=="Texture2DGetDesc1") {
             // D3D11_TEXTURE2D_DESC1 只多 TextureLayout；建立時只接受 UNDEFINED。
@@ -2596,25 +2680,25 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             auto device=typed(arg(0),Kind::VideoDevice);output(3);memory.store(GuestAddress{arg(3)},pointer_bits,0);
             auto desc=read_bytes(memory,arg(1),28),config=read_bytes(memory,arg(2),100);
             if(!valid_decoder_desc(desc) || config!=decoder_config())result=invalid;
-            else {auto decoder=create(Kind::Decoder,device->root);decoder->desc=std::move(desc);decoder->config=std::move(config);memory.store(GuestAddress{arg(3)},pointer_bits,decoder->root);}
+            else {auto decoder=create(Kind::Decoder,device->root);decoder->desc=std::move(desc);decoder->video_fields->config=std::move(config);memory.store(GuestAddress{arg(3)},pointer_bits,decoder->root);}
         } else if(symbol=="CreateVideoDecoderOutputView") {
             auto device=typed(arg(0),Kind::VideoDevice),texture=typed(arg(1),Kind::Texture);output(3);memory.store(GuestAddress{arg(3)},pointer_bits,0);auto desc=read_bytes(memory,arg(2),24);
             if(texture->device!=device->root || !std::equal(D3D11_DECODER_PROFILE_H264_VLD_NOFGT.begin(),D3D11_DECODER_PROFILE_H264_VLD_NOFGT.end(),desc.begin()) || word(desc,16)!=1 || word(desc,20)>=texture->pixels.size() || !(texture->texture_desc[8]&0x200))result=invalid;
             else {auto view=create(Kind::View,device->root);view->texture=arg(1);view->internal_texture=true;retain(arg(1));view->slice=word(desc,20);view->view_desc=std::move(desc);memory.store(GuestAddress{arg(3)},pointer_bits,view->root);}
         } else if(symbol=="ViewGetDesc"){auto id=typed(arg(0),Kind::View);memory.write(GuestAddress{arg(1)},id->view_desc);}
         else if(symbol=="ViewGetResource"){auto id=typed(arg(0),Kind::View);output(1);hold(id->texture);memory.store(GuestAddress{arg(1)},pointer_bits,id->texture);}
-        else if(symbol=="GetCreationParameters") {auto id=typed(arg(0),Kind::Decoder);memory.check(GuestAddress{arg(1)},28,Access::Write);memory.check(GuestAddress{arg(2)},100,Access::Write);memory.write(GuestAddress{arg(1)},id->desc);memory.write(GuestAddress{arg(2)},id->config);}
+        else if(symbol=="GetCreationParameters") {auto id=typed(arg(0),Kind::Decoder);memory.check(GuestAddress{arg(1)},28,Access::Write);memory.check(GuestAddress{arg(2)},100,Access::Write);memory.write(GuestAddress{arg(1)},id->desc);memory.write(GuestAddress{arg(2)},id->video_fields->config);}
         else if(symbol=="DecoderBeginFrame") {
             auto context=typed(arg(0),Kind::VideoContext),decoder=typed(arg(1),Kind::Decoder),view=typed(arg(2),Kind::View);
-            if(context->device!=decoder->device || view->device!=decoder->device || view->video_role || decoder->frame_active || u32(3) || arg(4))result=invalid;
-            else {decoder->frame_active=true;decoder->submitted=false;decoder->current_view=arg(2);retain(arg(2));for(auto& [type,buffer]:decoder->buffers){(void)type;buffer.submitted.clear();}}
+            if(context->device!=decoder->device || view->device!=decoder->device || view->video_fields->video_role || decoder->video_fields->frame_active || u32(3) || arg(4))result=invalid;
+            else {decoder->video_fields->frame_active=true;decoder->video_fields->submitted=false;decoder->current_view=arg(2);retain(arg(2));for(auto& [type,buffer]:decoder->video_fields->buffers){(void)type;buffer.submitted.clear();}}
         } else if(symbol=="GetDecoderBuffer") {
             auto context=typed(arg(0),Kind::VideoContext),decoder=typed(arg(1),Kind::Decoder);
             memory.check(GuestAddress{arg(3)},4,Access::Write);output(4);memory.store(GuestAddress{arg(3)},32,0);memory.store(GuestAddress{arg(4)},pointer_bits,0);
             const auto type=u32(2);
-            if(context->device!=decoder->device || !decoder->frame_active || (type!=0 && type!=4 && type!=5 && type!=6))result=invalid;
+            if(context->device!=decoder->device || !decoder->video_fields->frame_active || (type!=0 && type!=4 && type!=5 && type!=6))result=invalid;
             else {
-                auto& buffer=decoder->buffers[type];
+                auto& buffer=decoder->video_fields->buffers[type];
                 if(buffer.acquired)result=invalid;
                 else {
                     if(!buffer.address){decoder->allocations.reserve(decoder->allocations.size()+1);buffer.capacity=type==0?4096U:type==4?4096U:type==5?65536U:16U*1024U*1024U;buffer.address=allocate_heap(memory,buffer.capacity);if(!buffer.address)throw std::bad_alloc{};decoder->allocations.push_back(buffer.address);}
@@ -2622,56 +2706,56 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 }
             }
         } else if(symbol=="ReleaseDecoderBuffer") {
-            auto context=typed(arg(0),Kind::VideoContext),decoder=typed(arg(1),Kind::Decoder);const auto buffer=decoder->buffers.find(u32(2));
-            if(context->device!=decoder->device || !decoder->frame_active || buffer==decoder->buffers.end() || !buffer->second.acquired)result=invalid;else buffer->second.acquired=false;
+            auto context=typed(arg(0),Kind::VideoContext),decoder=typed(arg(1),Kind::Decoder);const auto buffer=decoder->video_fields->buffers.find(u32(2));
+            if(context->device!=decoder->device || !decoder->video_fields->frame_active || buffer==decoder->video_fields->buffers.end() || !buffer->second.acquired)result=invalid;else buffer->second.acquired=false;
         } else if(symbol=="SubmitDecoderBuffers") {
             auto context=typed(arg(0),Kind::VideoContext),decoder=typed(arg(1),Kind::Decoder);
-            if(context->device!=decoder->device || !decoder->frame_active || !u32(2) || u32(2)>4)result=invalid;
+            if(context->device!=decoder->device || !decoder->video_fields->frame_active || !u32(2) || u32(2)>4)result=invalid;
             else {
                 std::map<std::uint32_t,std::vector<std::uint8_t>> copies;
                 for(unsigned i=0;i<u32(2);++i){
-                    const unsigned descriptor_size=x86_?64:72;const auto desc=read_bytes(memory,arg(3)+descriptor_size*i,descriptor_size);const auto type=word(desc,0),offset=word(desc,8),size=word(desc,12);const auto buffer=decoder->buffers.find(type);
-                    if(buffer==decoder->buffers.end() || buffer->second.acquired || !size || offset>buffer->second.capacity || size>buffer->second.capacity-offset || word(desc,4) || word(desc,36) || std::any_of(desc.begin()+40,desc.begin()+(x86_?64:68),[](auto byte){return byte!=0;}) || copies.contains(type) || !buffer->second.submitted.empty())throw std::invalid_argument("D3D11 decoder buffer 描述不合法或含加密資料");
+                    const unsigned descriptor_size=x86_?64:72;const auto desc=read_bytes(memory,arg(3)+descriptor_size*i,descriptor_size);const auto type=word(desc,0),offset=word(desc,8),size=word(desc,12);const auto buffer=decoder->video_fields->buffers.find(type);
+                    if(buffer==decoder->video_fields->buffers.end() || buffer->second.acquired || !size || offset>buffer->second.capacity || size>buffer->second.capacity-offset || word(desc,4) || word(desc,36) || std::any_of(desc.begin()+40,desc.begin()+(x86_?64:68),[](auto byte){return byte!=0;}) || copies.contains(type) || !buffer->second.submitted.empty())throw std::invalid_argument("D3D11 decoder buffer 描述不合法或含加密資料");
                     copies.emplace(type,read_bytes(memory,buffer->second.address+offset,size));
                 }
-                for(auto& [type,bytes]:copies)decoder->buffers.at(type).submitted=std::move(bytes);
+                for(auto& [type,bytes]:copies)decoder->video_fields->buffers.at(type).submitted=std::move(bytes);
                 constexpr std::array<unsigned,4> required_types{0,4,5,6};
-                decoder->submitted=std::all_of(required_types.begin(),required_types.end(),[&](auto type){return decoder->buffers.contains(type) && !decoder->buffers.at(type).submitted.empty();});
+                decoder->video_fields->submitted=std::all_of(required_types.begin(),required_types.end(),[&](auto type){return decoder->video_fields->buffers.contains(type) && !decoder->video_fields->buffers.at(type).submitted.empty();});
             }
         } else if(symbol=="DecoderEndFrame") {
             auto context=typed(arg(0),Kind::VideoContext),decoder=typed(arg(1),Kind::Decoder);
-            if(context->device!=decoder->device || !decoder->frame_active)result=invalid;
+            if(context->device!=decoder->device || !decoder->video_fields->frame_active)result=invalid;
             else {
-                const auto current_view=decoder->current_view;decoder->frame_active=false;decoder->current_view=0;
+                const auto current_view=decoder->current_view;decoder->video_fields->frame_active=false;decoder->current_view=0;
                 try {
-                    if(!decoder->submitted)throw std::invalid_argument("D3D11 frame 尚未提交完整 buffer");
+                    if(!decoder->video_fields->submitted)throw std::invalid_argument("D3D11 frame 尚未提交完整 buffer");
                     auto view=typed(current_view,Kind::View),texture=typed(view->texture,Kind::Texture);
-                    const auto packet=video::convert_dxva_h264(decoder->buffers.at(0).submitted,decoder->buffers.at(4).submitted,decoder->buffers.at(5).submitted,decoder->buffers.at(6).submitted);
+                    const auto packet=video::convert_dxva_h264(decoder->video_fields->buffers.at(0).submitted,decoder->video_fields->buffers.at(4).submitted,decoder->video_fields->buffers.at(5).submitted,decoder->video_fields->buffers.at(6).submitted);
                     if(packet.target_surface!=view->slice || packet.coded_width!=word(decoder->desc,16) || packet.coded_height!=word(decoder->desc,20) || packet.coded_width>texture->texture_desc[0] || packet.coded_height>texture->texture_desc[1])throw std::invalid_argument("DXVA picture 與 decoder/output surface 尺寸或索引不符");
-                    if(packet.idr)decoder->reference_poc.clear();
+                    if(packet.idr)decoder->video_fields->reference_poc.clear();
                     for(const auto& reference:packet.references){
-                        const auto found=decoder->reference_poc.find(reference.surface);
-                        if(found==decoder->reference_poc.end() || reference.surface>=texture->generations.size() || found->second.poc!=reference.field_order_count ||
+                        const auto found=decoder->video_fields->reference_poc.find(reference.surface);
+                        if(found==decoder->video_fields->reference_poc.end() || reference.surface>=texture->generations.size() || found->second.poc!=reference.field_order_count ||
                            found->second.texture!=texture->root || found->second.generation!=texture->generations[reference.surface] ||
                            (!reference.long_term && found->second.frame_num!=reference.frame_num_or_long_term_index))
                             throw std::invalid_argument("DXVA reference surface 已失效、被改寫或尚未作為 reference 解碼");
                     }
-                    if(!decoder->codec || decoder->parameter_sets!=packet.parameter_sets){
+                    if(!decoder->video_fields->codec || decoder->video_fields->parameter_sets!=packet.parameter_sets){
                         if(!packet.idr)throw std::invalid_argument("硬體解碼必須從 IDR 開始或在 IDR 變更參數集");
                         video::DecoderConfig config;config.parameter_sets=packet.parameter_sets;config.retain_native_frames=true;
                         auto codec=std::make_unique<video::HardwareDecoder>(config);
                         if(!codec->hardware_accelerated())throw std::invalid_argument("解碼 session 沒有使用硬體");
-                        decoder->codec=std::move(codec);decoder->parameter_sets=packet.parameter_sets;++bridge.hardware_sessions;
+                        decoder->video_fields->codec=std::move(codec);decoder->video_fields->parameter_sets=packet.parameter_sets;++bridge.hardware_sessions;
                     }
-                    auto frames=decoder->codec->decode(packet.sample,{static_cast<std::int64_t>(decoder->sequence++),30},{1,30},current_view);
+                    auto frames=decoder->video_fields->codec->decode(packet.sample,{static_cast<std::int64_t>(decoder->sequence++),30},{1,30},current_view);
                     if(frames.size()!=1 || frames.front().tag!=current_view)throw std::invalid_argument("D3D11 frame 的硬體輸出尚未完成或 tag 不符");
                     auto& frame=frames.front();if(frame.width!=packet.coded_width || frame.height!=packet.coded_height)throw std::invalid_argument("VideoToolbox surface 尺寸不符");
                     // 保留唯讀 VT surface；CopyResource 只共享所有權，Map 才建立 CPU 像素。
-                    texture->video_frames.at(view->slice)=std::move(frame);texture->pixels.at(view->slice).clear();++texture->generations.at(view->slice);
-                    decoder->reference_poc.erase(packet.target_surface);
-                    if(packet.reference_picture)decoder->reference_poc.emplace(packet.target_surface,ReferenceSurface{packet.field_order_count,texture->root,texture->generations.at(view->slice),packet.frame_num});
+                    texture->video_fields->video_frames.at(view->slice)=std::move(frame);texture->pixels.at(view->slice).clear();++texture->generations.at(view->slice);
+                    decoder->video_fields->reference_poc.erase(packet.target_surface);
+                    if(packet.reference_picture)decoder->video_fields->reference_poc.emplace(packet.target_surface,ReferenceSurface{packet.field_order_count,texture->root,texture->generations.at(view->slice),packet.frame_num});
                     ++bridge.decoded_frames;
-                } catch(...) {decoder->codec.reset();decoder->parameter_sets.clear();decoder->reference_poc.clear();release_internal(current_view);throw;}
+                } catch(...) {decoder->video_fields->codec.reset();decoder->video_fields->parameter_sets.clear();decoder->video_fields->reference_poc.clear();release_internal(current_view);throw;}
                 release_internal(current_view);
             }
         } else if(symbol.starts_with("VideoProcessor") || symbol.starts_with("CreateVideoProcessor") || symbol.starts_with("GetVideoProcessor") || symbol=="CheckVideoProcessorFormat") {
@@ -2681,8 +2765,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             const bool entire=symbol=="CopyResource";auto source=typed(arg(entire?2:6),Kind::Texture);
             const auto dst_index=entire?0:u32(2),src_index=entire?0:u32(7);
             if(context->device!=source->device || context->device!=destination->device || (entire?(!destination->subresource_maps.empty() || !source->subresource_maps.empty()):(destination->subresource_maps.contains(dst_index) || source->subresource_maps.contains(src_index))) || (!entire && (u32(3) || u32(4) || u32(5) || arg(8))) || destination->texture_desc[0]!=source->texture_desc[0] || destination->texture_desc[1]!=source->texture_desc[1] || dst_index>=destination->pixels.size() || src_index>=source->pixels.size())throw HostCallFault("D3D11 texture copy 僅支援相同尺寸的完整 NV12 subresource");
-            if(entire){if(source->pixels.size()!=destination->pixels.size())throw HostCallFault("D3D11 texture array 大小不符");auto pixels=source->pixels;auto frames=source->video_frames;destination->pixels=std::move(pixels);destination->video_frames=std::move(frames);for(auto& generation:destination->generations)++generation;}
-            else {auto pixels=source->pixels[src_index];auto frame=source->video_frames[src_index];destination->pixels[dst_index]=std::move(pixels);destination->video_frames[dst_index]=std::move(frame);++destination->generations[dst_index];}
+            if(entire){if(source->pixels.size()!=destination->pixels.size())throw HostCallFault("D3D11 texture array 大小不符");auto pixels=source->pixels;auto frames=source->video_fields->video_frames;destination->pixels=std::move(pixels);destination->video_fields->video_frames=std::move(frames);for(auto& generation:destination->generations)++generation;}
+            else {auto pixels=source->pixels[src_index];auto frame=source->video_fields->video_frames[src_index];destination->pixels[dst_index]=std::move(pixels);destination->video_fields->video_frames[dst_index]=std::move(frame);++destination->generations[dst_index];}
         } else if(symbol=="Map") {
             auto context=typed(arg(0),Kind::Context),texture=typed(arg(1),Kind::Texture);memory.check(GuestAddress{arg(5)},x86_?12:16,Access::Write);
             const auto type=u32(3),index=u32(2);const auto access=texture->texture_desc[9];
@@ -2692,7 +2776,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 const auto size=static_cast<std::size_t>(texture->texture_desc[0])*texture->texture_desc[1]*3/2;
                 auto& pixels=texture->pixels[index];
                 if(pixels.empty()){
-                    std::vector<std::uint8_t> materialized;const auto& frame=texture->video_frames[index];
+                    std::vector<std::uint8_t> materialized;const auto& frame=texture->video_fields->video_frames[index];
                     if(frame.native){auto source=frame.native->copy_nv12();const auto width=texture->texture_desc[0],height=texture->texture_desc[1];
                         if(frame.width==width && frame.height==height)materialized=std::move(source);
                         else {materialized.resize(size);
@@ -2713,7 +2797,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
             const auto index=u32(2);const auto found=texture->subresource_maps.find(index);
             if(context->device!=texture->device || found==texture->subresource_maps.end())throw HostCallFault("D3D11 Unmap 沒有對應的 Map");
             const auto mapping=found->second;
-            if(mapping.type!=1){texture->pixels[index]=read_bytes(memory,mapping.pointer,mapping.size);texture->video_frames[index]={};++texture->generations[index];}
+            if(mapping.type!=1){texture->pixels[index]=read_bytes(memory,mapping.pointer,mapping.size);texture->video_fields->video_frames[index]={};++texture->generations[index];}
             if(!free_heap(memory,mapping.pointer,state))throw HostCallFault("D3D11 Map 記憶體已被客體破壞");
             std::erase(texture->allocations,mapping.pointer);texture->subresource_maps.erase(found);
         } else if(symbol=="Flush" || symbol=="GetContextType" || symbol=="GetContextFlags") {(void)typed(arg(0),Kind::Context);}
@@ -2773,11 +2857,11 @@ std::optional<std::uint32_t> WindowsServices::invoke_d3d11_full(GuestState& stat
                 }
                 last_present=now;
             }
-            if((result&0x80000000U) || change || !id->present_trace.time_since_epoch().count() || now-id->present_trace>=std::chrono::seconds(5)){
-                if(present)id->present_trace=now;
+            if((result&0x80000000U) || change || !id->swap_fields->present_trace.time_since_epoch().count() || now-id->swap_fields->present_trace>=std::chrono::seconds(5)){
+                if(present)id->swap_fields->present_trace=now;
                 if(present)std::fprintf(stderr,"[dxgi] gaps max_ms=%.1f over50=%llu over100=%llu\n",window_gap_ms,over50,over100);
                 if(present)window_gap_ms=0;
-                std::fprintf(stderr,"[dxgi] %.*s this=%llx result=%llx a1=%llx a2=%llx frames=%llu fullscreen=%u\n",static_cast<int>(symbol.size()),symbol.data(),static_cast<unsigned long long>(arg(0)),static_cast<unsigned long long>(result),static_cast<unsigned long long>(arg(1)),static_cast<unsigned long long>(arg(2)),static_cast<unsigned long long>(id->frames),id->fullscreen);
+                std::fprintf(stderr,"[dxgi] %.*s this=%llx result=%llx a1=%llx a2=%llx frames=%llu fullscreen=%u\n",static_cast<int>(symbol.size()),symbol.data(),static_cast<unsigned long long>(arg(0)),static_cast<unsigned long long>(result),static_cast<unsigned long long>(arg(1)),static_cast<unsigned long long>(arg(2)),static_cast<unsigned long long>(id->frames),id->swap_fields->fullscreen);
                 if((result&0x80000000U) && !bridge.last_error.empty())std::fprintf(stderr,"[dxgi] error=%s\n",bridge.last_error.c_str());
             }
         }

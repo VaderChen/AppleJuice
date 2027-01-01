@@ -1,6 +1,7 @@
 // IoRing（kernelbase，api-ms-win-core-ioring）：使用者模式模擬（IORING_FEATURE_UM_EMULATION），由 windows_kernelbase_extras.cpp 引入。
 // Build* 只把作業放進提交佇列；SubmitIoRing 依序同步執行（讀寫用檔案 handle 的定位 I/O，不改變檔案指標）並把結果放進完成佇列，
-// 有完成項目且設定了完成事件時觸發事件。IORING_HANDLE_REF／IORING_BUFFER_REF 以值傳遞：x64 由呼叫者傳指向 16 位元組複本的指標；
+// 有完成項目且設定了完成事件時觸發事件。佇列前段連續的讀取由提交者先在映射鎖外讀好（ioring_submit_prefetch），此處只搬入暫存並產生完成項目。
+// IORING_HANDLE_REF／IORING_BUFFER_REF 以值傳遞：x64 由呼叫者傳指向 16 位元組複本的指標；
 // x86 分別佔 2／3 個堆疊格，描述元以 wide 位元湊出正確的清除格數，引數在 x86 改從堆疊直接解析。
 if(service.symbol.find("IoRing")!=std::string_view::npos){
     const WindowsCall call(state,memory,service);const auto& name=service.symbol;const unsigned unit=x86_?4U:8U;const auto bits=static_cast<std::uint8_t>(unit*8);
@@ -152,7 +153,23 @@ if(service.symbol.find("IoRing")!=std::string_view::npos){
         static const bool trace_ring=std::getenv("X64ARM_TRACE_IORING")!=nullptr;
         struct RingTrace {std::uint64_t submits{},operations{},bytes{},ns{},longest{};};static RingTrace ring_trace;
         const auto trace_begin=trace_ring?detail::monotonic_ticks():0;std::uint64_t trace_bytes=0;
-        std::size_t processed=0;
+        std::size_t processed=0,prefetched=0;
+        {
+            // 提交者已取走並讀好的作業排在佇列其餘作業之前。handle、緩衝區與範圍在取走時已核對；暫存以一般客體寫入搬入。
+            IoRingPrefetch claimed;
+            {
+                const std::lock_guard lock(file_read_prefetch::ring_mutex());
+                if(const auto entry=io_ring_prefetches_.find(s.gs_base);entry!=io_ring_prefetches_.end() && entry->second.ring==ring_handle){
+                    claimed=std::move(entry->second);io_ring_prefetches_.erase(entry);}
+            }
+            for(const auto& read:claimed.reads){
+                IoRingCompletion completion{read.entry.user_data,read.bytes,!read.bytes && read.entry.bytes?hr(38):0U}; // ERROR_HANDLE_EOF
+                if(read.data && read.bytes)try{m.write(GuestAddress{read.address},std::span<const std::uint8_t>(read.data.get(),read.bytes));}
+                    catch(const MemoryFault&){completion.result=hr(998);completion.information=0;}
+                if(!completion.result)process_io::record(process_io::Kind::Read,read.bytes);
+                ring()->completions.push_back(completion);++prefetched;trace_bytes+=completion.information;
+            }
+        }
         while(ring() && processed<ring()->pending.size() && ring()->completions.size()<ring()->completion){
             const auto entry=ring()->pending[processed];IoRingCompletion completion{entry.user_data,0,0};
             try{completion.result=entry.op==6?0U:execute(entry,completion.information);}catch(const MemoryFault&){completion.result=hr(998);completion.information=0;}
@@ -165,20 +182,21 @@ if(service.symbol.find("IoRing")!=std::string_view::npos){
             if(completion.result)std::fprintf(stderr,"ioring_failure op=%u result=%08x file_kind=%u file=%llx buffer_kind=%u buffer=%llx bytes=%u offset=%llu\n",entry.op,completion.result,entry.file_kind,static_cast<unsigned long long>(entry.file),entry.buffer_kind,static_cast<unsigned long long>(entry.buffer),entry.bytes,static_cast<unsigned long long>(entry.offset));
             if(!ring())break;ring()->completions.push_back(completion);++processed;trace_bytes+=completion.information;
         }
-        if(processed)keep_request_threads();
+        const auto submitted=processed+prefetched;
+        if(submitted)keep_request_threads();
         if(trace_ring){
             const auto spent=(detail::monotonic_ticks()-trace_begin)*100;auto& total=ring_trace;
-            ++total.submits;total.operations+=processed;total.bytes+=trace_bytes;total.ns+=spent;total.longest=std::max(total.longest,spent);
-            std::fprintf(stderr,"ioring_submit ops=%zu ns=%llu\n",processed,static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
+            ++total.submits;total.operations+=submitted;total.bytes+=trace_bytes;total.ns+=spent;total.longest=std::max(total.longest,spent);
+            std::fprintf(stderr,"ioring_submit ops=%zu ns=%llu\n",submitted,static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
             if(!(total.submits&1023U))std::fprintf(stderr,"[ioring] submits=%llu operations=%llu bytes=%llu ms=%.1f longest_ms=%.2f\n",static_cast<unsigned long long>(total.submits),
                 static_cast<unsigned long long>(total.operations),static_cast<unsigned long long>(total.bytes),static_cast<double>(total.ns)/1e6,static_cast<double>(total.longest)/1e6);
         }
         if(auto* target=ring()){target->pending.erase(target->pending.begin(),target->pending.begin()+static_cast<std::ptrdiff_t>(processed));
-            if(target->event && processed && local_plain_service_){
+            if(target->event && submitted && local_plain_service_){
                 // 協調者本地完成：呼叫端已核對事件只需設定訊號，等待者在同一把鎖內由本地流程接著解析。
                 if(const auto event=runtime_.wait_objects.find(target->event);event!=runtime_.wait_objects.end() && event->second.kind==WaitObject::Kind::Event)event->second.set_signal(true);
-            }else if(target->event && processed){const auto saved=last_error_;(void)co_await service_callback::call(kernel("SetEvent"),{target->event});last_error_=saved;}}
-        if(frame(3))m.store(GuestAddress{frame(3)},32,processed);
+            }else if(target->event && submitted){const auto saved=last_error_;(void)co_await service_callback::call(kernel("SetEvent"),{target->event});last_error_=saved;}}
+        if(frame(3))m.store(GuestAddress{frame(3)},32,submitted);
         frame.return_to(s,0);co_return std::optional<std::uint32_t>{};
     });
     }catch(const MemoryFault&){return done(pointer);}catch(const std::bad_alloc&){return done(0x8007000eU);}

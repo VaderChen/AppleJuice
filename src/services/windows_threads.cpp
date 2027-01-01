@@ -1927,6 +1927,28 @@ bool slot_entry_eligible(const HostServices& services,GuestAddress rip) {
 #endif
 }
 }
+// 停在協調者專屬入口、但協調者通常能在其他 worker 執行期間完成的客體：換上 slot 後由核心照「剛抵達該服務」處理（見核心同名契約），
+// 不必為了派送它全停。包含執行緒池與已登錄等待的回呼啟動、回呼返回，以及被搶占時停在執行緒查詢服務的執行緒。
+// X64ARM_RESIDENT_SLOT_REDELIVER=0 恢復全停（對照）。只由協調者執行緒呼叫，請求表也只由它修改。
+bool WindowsServices::resident_slot_redeliver(const GuestState& guest) const noexcept {
+    return handles(guest.rip) && slot_redeliver_entry(resident_context_key(guest),guest);
+}
+bool WindowsServices::slot_redeliver_entry(std::uint64_t key,const GuestState& guest) const noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_RESIDENT_SLOT_REDELIVER");return !value || std::string_view(value)!="0";}();
+    if(!enabled || guest.pending_cpu_trap || !handles(guest.rip))return false;
+    const auto pending=resident_service_requests_.find(key);
+    if((pending==resident_service_requests_.end() || pending->second!=guest.rip) && slot_entry_eligible(*this,guest.rip))return false;
+    if(guest.rip==callback_return_)return true;
+    const auto* descriptor=detail::runtime_stub_descriptor(stub_base_,guest.rip);
+    if(!descriptor)return false;
+    const auto symbol=descriptor->symbol;
+    if(descriptor->family=="internal-threadpool")return symbol=="WaitDispatch";
+    if(descriptor->family=="ntdll.dll")return symbol=="NtQueryInformationThread" || symbol=="ZwQueryInformationThread" || symbol=="NtOpenThread" ||
+        symbol=="ZwOpenThread" || symbol=="NtClose" || symbol=="ZwClose";
+    // 等執行緒池回呼、取消登錄或刪除計時器完成的執行緒，喚醒後從原入口重新檢查。
+    return descriptor->family=="kernel32.dll" && (symbol=="CloseHandle" || symbol=="UnregisterWaitEx" || symbol=="DeleteTimerQueueTimer" ||
+        symbol=="WaitForThreadpoolWorkCallbacks" || symbol=="WaitForThreadpoolTimerCallbacks" || symbol=="WaitForThreadpoolWaitCallbacks");
+}
 // 協調者信箱逾時、所有 slot 都在運算時的本地處理（X64ARM_RESIDENT_PREEMPT_SLOT=1 開啟，核心同名開關一併開啟）：
 // 以單一 slot 換手取代時間片輪替的全體靜止。重型輪詢（獨占映射鎖、宿主時鐘、wake_threads 的 I/O／計時器／音訊週期）
 // 限頻：距上次完整輪詢未滿 X64ARM_RESIDENT_PREEMPT_POLL_US（預設 4000）時只取讀鎖選人；逾時路徑剛做過
@@ -1952,6 +1974,8 @@ bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestS
         return wasapi_wakeup_ns()==1 || std::any_of(pending_file_io_.begin(),pending_file_io_.end(),
             [](const auto& io){return !io.done && !(io.attempted && io.result.pending);});
     };
+    // 計時器佇列、執行緒池與工作項目只由完整排程派送；下面的輪詢會重設完整輪詢時間，要先判斷。沒有可搶占的候選時以 plan.replacement 要求全停。
+    const bool full_dispatch=detail::console_interrupt_pending() || resident_callback_dispatch_due(detail::monotonic_ticks());
     auto& mapping=detail::parallel_mapping_mutex();
     std::unique_lock<detail::ParallelMappingLock> exclusive{mapping,std::defer_lock};
     std::shared_lock<detail::ParallelMappingLock> shared{mapping,std::defer_lock};
@@ -2051,7 +2075,7 @@ bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestS
             const auto pending=resident_service_requests_.find(id);
             return pending!=resident_service_requests_.end() && pending->second==thread.context.rip;
         };
-        if(thread.context.pending_cpu_trap || pending_control() || !slot_entry_eligible(*this,thread.context.rip)){
+        if(thread.context.pending_cpu_trap || ((pending_control() || !slot_entry_eligible(*this,thread.context.rip)) && !slot_redeliver_entry(id,thread.context))){
             if(!scheduled || thread.last_dispatch_ticks<scheduled->last_dispatch_ticks)scheduled=&thread;
             continue;
         }
@@ -2092,6 +2116,7 @@ bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestS
     // 這裡只要求完整輪替，不把服務入口交給 worker，也不改變實際派送的優先序。
     if(!best || (scheduled && dispatch_overdue(*scheduled,now))){
         if(scheduled)plan.replacement=&scheduled->context;
+        else if(full_dispatch)plan.replacement=active.front();
         if(trace_plan && scheduled)++preempt_plan_entries()[std::string(best?"plan-overdue:":"plan:")+(scheduled->context.pending_cpu_trap?std::string("trap"):
             handles(scheduled->context.rip)?std::string(name(scheduled->context.rip)):std::string("control"))];
         plan_note(scheduled?&PlanTrace::scheduled:&PlanTrace::no_best);
@@ -2138,6 +2163,7 @@ bool WindowsServices::resident_preempt_plan(GuestMemory& memory,std::span<GuestS
         }
         if(!waiting_slice || boosted>current_priority)plan.replacement=&best->context;
         else if(scheduled)plan.replacement=&scheduled->context;
+        else if(full_dispatch)plan.replacement=active.front();
         plan_note(!waiting_slice?&PlanTrace::no_victim:boosted>current_priority?&PlanTrace::slot0:&PlanTrace::waiting_slice);
         return false;
     }
@@ -2271,9 +2297,11 @@ bool WindowsServices::resident_block_service_impl(GuestState& state,GuestMemory&
     const bool handoff_requested=std::exchange(mutex_wake_handoff_,nullptr)==&state;
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_RESIDENT_BLOCK_SLOT");return !value || std::string_view(value)!="0";}();
     if(!enabled || (x86_ && !x86_resident_slot_mode()) || !runtime_.host_clock || !trace_services_.empty() || startup_profile::enabled() || debugger_stopped() || threads_.yield)return false;
+    if(state.rip==callback_return_)return (!x86_ || x86_resident_slot_enabled()) && resident_registered_return(state,memory,active,replacement,outcome);
     const auto* descriptor=detail::runtime_stub_descriptor(stub_base_,state.rip);
     if(!descriptor || descriptor->family!="kernel32.dll")return false;
     const auto symbol=descriptor->symbol;
+    if(threadpool_ && symbol.starts_with("WaitForThreadpool"))return (!x86_ || x86_resident_slot_enabled()) && resident_threadpool_wait(state,memory,active,replacement,outcome);
     const bool wait_service=symbol=="WaitForSingleObject" || symbol=="WaitForSingleObjectEx" ||
         symbol=="WaitForMultipleObjects" || symbol=="WaitForMultipleObjectsEx";
     // SleepConditionVariableSRW 同樣登記等待後換手（電馭判客 Benchmark 每秒數百次原本全停）；X64ARM_RESIDENT_BLOCK_CONDITION=0 交回全停。
@@ -2770,8 +2798,8 @@ GuestThread* WindowsServices::select_resident_replacement(std::span<GuestState* 
            &other.context==resident_preempt_pending_ || other.context.pending_cpu_trap)continue;
         if(processor>=64 || !(other.affinity&(UINT64_C(1)<<processor)))continue;
         const auto pending=resident_service_requests_.find(id);
-        if(pending!=resident_service_requests_.end() && pending->second==other.context.rip)continue;
-        if(!slot_entry_eligible(*this,other.context.rip))continue;
+        if(((pending!=resident_service_requests_.end() && pending->second==other.context.rip) || !slot_entry_eligible(*this,other.context.rip)) &&
+           !slot_redeliver_entry(id,other.context))continue;
         const int priority=other.effective_priority(runtime_.process_priority_class,runtime_.process_background);const bool wrapped=id<=parallel_cursor_;
         if(!best || priority>best_priority || (priority==best_priority && (other.wake_pending>best_woken ||
            (other.wake_pending==best_woken && ((!wrapped && best_wrapped) || (wrapped==best_wrapped && id<best_id)))))){
@@ -2900,7 +2928,8 @@ void WindowsServices::resident_unpark(GuestState& state,GuestMemory& memory) {
             (void)resolve_thread_waits(memory,ThreadWakeScope::Address,thread.wait.handles.front());
         }
         // 條件變數睡眠登記時已釋放鎖，不能撤銷後從 API 入口重做：保留等待與已收到的通知，由緊接的批次收尾換人。
-        if(thread.status==ThreadStatus::Waiting && thread.wait.kind==ThreadWaitKind::Condition){
+        // 已登錄等待的工作執行緒停在派送入口，登錄尚未就緒時重做會違反契約，同樣保留等待。
+        if(thread.status==ThreadStatus::Waiting && (thread.wait.kind==ThreadWaitKind::Condition || thread.wait.kind==ThreadWaitKind::RegisteredWait)){
             load_resident_current(state,memory,key);resident_current_blocked_=true;notify_concurrency_changed();return;
         }
         if(thread.status==ThreadStatus::Waiting){
@@ -2953,6 +2982,7 @@ namespace {constexpr std::uint64_t resident_callback_grace_ticks=20000;}
 bool WindowsServices::resident_callback_dispatch_due(std::uint64_t now) const {
     if(!runtime_.host_clock || now-resident_full_poll_ticks_<resident_callback_grace_ticks)return false;
     if(!pending_work_items_.empty() && !pool_workers_full() && pool_work_runnable()<std::max(1U,runtime_.processor_count))return true;
+    if(wave_dispatch_pending() && !pool_workers_full())return true;
     if(!timer_workers_exhausted_)for(const auto& [handle,timer]:queue_timers_){(void)handle;if(!timer.closing && !timer.expired && timer.deadline<=now)return true;}
     return threadpool_dispatch_due(now);
 }
@@ -2961,13 +2991,17 @@ std::uint64_t WindowsServices::resident_callback_wake_ticks(std::uint64_t now,bo
     if(!runtime_.host_clock || (queue_timers_.empty() && !threadpool_ && pending_work_items_.empty()))return UINT64_MAX;
     auto& cache=callback_wake_;
     if(now-cache.checked>=10000 || cache.full_poll!=resident_full_poll_ticks_){
-        cache={now,resident_full_poll_ticks_,threadpool_next_deadline(),!pending_work_items_.empty() || threadpool_waits_armed()};
+        cache={now,resident_full_poll_ticks_,threadpool_next_deadline(),!pending_work_items_.empty() || threadpool_waits_armed() || threadpool_dispatch_due(now),
+            local_signal_callbacks() && idle_wait_worker_available(std::max(UINT64_C(65536),runtime_.image.stack_size))};
         if(!timer_workers_exhausted_)for(const auto& [handle,timer]:queue_timers_){(void)handle;if(!timer.closing && !timer.expired)cache.next=std::min(cache.next,timer.deadline);}
     }
     // 沒有客體在運算時由閒置分支與外部喚醒處理發訊，只看期限，不定期醒來。
     if(!running)return cache.next;
     const auto floor=resident_full_poll_ticks_+resident_callback_grace_ticks;
-    const auto due=cache.polled?floor:cache.next==UINT64_MAX?UINT64_MAX:std::max(cache.next,floor);
+    // 有閒置工作執行緒時由等待解析就地派送（pool_dispatch_ready），準時醒來即可；沒有時才等保險間隔要求全停。
+    if(callback_poll_hint_ && cache.reuse)return now+1;
+    auto due=cache.polled?std::max(floor,callback_poll_ticks_+resident_callback_grace_ticks):UINT64_MAX;
+    if(cache.next!=UINT64_MAX)due=std::min(due,cache.reuse?cache.next:std::max(cache.next,floor));
     return due<=now?now+5000:due; // 已到期但全停被時間片延後時，每 0.5 ms 再核對。
 }
 // 停駐中的完成埠等待要不要靠完整排程輪詢：待命的管道讀取由等待解析在世代改變時輕量完成，只有其他種類（連線、寫入、目錄、
@@ -3114,7 +3148,8 @@ bool resident_registered_waits() noexcept {
 }
 namespace detail { extern thread_local bool registered_poll_resident; }
 bool WindowsServices::resident_resolve_waits_pending(GuestMemory& memory) {
-    if(xaudio_resident_wake() && xaudio_wakeup_ns()==1)return precheck_pending(PrecheckXaudio);
+    if(xaudio_resident_wake() && (xaudio_wakeup_ns()==1 || (wave_dispatch_pending() && idle_wait_worker_available(std::max(UINT64_C(65536),runtime_.image.stack_size)))))
+        return precheck_pending(PrecheckXaudio);
     // session 喚醒世代改變、有待完成的管道重疊 I/O 且有客體在運算：鎖下輪詢管道。
     if(resident_pipe_poll_ns() && handle_transfers_ && !pending_file_io_.empty()){
         if(const auto wake=mapping_wake()){
@@ -3158,6 +3193,7 @@ bool WindowsServices::resident_resolve_waits_pending(GuestMemory& memory) {
             if(threads_.items.at(id).status==ThreadStatus::Exited)return precheck_pending(PrecheckRegistered);
         }else if(const auto result=process_signaled(wait.target)){if(*result)return precheck_pending(PrecheckRegistered);}
     }
+    if(resident_registered_waits() && pool_dispatch_ready(now))return precheck_pending(PrecheckRegistered);
     // 到期的計時器只有鎖下才會轉為訊號（advance_waitable_timers）；wait_ready 看的是訊號，所以在這裡先看期限，否則前置判斷會永遠略過。
     for(const auto handle:runtime_.wait_objects.timers()){
         const auto found=runtime_.wait_objects.find(handle);if(found==runtime_.wait_objects.end())continue;
@@ -3385,9 +3421,14 @@ bool WindowsServices::resident_resolve_waits(GuestMemory& memory) {
         poll_registered_waits(memory);
         registered_fired=ready()>before;
     }
+    // 執行緒池工作、計時器佇列與排隊的工作項目：有閒置工作執行緒就在這裡派送，不必等完整排程。
+    if(resident_registered_waits() && (callback_poll_hint_ || pool_dispatch_ready(runtime_.clock_ticks)))registered_fired=dispatch_pool_callbacks(memory) || registered_fired;
     // XAudio 混音（見 resident_parallel_wakeup_ns）：到期就排入 Work，並以既有的閒置工作執行緒派送；不在批次中建立執行緒。
     bool audio_started=false;
-    if((full || xaudio_resolve_state()) && xaudio_resident_wake() && xaudio_wakeup_ns()==1){poll_xaudio();audio_started=dispatch_wave_callbacks(memory,true);}
+    if((full || xaudio_resolve_state()) && xaudio_resident_wake()){
+        if(xaudio_wakeup_ns()==1)poll_xaudio();
+        if(wave_dispatch_pending())audio_started=dispatch_wave_callbacks(memory,true);
+    }
     const auto changed=resolve_thread_waits(memory,ThreadWakeScope::All) || audio_started || registered_fired;
     if(changed)++resolve_wait_stats_.changed;
     static const bool debug_park=std::getenv("X64ARM_DEBUG_PARK")!=nullptr; // 暫時診斷
@@ -3434,10 +3475,10 @@ bool WindowsServices::resident_commit_slot(GuestMemory& memory,GuestState*& slot
         const auto found=threads_.items.find(key);
         if(found==threads_.items.end() || &found->second.context!=&replacement || key==threads_.current ||
            found->second.status!=ThreadStatus::Runnable || found->second.suspended || slot->processor_id>=64 ||
-           !(found->second.affinity&(UINT64_C(1)<<slot->processor_id)) || replacement.pending_cpu_trap ||
-           !slot_entry_eligible(*this,replacement.rip))return false;
+           !(found->second.affinity&(UINT64_C(1)<<slot->processor_id)) || replacement.pending_cpu_trap)return false;
         const auto pending=resident_service_requests_.find(key);
-        if(pending!=resident_service_requests_.end() && pending->second==replacement.rip)return false;
+        if(((pending!=resident_service_requests_.end() && pending->second==replacement.rip) || !slot_entry_eligible(*this,replacement.rip)) &&
+           !slot_redeliver_entry(key,replacement))return false;
         if(resident_context_key(*slot)==threads_.current){
             auto& current=threads_.items.at(threads_.current);
             if(resident_current_parked_ || current.status!=ThreadStatus::Runnable || current.suspended ||
@@ -4213,6 +4254,13 @@ std::uint64_t WindowsServices::resident_parallel_wakeup_ns(std::span<GuestState*
     //（FINAL FANTASY XIII 2 vCPU 讀檔：唯一的 worker 上有執行緒純運算輪詢，音訊在約 50 秒前停止）。以緩衝餘量喚醒協調者，
     // 由 resident_resolve_waits 推進。X64ARM_AUDIO_XAUDIO_RESIDENT_WAKE=0 關閉。
     if(xaudio_resident_wake())if(const auto mix=xaudio_wakeup_ns())wake=wake?std::min(wake,mix):mix;
+    // 已排入但還沒派送的回呼：有閒置工作執行緒時由等待解析立即派送；沒有時等保險間隔要求全停，由完整排程建立執行緒。
+    // 引擎有未完成的 Work 時上面不回報期限，少了這項協調者會一直睡下去。
+    if(xaudio_resident_wake() && runtime_.host_clock && wave_dispatch_pending()){
+        const auto now=now_ticks(),floor=resident_full_poll_ticks_+resident_callback_grace_ticks;
+        const auto until=idle_wait_worker_available(std::max(UINT64_C(65536),runtime_.image.stack_size))?UINT64_C(1):floor>now?(floor-now)*100:UINT64_C(500000);
+        wake=wake?std::min(wake,until):until;
+    }
     if(const auto gpu=gpu_signal_wakeup_ns())wake=wake?std::min(wake,gpu):gpu;
     if(const auto card=smart_card_wakeup_ns())wake=wake?std::min(wake,card):card;
     // 等顯示緩衝的 Present（PresentRetry）：緩衝在垂直同步時釋出，沒有事件喚醒協調者；以 X64ARM_PRESENT_WAIT_POLL_US

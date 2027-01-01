@@ -83,6 +83,8 @@ void WindowsServices::initialize_guest_crt_algorithms(GuestMemory& memory, Guest
 }
 
 std::optional<std::uint32_t> WindowsServices::start_sort(GuestState& state, GuestMemory& memory, std::string_view symbol) {
+    // 總長度只限制在 Win32 位址空間可容納的範圍，避免宿主端索引表的配置量失控；元素數沒有另外的上限。
+    constexpr std::uint64_t sort_bytes_limit=UINT64_C(1)<<31;
     // qsort／bsearch 系列都是 cdecl；空集合及單筆的直接返回也由呼叫端清理參數。
     // 比較器返回沿 complete_call 的 CRT descriptor，兩條路徑須保持相同 ABI。
     // _s 版本的比較器為 (context, a, b)；_lfind／_lsearch 的元素數經 unsigned* 傳入。
@@ -110,7 +112,7 @@ std::optional<std::uint32_t> WindowsServices::start_sort(GuestState& state, Gues
     if(search) {
         if(!arg(2) || !arg(3)){arg.return_to(state,0);return std::nullopt;}
         if(contextual && !arg(4))return invalid(0);
-        if(arg(2)>output_limit/arg(3) || runtime_.sorts.size()>=32)throw HostCallFault("bsearch 大小或巢狀深度超過上限");
+        if(arg(2)>sort_bytes_limit/arg(3) || runtime_.sorts.size()>=32)throw HostCallFault("bsearch 大小或巢狀深度超過上限");
         memory.check(GuestAddress{arg(0)},1,Access::Read);
         memory.check(GuestAddress{arg(1)},static_cast<std::size_t>(arg(2)*arg(3)),Access::Read);
         memory.check(GuestAddress{arg(4)},1,Access::Execute);
@@ -120,7 +122,7 @@ std::optional<std::uint32_t> WindowsServices::start_sort(GuestState& state, Gues
     }
     if(contextual && arg(1) && (!arg(0) || !arg(3)))return invalid(0);
     if (arg(1) < 2 || !arg(2)) { arg.return_to(state, 0); return std::nullopt; }
-    if (arg(1) > 65536 || arg(2) > output_limit / arg(1) || runtime_.sorts.size() >= 32) throw HostCallFault("qsort 大小或巢狀深度超過上限");
+    if (arg(2) > sort_bytes_limit / arg(1) || runtime_.sorts.size() >= 32) throw HostCallFault("qsort 大小或巢狀深度超過上限");
     const auto count = static_cast<std::size_t>(arg(1));
     memory.check(GuestAddress{arg(0)}, static_cast<std::size_t>(arg(1) * arg(2)), Access::Read);
     memory.check(GuestAddress{arg(0)}, static_cast<std::size_t>(arg(1) * arg(2)), Access::Write);

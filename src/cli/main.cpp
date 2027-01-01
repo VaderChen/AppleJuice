@@ -4,6 +4,7 @@
 #include "apflg_probe.hpp"
 #include "../platform/host_file_limit.hpp"
 #include "../services/builtin_pe_images.hpp"
+#include "../services/visible_processors.hpp"
 #include "x64arm/native_application.hpp"
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -902,6 +903,11 @@ int main(int argc, char** argv) {
                 if(!requested || !*requested){char text[16];std::snprintf(text,sizeof(text),"%x",program->d3d12_feature_level);::setenv("X64ARM_D3D12_FEATURE_LEVEL",text,1);}
                 std::clog<<"program_compatibility d3d12_feature_level="<<std::getenv("X64ARM_D3D12_FEATURE_LEVEL")<<'\n';
             }
+            if(program && program->typed_uav_load){
+                const auto* requested=std::getenv("X64ARM_METAL_TYPED_UAV_LOAD");
+                if(!requested || !*requested)::setenv("X64ARM_METAL_TYPED_UAV_LOAD","1",1);
+                std::clog<<"program_compatibility typed_uav_load="<<std::getenv("X64ARM_METAL_TYPED_UAV_LOAD")<<'\n';
+            }
             if(program && !program->guest_environment.empty()){
                 // 個別程式的初始環境變數（services/guest_environment_request.hpp）：明確設定的排在後面、同名時優先；子程序沿用同一份。
                 const auto* requested=std::getenv("X64ARM_GUEST_ENVIRONMENT");
@@ -912,6 +918,18 @@ int main(int argc, char** argv) {
                 }
                 std::clog<<"program_compatibility guest_environment="<<program->guest_environment<<'\n';
             }
+            // 可見的邏輯處理器數。不由子程序沿用的設定在本程序讀取一次（之後保持不變）就移除環境變數。
+            const auto apply_visible=[&]{
+                if(!program || program->visible_processors<=processor_count)return;
+                const auto* requested=std::getenv("X64ARM_GUEST_LOGICAL_PROCESSORS");
+                if(requested && *requested)return;
+                ::setenv("X64ARM_GUEST_LOGICAL_PROCESSORS",std::to_string(program->visible_processors).c_str(),1);
+                if(program->visible_inherited)return;
+                const auto visible=requested_guest_logical_processors();
+                ::unsetenv("X64ARM_GUEST_LOGICAL_PROCESSORS");
+                std::clog<<"program_compatibility visible="<<visible<<" inherited=0\n";
+            };
+            if(program && !program->processors)apply_visible();
             if(program && program->processors){
                 const auto full_mask=[](unsigned count){return count>=64?~std::uint64_t{0}:(std::uint64_t{1}<<count)-1;};
                 const auto previous=full_mask(processor_count);
@@ -925,10 +943,7 @@ int main(int argc, char** argv) {
                     if(process_affinity==previous || !(process_affinity&full_mask(processor_count)))process_affinity=full_mask(processor_count);
                     else process_affinity&=full_mask(processor_count);
                 }
-                if(program->visible_processors>processor_count){
-                    const auto* requested=std::getenv("X64ARM_GUEST_LOGICAL_PROCESSORS");
-                    if(!requested || !*requested)::setenv("X64ARM_GUEST_LOGICAL_PROCESSORS",std::to_string(program->visible_processors).c_str(),1);
-                }
+                apply_visible();
                 if(program->smc_rate){
                     const auto* requested=std::getenv("X64ARM_AOT_SMC_RATE");
                     if(!requested || !*requested)::setenv("X64ARM_AOT_SMC_RATE",std::to_string(program->smc_rate).c_str(),1);
@@ -1047,6 +1062,7 @@ int main(int argc, char** argv) {
                 ::close(process_environment_descriptor);
 #endif
             }
+            else if(processor_count>1)program.services.refresh_processor_environment(program.memory,program.state);
             if(process_token_descriptor>=0){
 #if !defined(_WIN32)
                 ::close(process_token_descriptor);

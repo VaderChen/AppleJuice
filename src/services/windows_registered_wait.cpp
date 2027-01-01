@@ -1,4 +1,6 @@
 #include "x64arm/windows_services.hpp"
+#include "monotonic_clock.hpp"
+#include "parallel_mapping_lock.hpp"
 #include <algorithm>
 
 namespace x64arm {
@@ -90,19 +92,131 @@ std::optional<std::uint32_t> WindowsServices::resume_registered_wait(GuestState&
         if(cleanup_threadpool_callback(state,memory,wait.pool_instance))return std::nullopt;
         wait.pool_cleanup=true;
     }
-    wait.active=false;
     for(const auto pointer:wait.callback_storage)free_heap(memory,pointer,state);
     wait.callback_storage.clear();
     if(wait.device_owner)finish_device_notification(state,memory,wait.device_owner);
     if(wait.mib_owner)finish_mib_notification(state,memory,wait.mib_owner);
-    if(wait.closing){release_registered_wait(handle);start_pending_work_items(state,memory);}
-    else {
-        wait.armed=!(wait.flags&8U);
-        wait.deadline=wait.armed?runtime_.clock_ticks+std::min(wait.interval_ticks,UINT64_MAX-runtime_.clock_ticks):UINT64_MAX;
-        auto& worker=threads_.items.at(threads_.current);worker.status=ThreadStatus::Waiting;worker.wait={};worker.wait.kind=ThreadWaitKind::RegisteredWait;worker.wait.deadline=wait.deadline;
-    }
+    const bool closing=wait.closing;
+    settle_registered_wait(handle);
+    if(closing)start_pending_work_items(state,memory);
     schedule(state,memory);return std::nullopt;
 }
+void WindowsServices::settle_registered_wait(std::uint64_t handle){
+    auto& wait=registered_waits_.at(handle);wait.active=false;
+    if(wait.closing){release_registered_wait(handle);return;}
+    wait.armed=!(wait.flags&8U);
+    wait.deadline=wait.armed?runtime_.clock_ticks+std::min(wait.interval_ticks,UINT64_MAX-runtime_.clock_ticks):UINT64_MAX;
+    auto& worker=threads_.items.at(wait.worker);worker.status=ThreadStatus::Waiting;worker.wait={};worker.wait.kind=ThreadWaitKind::RegisteredWait;worker.wait.deadline=wait.deadline;
+}
+std::map<std::uint64_t,WindowsServices::RegisteredWait>::iterator WindowsServices::local_registered_wait(std::uint64_t thread){
+    // X64ARM_LOCAL_REGISTERED_WAIT=0 恢復全停（對照）。
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_LOCAL_REGISTERED_WAIT");return !value || std::string_view(value)!="0";}();
+    const auto none=registered_waits_.end();
+    if(!enabled)return none;
+    const auto worker=wait_workers_.find(thread);
+    if(worker==wait_workers_.end() || !worker->second)return none;
+    const auto found=registered_waits_.find(worker->second);
+    if(found==none || found->second.worker!=thread)return none;
+    const auto& wait=found->second;
+    // 效能計數、裝置與位址通知、ETW、電源與藍牙的項目另有自己的續行或要釋放客體記憶體，留在完整路徑。
+    if(wait.perflib_operation || wait.pdh_query || wait.etw_operation || wait.device_owner || wait.mib_owner || wait.power_owner ||
+       wait.bluetooth_delivery || !wait.callback_storage.empty())return none;
+    return found;
+}
+#ifdef X64ARM_HOST_SERVICES_RESIDENT_BLOCK
+// 執行緒池與 RegisterWaitForSingleObject 的回呼返回：重新武裝（或釋放一次性項目）後這條執行緒回到等待，與阻塞服務相同只換掉或停駐自己的
+// slot，不停其他客體。XAudio2 每個音訊量子的混音、計時器佇列與執行緒池工作都走這裡，原本每次返回都全停。
+bool WindowsServices::resident_registered_return(GuestState& state,GuestMemory& memory,std::span<GuestState* const> active,GuestState*& replacement,int* outcome){
+    const auto key=resident_context_key(state);const bool current=key==threads_.current;
+    const auto found=threads_.items.find(key);
+    if(found==threads_.items.end() || found->second.teb!=(x86_?state.fs_base:state.gs_base) || (!current && &found->second.context!=&state))return false;
+    auto& thread=found->second;
+    if(thread.status!=ThreadStatus::Runnable || thread.suspended || !resident_block_parking())return false;
+    const auto plain=[&](const CallbackFrame& frame){
+        return frame.continuation==Continuation::RegisteredWait && frame.index+1==frame.callbacks.size() && !frame.gui_erase_window &&
+            frame.shell_deliveries.empty() && !frame.loader_notification_lock && !frame.unwind_target;
+    };
+    const auto& frames=current?runtime_.callbacks:thread.callbacks;
+    if(frames.empty() || !plain(frames.back()))return false;
+    const auto registration=local_registered_wait(key);
+    if(registration==registered_waits_.end())return false;
+    const auto& entry=registration->second;
+    if(!entry.active || entry.ready ||
+       (entry.pool_instance && !entry.pool_cleanup && !threadpool_instance_plain(entry.pool_instance)))return false;
+    if(!resident_peer_running(state,active)){if(outcome)*outcome=1;return false;}
+    const detail::ParallelMappingLock::StateWriter mapping_guard{detail::parallel_mapping_mutex()};
+    retired(memory,0);
+    {
+        auto& callbacks=current?runtime_.callbacks:thread.callbacks;
+        const auto processor=state.processor_id;const auto tsc=state.tsc;
+        state=callbacks.back().saved;callbacks.pop_back();
+        // 框架保存的是進入回呼時的處理器編號；期間可能已換過 slot。
+        state.processor_id=processor;state.tsc=std::max(state.tsc,tsc)+1;state.rep_compare={};
+    }
+    resident_service_requests_.erase(key);
+    const auto handle=registration->first;auto& wait=registration->second;const bool closing=wait.closing;
+    if(wait.pool_instance)wait.pool_cleanup=true;
+    settle_registered_wait(handle);
+    thread.parallel_slice_deadline=0;
+    if(closing){
+        // 這條執行緒已閒置：排隊的工作項目與執行緒池工作直接由它接手。
+        if(!pending_work_items_.empty() || threadpool_)(void)dispatch_pool_callbacks(memory);
+        // 前一批回呼執行期間才排入的 wave／XAudio 回呼：同一時間只派送一批，收尾時要在這裡接著派送。XAudio 的 Work 服務完成後引擎就可以
+        // 再排下一份 Work，若剛好落在這條執行緒收尾之前，該引擎從此是忙碌狀態、不再回報混音期限，沒有其他人會派送。
+        if(wave_dispatch_pending() && dispatch_wave_callbacks(memory,true))notify_concurrency_changed();
+        // 等這個項目完成的執行緒（UnregisterWaitEx、WaitForThreadpool*Callbacks、完成事件）；會寫客體輸出的等待種類留給下一次解析。
+        struct Scope{bool& flag;bool saved;~Scope(){flag=saved;}} scope{resolve_state_only_,std::exchange(resolve_state_only_,true)};
+        (void)resolve_thread_waits(memory,ThreadWakeScope::All);
+    }else if(wait.armed){
+        // 回呼執行期間目標又已發訊：立即接著派送，不等下一次等待解析。
+        const auto target=runtime_.wait_objects.find(wait.target);
+        if(target!=runtime_.wait_objects.end() && runtime_.wait_state(target->second).signaled()){
+            struct Scope{Scope(){detail::registered_poll_resident=true;}~Scope(){detail::registered_poll_resident=false;}} scope;
+            poll_registered_waits(memory);
+        }
+    }
+    return release_waiting_slot(state,memory,active,replacement,outcome);
+}
+// 沒有其他 slot 在運算時不停駐：全停不影響任何人，完整排程的閒置分支才有外部事件的監看。
+bool WindowsServices::resident_peer_running(const GuestState& state,std::span<GuestState* const> active) const {
+    return std::any_of(active.begin(),active.end(),[&](const GuestState* context){
+        if(context==&state)return false;
+        const auto other=threads_.items.find(resident_context_key(*context));
+        return other!=threads_.items.end() && other->second.status==ThreadStatus::Runnable && !other->second.suspended;});
+}
+bool WindowsServices::release_waiting_slot(GuestState& state,GuestMemory& memory,std::span<GuestState* const> active,GuestState*& replacement,int* outcome){
+    const auto key=resident_context_key(state);const bool current=key==threads_.current;
+    if(threads_.items.at(key).status==ThreadStatus::Runnable){replacement=&state;return true;}
+    auto* best=select_resident_replacement(active,state.processor_id,key);
+    if(!best){
+        if(current)park_resident_current(state,memory);
+        replacement=nullptr;if(outcome)*outcome=3;return true;
+    }
+    if(current){switch_resident_current(state,memory,resident_context_key(best->context));replacement=&state;return true;}
+    replacement=&best->context;return true;
+}
+// WaitForThreadpool*Callbacks（不取消待執行者）還有未完成的回呼：登記完成等待後換手或停駐。喚醒後從同一入口重新檢查。
+bool WindowsServices::resident_threadpool_wait(GuestState& state,GuestMemory& memory,std::span<GuestState* const> active,GuestState*& replacement,int* outcome){
+    const auto key=resident_context_key(state);const auto found=threads_.items.find(key);
+    if(!local_signal_callbacks() || !resident_block_parking() || found==threads_.items.end() || found->second.teb!=(x86_?state.fs_base:state.gs_base) ||
+       (key!=threads_.current && &found->second.context!=&state) || found->second.status!=ThreadStatus::Runnable || found->second.suspended)return false;
+    const auto& frames=key==threads_.current?runtime_.callbacks:found->second.callbacks;
+    if(!frames.empty() && frames.back().continuation==Continuation::NativeOperation)return false;
+    std::uint64_t handle{};
+    try{
+        const WindowsCall arg(state,memory,2);handle=arg(0);
+        if(static_cast<std::uint32_t>(arg(1)))return false;
+    }catch(...){return false;}
+    if(!threadpool_callbacks_pending(handle))return false;
+    if(!resident_peer_running(state,active)){if(outcome)*outcome=1;return false;}
+    const detail::ParallelMappingLock::StateWriter mapping_guard{detail::parallel_mapping_mutex()};
+    retired(memory,0);
+    (void)dispatch_pool_callbacks(memory);
+    auto& thread=found->second;thread.status=ThreadStatus::Waiting;thread.wait={};thread.wait.kind=ThreadWaitKind::ThreadpoolCompletion;thread.wait.handles={handle};
+    thread.parallel_slice_deadline=0;resident_service_requests_.erase(key);
+    return release_waiting_slot(state,memory,active,replacement,outcome);
+}
+#endif
 // 工作項目的併行上限（見 pending_work_items_）。X64ARM_POOL_WORK_QUEUE=0 恢復「每個工作項目立刻配一條執行緒、超過 64 個回失敗」。
 static bool pool_work_queue_enabled() noexcept {
     static const bool enabled=[] {const auto* value=std::getenv("X64ARM_POOL_WORK_QUEUE");return !value || std::string_view(value)!="0";}();
@@ -125,6 +239,72 @@ bool WindowsServices::pool_workers_full() const {
     if(registered_waits_.size()<limit)return false;
     return static_cast<std::size_t>(std::count_if(registered_waits_.begin(),registered_waits_.end(),[](const auto& entry){
         const auto& wait=entry.second;return !wait.target || wait.ready || wait.active;}))>=limit;
+}
+namespace {
+// X64ARM_LOCAL_POOL_DISPATCH=0 恢復「回呼只由完整排程派送」（對照）。
+bool local_pool_dispatch() noexcept {
+    static const bool enabled=[] {const auto* value=std::getenv("X64ARM_LOCAL_POOL_DISPATCH");return !value || std::string_view(value)!="0";}();
+    return enabled;
+}
+}
+bool WindowsServices::dispatch_pool_callbacks(GuestMemory& memory){
+    if(!local_pool_dispatch() || !runtime_.host_clock)return false;
+    callback_poll_ticks_=detail::monotonic_ticks();callback_poll_hint_=false;callback_wake_.checked=0;
+    struct Scope{bool saved{std::exchange(detail::registered_poll_resident,true)};~Scope(){detail::registered_poll_resident=saved;}} scope;
+    const auto before=next_registered_wait_;
+    poll_timer_queues(memory);poll_threadpool(memory);
+    if(!pending_work_items_.empty())if(const auto current=threads_.items.find(threads_.current);current!=threads_.items.end())start_pending_work_items(current->second.context,memory);
+    if(next_registered_wait_==before)return false;
+    notify_concurrency_changed();return true;
+}
+void WindowsServices::dispatch_signaled_callbacks(GuestMemory& memory){
+    {
+        struct Scope{bool saved{std::exchange(detail::registered_poll_resident,true)};~Scope(){detail::registered_poll_resident=saved;}} scope;
+        poll_registered_waits(memory);
+    }
+    if(threadpool_waits_used_)(void)dispatch_pool_callbacks(memory);
+    notify_concurrency_changed();
+}
+bool WindowsServices::pool_dispatch_ready(std::uint64_t now){
+    if(!local_pool_dispatch() || !runtime_.host_clock || (queue_timers_.empty() && !threadpool_ && pending_work_items_.empty()))return false;
+    // 沒有期限到期或剛提交的項目時，每 0.5 ms 至多走訪一次（目標由 worker 直接發訊者沒有通知）。
+    if(!callback_poll_hint_ && callback_wake_.next>now && now-callback_poll_ticks_<5000)return false;
+    callback_poll_ticks_=now;callback_poll_hint_=false;
+    const bool idle=!pool_workers_full() && idle_wait_worker_available(std::max(UINT64_C(65536),runtime_.image.stack_size));
+    if(idle && !pending_work_items_.empty() && pool_work_runnable()<std::max(1U,runtime_.processor_count))return callback_poll_hint_=true;
+    if(idle)for(const auto& [handle,timer]:queue_timers_){(void)handle;if(!timer.closing && !timer.expired && !(timer.multimedia && (timer.flags&0x30U)) && timer.deadline<=now)return callback_poll_hint_=true;}
+    return callback_poll_hint_=threadpool_dispatch_due(now,true); // 保留提示，鎖下直接派送。
+}
+bool WindowsServices::local_signal_callbacks() const noexcept {return local_pool_dispatch() && runtime_.host_clock;}
+bool WindowsServices::local_pool_service(const WindowsServiceDescriptor& service,const GuestState& state,GuestMemory& memory) const {
+    if(!local_pool_dispatch() || !runtime_.host_clock || service.family!="kernel32.dll")return false;
+    const auto name=service.symbol;
+    if(name=="QueueUserWorkItem" || name=="CreateTimerQueueTimer" || name=="ChangeTimerQueueTimer")return true;
+    // 取消登錄與刪除計時器：沒有執行中的回呼、不必等待，也不以事件回報完成。等待結束後重新進入者只清除等待。
+    if(name=="UnregisterWait" || name=="UnregisterWaitEx" || name=="DeleteTimerQueueTimer"){
+        try{
+            const WindowsCall arg(state,memory,service);const auto caller=threads_.items.find(resident_context_key(state));
+            if(caller==threads_.items.end())return false;
+            const bool timer=name=="DeleteTimerQueueTimer";const auto completion=name=="UnregisterWait"?0:arg(timer?2:1);
+            if(completion && completion!=(x86_?UINT32_MAX:UINT64_MAX))return false;
+            if(timer){
+                const auto item=queue_timers_.find(arg(1));
+                return item==queue_timers_.end()?caller->second.wait.kind==ThreadWaitKind::TimerQueueCompletion:!item->second.outstanding && !item->second.closing && !item->second.multimedia;
+            }
+            const auto item=registered_waits_.find(arg(0));
+            return item==registered_waits_.end()?caller->second.wait.kind==ThreadWaitKind::RegisteredWaitCompletion:!item->second.active && !item->second.closing;
+        }catch(...){return false;}
+    }
+    if(name.find("Threadpool")==std::string_view::npos)return false;
+    if(name=="SubmitThreadpoolWork" || name=="TrySubmitThreadpoolCallback" || name=="SetThreadpoolTimer" || name=="SetThreadpoolTimerEx" || name=="SetThreadpoolWait" ||
+       name=="IsThreadpoolTimerSet" || name=="StartThreadpoolIo" || name=="CancelThreadpoolIo" || name=="CreateThreadpoolWork" || name=="CreateThreadpoolTimer" ||
+       name=="CreateThreadpoolWait" || name=="CloseThreadpoolWork" || name=="CloseThreadpoolTimer" || name=="CloseThreadpoolWait")return true;
+    // 沒有未完成的回呼時立即返回；要等待或取消者由完整路徑登記等待。
+    if(name=="WaitForThreadpoolWorkCallbacks" || name=="WaitForThreadpoolTimerCallbacks" || name=="WaitForThreadpoolWaitCallbacks"){
+        try{const WindowsCall arg(state,memory,service);return !static_cast<std::uint32_t>(arg(1)) && !threadpool_callbacks_pending(arg(0));}
+        catch(...){return false;}
+    }
+    return false;
 }
 // 是否有可重用的閒置工作執行緒（acquire_wait_worker 不必建立新執行緒）。
 bool WindowsServices::idle_wait_worker_available(std::uint64_t stack) const {

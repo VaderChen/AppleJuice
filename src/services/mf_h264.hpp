@@ -17,6 +17,18 @@ inline std::vector<std::uint8_t> h264_annex_packet(const video::EncodedPacket& p
     }
     return bytes;
 }
+// 檔案內以長度欄位分隔 NAL 的一個取樣轉為 start code 分隔。長度欄位可能恰好等於 start code，不能以內容猜測格式。
+inline std::vector<std::uint8_t> h264_annex_sample(std::span<const std::uint8_t> avcc,unsigned length_size){
+    if(!length_size || length_size>4)throw std::invalid_argument("AVCC NAL 長度欄位無效");
+    std::vector<std::uint8_t> bytes;bytes.reserve(avcc.size()+16);
+    for(std::size_t at=0;at<avcc.size();){
+        if(avcc.size()-at<length_size)throw std::invalid_argument("AVCC sample 截斷");
+        std::size_t size=0;for(unsigned n=0;n<length_size;++n)size=(size<<8)|avcc[at++];
+        if(size>avcc.size()-at)throw std::invalid_argument("AVCC NAL 截斷");
+        bytes.insert(bytes.end(),{0,0,0,1});bytes.insert(bytes.end(),avcc.begin()+static_cast<std::ptrdiff_t>(at),avcc.begin()+static_cast<std::ptrdiff_t>(at+size));at+=size;
+    }
+    return bytes;
+}
 // 共用 AVCC／Annex B 轉換；保留 NAL 內容，不修改壓縮影像。
 inline std::vector<std::vector<std::uint8_t>> annex_nals(std::span<const std::uint8_t> bytes){
     std::vector<std::vector<std::uint8_t>> result;
@@ -33,13 +45,26 @@ inline video::DecoderConfig h264_config(std::span<const std::uint8_t> header){
     }else for(auto& nal:annex_nals(header))if((nal[0]&31U)==7 || (nal[0]&31U)==8)config.parameter_sets.push_back(std::move(nal));
     return config;
 }
-inline std::vector<std::uint8_t> h264_packet(std::span<const std::uint8_t> bytes,unsigned length_size){
+inline std::vector<std::uint8_t> h264_length_nals(const std::vector<std::vector<std::uint8_t>>& nals){
+    std::vector<std::uint8_t> packet;
+    for(const auto& nal:nals){const auto size=nal.size();for(int shift=24;shift>=0;shift-=8)packet.push_back(static_cast<std::uint8_t>(size>>shift));packet.insert(packet.end(),nal.begin(),nal.end());}
+    return packet;
+}
+// 檔案內的取樣：長度欄位（1～4 位元組）改為 4 位元組。
+inline std::vector<std::uint8_t> h264_length_packet(std::span<const std::uint8_t> bytes,unsigned length_size){
+    if(!length_size || length_size>4)throw std::invalid_argument("AVCC NAL 長度欄位無效");
     std::vector<std::vector<std::uint8_t>> nals;
-    if(bytes.size()>=3 && !bytes[0] && !bytes[1] && (bytes[2]==1 || (bytes.size()>=4 && !bytes[2] && bytes[3]==1)))nals=annex_nals(bytes);
-    else {
-        if(!length_size || length_size>4)throw std::invalid_argument("AVCC NAL 長度欄位無效");std::size_t at=0;
-        while(at<bytes.size()){if(bytes.size()-at<length_size)throw std::invalid_argument("AVCC sample 截斷");std::size_t size=0;for(unsigned n=0;n<length_size;++n)size=(size<<8)|bytes[at++];if(!size || size>bytes.size()-at)throw std::invalid_argument("AVCC NAL 截斷");nals.emplace_back(bytes.begin()+static_cast<std::ptrdiff_t>(at),bytes.begin()+static_cast<std::ptrdiff_t>(at+size));at+=size;}
+    for(std::size_t at=0;at<bytes.size();){
+        if(bytes.size()-at<length_size)throw std::invalid_argument("AVCC sample 截斷");
+        std::size_t size=0;for(unsigned n=0;n<length_size;++n)size=(size<<8)|bytes[at++];
+        if(!size || size>bytes.size()-at)throw std::invalid_argument("AVCC NAL 截斷");
+        nals.emplace_back(bytes.begin()+static_cast<std::ptrdiff_t>(at),bytes.begin()+static_cast<std::ptrdiff_t>(at+size));at+=size;
     }
-    std::vector<std::uint8_t> packet;for(const auto& nal:nals){const auto size=nal.size();for(int shift=24;shift>=0;shift-=8)packet.push_back(static_cast<std::uint8_t>(size>>shift));packet.insert(packet.end(),nal.begin(),nal.end());}return packet;
+    return h264_length_nals(nals);
+}
+// 客體交來的取樣可能是任一格式，以開頭是否為 start code 判斷。
+inline std::vector<std::uint8_t> h264_packet(std::span<const std::uint8_t> bytes,unsigned length_size){
+    if(bytes.size()>=3 && !bytes[0] && !bytes[1] && (bytes[2]==1 || (bytes.size()>=4 && !bytes[2] && bytes[3]==1)))return h264_length_nals(annex_nals(bytes));
+    return h264_length_packet(bytes,length_size);
 }
 }

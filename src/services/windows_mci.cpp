@@ -2,6 +2,7 @@
 #include "x64arm/windows_services.hpp"
 #include "x64arm/unicode.hpp"
 #include "x64arm/windows_paths.hpp"
+#include "x64arm/windows_gui_abi.hpp"
 #include "mci_wave.hpp"
 #include "mci_sequencer.hpp"
 #include "mci_cdaudio.hpp"
@@ -39,6 +40,10 @@ mci::DeviceControl* mci_control(MciState& bridge,std::uint32_t id){
     if(const auto disc=bridge.compact_discs.find(id);disc!=bridge.compact_discs.end())return disc->second.get();
     return nullptr;
 }
+// 裝置在沒有巢狀回呼的地方移除（自動關閉、驅動程式卸載）時，由視窗的擁有執行緒銷毀預設視窗。
+template<class Callbacks> void release_video_window(Callbacks& callbacks,std::uint64_t post_message,mci::AviDevice& video){
+    if(const auto window=std::exchange(video.own_window,0))callbacks.push_back({post_message,{window,mci::video_window_release,0,0}});
+}
 std::u16string_view error_text(std::uint32_t code){
     switch(code){
     case 0:return u"No error";case mci::invalid_device:return u"Invalid MCI device identifier";
@@ -52,6 +57,7 @@ std::u16string_view error_text(std::uint32_t code){
     case mci::null_parameters:return u"The command parameter block is null";case mci::type_required:return u"A device type is required";
     case mci::not_installed:return u"The requested MCI device is not installed";case mci::file_read:return u"The file could not be read";
     case mci::file_write:return u"The file could not be written";case 265:return u"The device is already open";
+    case mci::no_window:return u"There is no display window";case mci::create_window:return u"The display window could not be created";
     case 324:return u"No waveform output device has been selected";case 325:return u"No waveform input device has been selected";
     case mci::seq_division_incompatible:return u"The MIDI division and time format are incompatible";
     case mci::seq_port_missing:return u"The MIDI port does not exist";
@@ -75,7 +81,8 @@ std::span<const WindowsServiceDescriptor> mci_service_descriptors(){
         {"mciavi32.dll","DriverProc",5,0,0,4},{"mciwave.dll","DriverProc",5,0,0,4},{"mciseq.dll","DriverProc",5,0,0,4},
         {"mciqtz32.dll","DriverProc",5,0,0,4},
         {"mcicda.dll","DriverProc",5,0,0,4},
-        {"internal-avi-driver","PaintVideo",2,0,0,3}
+        {"internal-avi-driver","PaintVideo",2,0,0,3},{"internal-avi-driver","WindowProc",4,0,0,2},
+        {"internal-avi-driver","WindowThread",1}
     };return entries;
 }
 MciState& WindowsServices::mci_state(){if(!mci_)mci_=std::make_shared<MciState>();return *mci_;}
@@ -122,12 +129,13 @@ void WindowsServices::poll_mci(){
         static const unsigned trace_limit=trace_setting && std::string_view(trace_setting)=="2"?UINT32_MAX:40U;static unsigned traced=0,polls=0;
         if(trace_mci && traced<trace_limit && !(polls++%100)){++traced;
             if(trace_limit==UINT32_MAX)std::fprintf(stderr,"[mci-video-clock] ticks=%llu ended=%d\n",static_cast<unsigned long long>(runtime_.clock_ticks),item->ended(runtime_.clock_ticks)?1:0);
-            std::fprintf(stderr,"[mci-video] id=%u mode=%d visual=%d presentation=%u hidden=%d window=0x%llx exists=%d pending=%d frame=%llu presented=%llu length=%llu callbacks=%zu\n",id,static_cast<int>(item->mode),
-                item->clip->visual()?1:0,item->presentation,item->hidden?1:0,static_cast<unsigned long long>(item->window),gui_.windows.contains(item->window)?1:0,item->paint_pending?1:0,
+            std::fprintf(stderr,"[mci-video] id=%u mode=%d visual=%d presentation=%u own=0x%llx window=0x%llx exists=%d pending=%d frame=%llu presented=%llu length=%llu callbacks=%zu\n",id,static_cast<int>(item->mode),
+                item->clip->visual()?1:0,item->presentation,static_cast<unsigned long long>(item->own_window),static_cast<unsigned long long>(item->window),gui_.windows.contains(item->window)?1:0,item->paint_pending?1:0,
                 static_cast<unsigned long long>(item->current(runtime_.clock_ticks)),static_cast<unsigned long long>(item->presented_frame),static_cast<unsigned long long>(item->length()),wave_callbacks_.size());}
         if(item->ended(runtime_.clock_ticks))finished.emplace_back(id,1);
-        if(!item->clip->visual() || !item->presentation || item->hidden || !item->window || !gui_.windows.contains(item->window) ||
-           item->paint_pending || wave_callbacks_.size()>=64)continue;
+        if(!item->clip->visual() || !item->presentation || item->hidden || !item->window || item->paint_pending || wave_callbacks_.size()>=64)continue;
+        const auto display=gui_.windows.find(item->window);
+        if(display==gui_.windows.end() || (item->window==item->own_window && !display->second.visible))continue;
         const auto frame=std::min(item->current(runtime_.clock_ticks),item->length()-1);
         if(frame==item->presented_frame)continue;
         wave_callbacks_.push_back({resolve("internal-avi-driver","PaintVideo").value,{id,item->presentation}});
@@ -140,7 +148,8 @@ void WindowsServices::poll_mci(){
     for(const auto& [id,notification]:finished){
         complete_mci_transport(id,notification);
         if(const auto found=mci_->devices.find(id);found!=mci_->devices.end() && found->second->auto_close)mci_->devices.erase(found);
-        if(const auto found=mci_->videos.find(id);found!=mci_->videos.end() && found->second->auto_close)mci_->videos.erase(found);
+        if(const auto found=mci_->videos.find(id);found!=mci_->videos.end() && found->second->auto_close){
+            release_video_window(wave_callbacks_,resolve("user32.dll","PostMessageW").value,*found->second);mci_->videos.erase(found);}
         if(const auto found=mci_->sequences.find(id);found!=mci_->sequences.end() && found->second->auto_close)mci_->sequences.erase(found);
         if(const auto found=mci_->compact_discs.find(id);found!=mci_->compact_discs.end() && found->second->auto_close)mci_->compact_discs.erase(found);
     }
@@ -206,6 +215,123 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci(GuestState& state,Guest
     };
     try{
         auto& bridge=mci_state();
+        if(service.family=="internal-avi-driver" && name=="WindowThread"){
+            // 參數是開啟端的區塊：裝置代號、就緒事件、建立的視窗。設定事件後不再使用該區塊。
+            return nested_continuation(state,memory,"MCI 影片視窗執行緒",
+                [this,service](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                    const WindowsCall call(s,m,service);
+                    GuestScratch scratch(*this,m,s);
+                    const auto api=[this](std::string_view family,std::string_view symbol,std::vector<std::uint64_t> values)
+                        ->service_callback::Task<std::uint64_t>{
+                        co_return co_await service_callback::call_value(resolve(family,symbol).value,std::move(values));
+                    };
+                    const auto context=call(0);
+                    const auto ready=m.load(GuestAddress{context+8},64);
+                    const auto entry=mci_state().videos.find(static_cast<std::uint32_t>(m.load(GuestAddress{context},64)));
+                    std::shared_ptr<mci::AviDevice> video;
+                    if(entry!=mci_state().videos.end())video=entry->second;
+                    const GuiClassAbi abi(x86_,false);
+                    const auto block=scratch.allocate(std::max<std::size_t>(abi.size,64));
+                    std::uint64_t window=0,class_name=0,title=0;
+                    if(video && block){
+                        const auto separator=video->file.find_last_of(u"\\/:");
+                        class_name=scratch.text(mci::video_window_class);
+                        title=scratch.text(separator==std::u16string::npos?video->file:video->file.substr(separator+1));
+                    }
+                    if(class_name && title && !gui_class_record(mci::video_window_class,false)){
+                        const auto cursor=co_await api("user32.dll","LoadCursorW",{0,32512});
+                        const auto black=co_await api("gdi32.dll","GetStockObject",{4});
+                        m.fill(GuestAddress{block},0,abi.size);
+                        m.store(GuestAddress{block+abi.style},32,0x0b); // CS_VREDRAW、CS_HREDRAW、CS_DBLCLKS
+                        m.store(GuestAddress{block+abi.procedure},abi.pointer_bits,resolve("internal-avi-driver","WindowProc").value);
+                        m.store(GuestAddress{block+abi.instance},abi.pointer_bits,runtime_.image.base);
+                        m.store(GuestAddress{block+abi.cursor},abi.pointer_bits,cursor);
+                        m.store(GuestAddress{block+abi.background},abi.pointer_bits,black);
+                        m.store(GuestAddress{block+abi.name},abi.pointer_bits,class_name);
+                        (void)co_await api("user32.dll","RegisterClassW",{block});
+                    }
+                    mci_state().window_threads.insert(threads_.current);
+                    if(class_name && title){
+                        const auto style=video->style.value_or(0x00cf0000U); // WS_OVERLAPPEDWINDOW
+                        const bool child=(style&0xc0000000U)==0x40000000U;
+                        m.fill(GuestAddress{block},0,16);
+                        m.store(GuestAddress{block+8},32,video->clip->width());
+                        m.store(GuestAddress{block+12},32,video->clip->height());
+                        (void)co_await api("user32.dll","AdjustWindowRect",{block,style,0});
+                        const auto edge=[&](unsigned at){return static_cast<std::uint32_t>(m.load(GuestAddress{block+at},32));};
+                        const std::uint64_t origin=child?0:0x80000000U;
+                        window=co_await api("user32.dll","CreateWindowExW",
+                            {0,class_name,title,style,origin,origin,edge(8)-edge(0),edge(12)-edge(4),video->parent,0,runtime_.image.base,0});
+                        if(x86_)window&=UINT32_MAX;
+                    }
+                    video.reset();
+                    m.store(GuestAddress{context+16},64,window);
+                    (void)co_await api("kernel32.dll","SetEvent",{ready});
+                    while(window){
+                        const auto received=static_cast<std::int32_t>(co_await api("user32.dll","GetMessageW",{block,0,0,0}));
+                        if(received<=0)break;
+                        (void)co_await api("user32.dll","TranslateMessage",{block});
+                        (void)co_await api("user32.dll","DispatchMessageW",{block});
+                    }
+                    mci_state().window_threads.erase(threads_.current);
+                    call.return_to(s,0);
+                    service_callback::return_directly();
+                    co_return std::optional<std::uint32_t>{};
+                });
+        }
+        if(service.family=="internal-avi-driver" && name=="WindowProc"){
+            const auto hwnd=arg(0);const auto window_message=static_cast<std::uint32_t>(arg(1));
+            const auto forward=[&](std::string_view symbol,std::vector<std::uint64_t> values){
+                start_callbacks(state,memory,{{resolve("user32.dll",symbol).value,std::move(values)}},Continuation::ReturnCallback);
+                return std::optional<std::uint32_t>{};
+            };
+            if(window_message==mci::video_window_release)return forward("DestroyWindow",{hwnd});
+            const auto owner=std::find_if(bridge.videos.begin(),bridge.videos.end(),[&](const auto& item){return item.second->own_window==hwnd;});
+            if(window_message==0x82 && bridge.window_threads.contains(threads_.current)){ // WM_NCDESTROY：父視窗先被銷毀時也會走到這裡
+                if(hwnd && owner!=bridge.videos.end()){
+                    if(owner->second->window==hwnd)owner->second->window=0;
+                    owner->second->own_window=0;
+                }
+                start_callbacks(state,memory,{{resolve("user32.dll","PostQuitMessage").value,{0}},
+                    {resolve("user32.dll","DefWindowProcW").value,{hwnd,window_message,arg(2),arg(3)}}},Continuation::ReturnCallback);
+                return std::nullopt;
+            }
+            if(hwnd && owner!=bridge.videos.end()){
+                auto& video=*owner->second;
+                if(window_message==0x05){ // WM_SIZE
+                    video.presented_frame=UINT64_MAX;
+                }else if(window_message==0x10){ // WM_CLOSE：停止播放並隱藏，裝置仍開啟
+                    complete_mci_transport(owner->first,4);
+                    return forward("ShowWindow",{hwnd,0});
+                }else if(window_message==0x0f && video.clip->visual()){ // WM_PAINT：重繪目前影格
+                    return nested_continuation(state,memory,"MCI 影片重繪",
+                        [this,service,device=owner->first](GuestState& s,GuestMemory& m)->service_callback::Task<std::optional<std::uint32_t>>{
+                            const WindowsCall call(s,m,service);
+                            GuestScratch scratch(*this,m,s);
+                            const unsigned unit=x86_?4U:8U;
+                            const auto window=call(0),paint=scratch.allocate(80),update=scratch.allocate(48);
+                            if(paint && update){
+                                const auto dc=co_await service_callback::call_value(resolve("user32.dll","BeginPaint").value,{window,paint});
+                                const auto found=mci_state().videos.find(device);
+                                const auto area=gui_.windows.find(window);
+                                if(dc && found!=mci_state().videos.end() && area!=gui_.windows.end()){
+                                    m.fill(GuestAddress{update},0,48);
+                                    const auto rect=found->second->fixed_target?found->second->target:
+                                        GuiRect{0,0,static_cast<std::int32_t>(area->second.width),static_cast<std::int32_t>(area->second.height)};
+                                    for(unsigned i=0;i<4;++i)m.store(GuestAddress{update+unit+4*i},32,static_cast<std::uint32_t>(rect[i]));
+                                    m.store(GuestAddress{update+unit+16},static_cast<std::uint8_t>(unit*8),dc);
+                                    (void)co_await service_callback::call_value(resolve("winmm.dll","mciSendCommandW").value,{device,mci::video_update,0x30000,update});
+                                }
+                                (void)co_await service_callback::call_value(resolve("user32.dll","EndPaint").value,{window,paint});
+                            }
+                            call.return_to(s,0);
+                            service_callback::return_directly();
+                            co_return std::optional<std::uint32_t>{};
+                        });
+                }
+            }
+            return forward("DefWindowProcW",{hwnd,window_message,arg(2),arg(3)});
+        }
         if(service.family=="internal-avi-driver"){
             const auto entry=bridge.videos.find(static_cast<std::uint32_t>(arg(0)));
             if(entry==bridge.videos.end() || entry->second->presentation!=arg(1))return finish(0);
@@ -272,6 +398,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci(GuestState& state,Guest
         };
 #include "windows_mci_cdaudio.inc"
 #include "windows_mci_sequencer.inc"
+#include "windows_mci_video_window.inc"
 #include "windows_mci_video.inc"
         if(command==mci::open){
             // WinMM 參數使用 pack(1)；MCIDEVICEID 之後的指標沒有 x64 對齊填補。
@@ -346,11 +473,15 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci(GuestState& state,Guest
                 else if(command==mci::pause && item.buffer && item.mode!=mci::Mode::Paused){item.paused_mode=item.mode;{std::lock_guard lock(item.buffer->mutex);item.buffer->playing=false;}item.mode=mci::Mode::Paused;}
                 else if(command==mci::resume && item.mode==mci::Mode::Paused && item.buffer){{std::lock_guard lock(item.buffer->mutex);item.buffer->playing=true;}item.mode=item.paused_mode;}
                 if(command==mci::close)bridge.devices.erase(device);}
+            std::vector<std::uint64_t> windows;
             for(auto it=bridge.videos.begin();it!=bridge.videos.end();){
                 if(command==mci::close || command==mci::stop)complete_mci_transport(it->first,4);
                 else if(command==mci::pause && it->second->mode==mci::Mode::Playing)it->second->pause(runtime_.clock_ticks);
                 else if(command==mci::resume && it->second->mode==mci::Mode::Paused)it->second->resume(runtime_.clock_ticks);
-                if(command==mci::close)it=bridge.videos.erase(it);
+                if(command==mci::close){
+                    if(const auto window=it->second->own_window)windows.push_back(window);
+                    it=bridge.videos.erase(it);
+                }
                 else ++it;
             }
             const auto now=runtime_.clock_ticks;
@@ -373,7 +504,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci(GuestState& state,Guest
                 if(command==mci::close)it=bridge.compact_discs.erase(it);
                 else ++it;
             }
-            return finish(0);
+            return windows.empty()?finish(0):close_video_windows(std::move(windows));
         }
         const auto found=bridge.devices.find(id);if(found==bridge.devices.end())throw mci::Error(mci::invalid_device);auto& device=*found->second;
         if(command==mci::close || command==mci::stop){check_flags(0);complete_mci_transport(id,4);immediate_notify(id);if(command==mci::close)bridge.devices.erase(id);return finish(0);}
@@ -532,6 +663,13 @@ constexpr Item status_items[]{
     {{u"channels"},0x4002,Kind::Integer},{{u"samplespersec"},0x4003,Kind::Integer},{{u"bytespersec"},0x4004,Kind::Integer},
     {{u"alignment"},0x4005,Kind::Integer},{{u"bitspersample"},0x4006,Kind::Integer},{{u"level"},0x4007,Kind::Integer},
     {{u"input"},0x400000,Kind::Integer},{{u"output"},0x800000,Kind::Integer}};
+constexpr Item video_status_items[]{
+    {{u"window",u"handle"},0x4001,Kind::Integer},{{u"speed"},0x4003,Kind::Integer},{{u"audio"},0x4014,Kind::Boolean},{{u"volume"},0x4019,Kind::Integer}};
+// 影片視窗的樣式與狀態名稱（open … style、window … state）。
+struct NamedValue {std::u16string_view name;std::uint32_t value;};
+constexpr NamedValue window_styles[]{{u"overlapped",0x00cf0000},{u"popup",0x80880000},{u"child",0x40000000}};
+constexpr NamedValue window_states[]{{u"hide",0},{u"normal",1},{u"show",5},{u"minimize",6},{u"minimized",2},{u"iconic",2},{u"maximized",3},
+    {u"noactivate",4},{u"restore",9}};
 constexpr Item sequencer_status_items[]{
     {{u"tempo"},0x4002,Kind::Integer},{{u"port"},0x4003,Kind::SequencerPort},
     {{u"slave"},0x4007,Kind::SequencerSync},{{u"master"},0x4008,Kind::SequencerSync},
@@ -547,6 +685,16 @@ std::uint32_t parse_number(std::u16string_view value){
     for(const auto c:value){if(c<u'0' || c>u'9')throw mci::Error(bad_integer);n=n*10+(c-u'0');}
     if(n>UINT32_MAX)throw mci::Error(bad_integer);
     return static_cast<std::uint32_t>(n);
+}
+std::uint32_t parse_signed(std::u16string_view value){
+    const bool negative=value.starts_with(u'-');
+    const auto magnitude=parse_number(negative?value.substr(1):value);
+    if(magnitude>(negative?0x80000000U:0x7fffffffU))throw mci::Error(bad_integer);
+    return negative?0U-magnitude:magnitude;
+}
+std::uint32_t parse_named(std::span<const NamedValue> names,std::u16string_view value){
+    for(const auto& item:names)if(item.name==value)return item.value;
+    return parse_number(value);
 }
 std::uint32_t parse_smpte(std::u16string_view value){
     if(value.find(u':')==std::u16string_view::npos)return parse_number(value);
@@ -655,6 +803,9 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci_string(GuestState& stat
                     if(common())continue;
                     if(take({u"type"}))type=word();else if(take({u"alias"}))alias=word();else if(take({u"shareable"}))flags|=0x100;
                     else if(take({u"buffer"})){flags|=0x10000;store(4*p+4,32,number());}
+                    else if(take({u"style"})){flags|=mci::video_open_style;store(4*p+4,32,mcis::parse_named(mcis::window_styles,fold(word())));}
+                    else if(take({u"parent"})){flags|=mci::video_open_parent;store(4*p+8,p*8,number());}
+                    else if(take({u"nostatic"}))flags|=mci::video_open_nostatic;
                     else throw mci::Error(mcis::unrecognized_keyword);
                 }
                 if(folded==u"new" && alias.empty())throw mci::Error(mcis::new_requires_alias);
@@ -690,6 +841,8 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci_string(GuestState& stat
                 const auto& sequences=mci_state().sequences;
                 const auto sequence=sequences.find(id);
                 const bool sequencer=sequence!=sequences.end();
+                const bool video=mci_state().videos.contains(id);
+                bool rectangle=false;
                 const bool smpte=sequencer && sequence->second->format>=mci::seq_smpte_24 &&
                     sequence->second->format<=mci::seq_smpte_drop;
                 const auto& discs=mci_state().compact_discs;
@@ -701,6 +854,20 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci_string(GuestState& stat
                     if(take({u"from"})){flags|=mci::from;store(p,32,position());return true;}
                     if(take({u"to"})){flags|=mci::to;store(p+4,32,position());return true;}
                     return false;
+                };
+                // 「at X Y 寬 高」：矩形參數在 dwCallback 之後。
+                const auto take_rectangle=[&]{
+                    if(!take({u"at"}))return false;
+                    flags|=mci::video_rect;
+                    for(unsigned i=0;i<4;++i)store(p+4*i,32,mcis::parse_signed(word()));
+                    return true;
+                };
+                const auto take_region=[&]{
+                    if(take({u"source"}))flags|=mci::video_source;else if(take({u"destination"}))flags|=mci::video_destination;
+                    else if(take({u"frame"}))flags|=mci::video_frame;else if(take({u"video"}))flags|=mci::video_input;
+                    else if(take({u"window"}))flags|=mci::video_display;
+                    else return false;
+                    return true;
                 };
                 const auto match_item=[&](std::span<const mcis::Item> items)->const mcis::Item*{
                     for(const auto& entry:items)if(take({entry.words[0],entry.words[1],entry.words[2]})){flags|=entry.flags;return &entry;}
@@ -717,6 +884,12 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci_string(GuestState& stat
                     message=verb==u"play"?mci::play:verb==u"record"?mci::record:mci::erase;
                     while(at<tokens.size()){
                         if(common() || range())continue;
+                        if(video && verb==u"play"){
+                            if(take({u"repeat"})){flags|=mci::video_repeat;continue;}
+                            if(take({u"reverse"})){flags|=mci::video_reverse;continue;}
+                            if(take({u"window"})){flags|=0x01000000;continue;}
+                            if(take({u"fullscreen"})){flags|=0x02000000;continue;}
+                        }
                         if(verb==u"record" && take({u"insert"}))flags|=0x100;else if(verb==u"record" && take({u"overwrite"}))flags|=0x200;
                         else throw mci::Error(mcis::unrecognized_keyword);
                     }
@@ -752,6 +925,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci_string(GuestState& stat
                     constexpr std::array cd_items{mcis::Item{{u"type",u"track"},mci::cd_track_type,mcis::Kind::CdTrackType,0x10}};
                     const auto* entry=sequencer?match_item(mcis::sequencer_status_items):nullptr;
                     if(compact_disc)entry=match_item(cd_items);
+                    if(video)entry=match_item(mcis::video_status_items);
                     if(!entry)entry=item(mcis::status_items);
                     store(2*p,32,entry->item);
                     kind=smpte && (entry->item==1 || entry->item==2)?mcis::Kind::Smpte:entry->kind;
@@ -769,7 +943,6 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci_string(GuestState& stat
                     while(at<tokens.size())if(!common())throw mci::Error(mcis::unrecognized_keyword);
                 }else if(verb==u"set"){
                     message=mci::set;
-                    const bool video=mci_state().videos.contains(id);
                     while(at<tokens.size()){
                         if(common())continue;
                         if(take({u"time",u"format"})){const auto value=fold(word());flags|=0x400;
@@ -790,6 +963,7 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci_string(GuestState& stat
                         else if(take({u"audio"})){const auto channel=fold(word());flags|=0x800;
                             store(p+4,32,channel==u"all"?0U:channel==u"left"?1U:channel==u"right"?2U:throw mci::Error(mcis::bad_constant));
                             const auto state_word=fold(word());flags|=state_word==u"on"?0x2000U:state_word==u"off"?0x4000U:throw mci::Error(mcis::bad_constant);}
+                        else if(video && take({u"speed"})){flags|=0x20000;store(p+12,32,number());}
                         else if(compact_disc && take({u"door",u"open"}))flags|=0x100;
                         else if(compact_disc && take({u"door",u"closed"}))flags|=0x200;
                         else if(sequencer && take({u"tempo"})){flags|=mci::seq_tempo;store(p+8,32,number());}
@@ -819,11 +993,69 @@ std::optional<std::uint32_t> WindowsServices::invoke_mci_string(GuestState& stat
                         else if(take({u"output"})){flags|=0x800000;store(p+12,32,number());}
                         else throw mci::Error(mcis::unrecognized_keyword);
                     }
+                }else if(video && verb==u"window"){
+                    message=mci::video_window;
+                    while(at<tokens.size()){
+                        if(common())continue;
+                        if(take({u"handle"})){flags|=0x10000;const auto value=fold(word());store(p,p*8,value==u"default"?0U:mcis::parse_number(value));}
+                        else if(take({u"state"})){
+                            const auto value=fold(word());
+                            if(value==u"show" && at<tokens.size() && peek(0)==u"noactivate"){++at;store(2*p,32,4);}
+                            else store(2*p,32,mcis::parse_named(mcis::window_states,value));
+                            flags|=0x40000;
+                        }
+                        else if(take({u"text"})){flags|=0x80000;store(2*p+4,p*8,put_string(word()));}
+                        else throw mci::Error(mcis::unrecognized_keyword);
+                    }
+                }else if(video && (verb==u"put" || verb==u"where")){
+                    message=verb==u"put"?mci::video_put:mci::video_where;
+                    rectangle=verb==u"where";
+                    while(at<tokens.size()){
+                        if(common() || take_region())continue;
+                        if(!rectangle && (take_rectangle() || (take({u"client"}) && (flags|=mci::video_client))))continue;
+                        if(rectangle && take({u"max"})){flags|=mci::video_where_max;continue;}
+                        throw mci::Error(mcis::unrecognized_keyword);
+                    }
+                    if(!(flags&(mci::video_source|mci::video_destination|mci::video_frame|mci::video_input|mci::video_display)))
+                        throw mci::Error(mcis::missing_parameter);
+                }else if(video && verb==u"update"){
+                    message=mci::video_update;
+                    while(at<tokens.size()){
+                        if(common() || take_rectangle())continue;
+                        if(take({u"hdc"})){flags|=0x20000;store(p+16,p*8,number());}
+                        else throw mci::Error(mcis::unrecognized_keyword);
+                    }
+                }else if(video && verb==u"step"){
+                    message=mci::video_step;
+                    while(at<tokens.size()){
+                        if(common())continue;
+                        if(take({u"by"})){
+                            const auto count=mcis::parse_signed(word());
+                            flags|=0x20000|((count&0x80000000U)?0x10000U:0U);
+                            store(p,32,(count&0x80000000U)?0U-count:count);
+                        }
+                        else if(take({u"reverse"}))flags|=0x10000;
+                        else throw mci::Error(mcis::unrecognized_keyword);
+                    }
+                }else if(video && verb==u"setaudio"){
+                    message=mci::video_set_audio;
+                    while(at<tokens.size()){
+                        if(common())continue;
+                        if(take({u"left"}))flags|=0x200000;else if(take({u"right"}))flags|=0x400000;
+                        else if(take({u"volume",u"to"})){flags|=0x1800000;store(p,32,0x4002);store(p+4,32,number());}
+                        else throw mci::Error(mcis::unrecognized_keyword);
+                    }
                 }else throw mci::Error(mci::unrecognized);
                 finish_flags();
                 if(const auto code=co_await command(id,message,flags,block))throw mci::Error(code);
                 if(kind)result=mcis::format_value(*kind,m.load(GuestAddress{block+p},static_cast<std::uint8_t>(message==mci::status?p*8:32)));
                 else if(output)result=read_utf16(m,GuestAddress{output},1024);
+                else if(rectangle)for(unsigned i=0;i<4;++i){
+                    const auto value=std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(m.load(GuestAddress{block+p+4*i},32)));
+                    const auto digits=std::to_string(value);
+                    if(i)result.push_back(u' ');
+                    result.append(digits.begin(),digits.end());
+                }
             }
         }catch(const mci::Error& failure){error=failure.code;}catch(const MemoryFault&){error=mci::missing_parameter;}
         if(automatic){
